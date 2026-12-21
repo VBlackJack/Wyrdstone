@@ -1035,10 +1035,7 @@ pub fn tick_board_animation(
             if input_state.idle_secs >= hint_delay {
                 if !input_state.hint_checked {
                     input_state.hint_checked = true;
-                    input_state.hint_pair = ctx
-                        .active_session
-                        .as_ref()
-                        .and_then(|s| s.board.find_best_hint_move());
+                    input_state.hint_pair = super::suggested_swap(&ctx);
                 }
                 if let Some((ha, hb)) = input_state.hint_pair {
                     if hint_rings.is_empty() {

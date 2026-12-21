@@ -1458,14 +1458,22 @@ fn execute_patron_fury(
     }
 }
 
+/// Swap to suggest on the running board. Trials are puzzles, so they only get a legal swap and
+/// never the one that helps most.
+fn suggested_swap(ctx: &GameContext) -> Option<(CellPos, CellPos)> {
+    let session = ctx.active_session.as_ref()?;
+    if session.is_trial {
+        session.board.find_best_hint_move()
+    } else {
+        session.best_hint_move(&ctx.data.balance)
+    }
+}
+
 fn request_board_hint(ctx: &GameContext, input_state: &mut Match3InputState) -> bool {
     input_state.clear_hint();
     input_state.idle_secs = HINT_IDLE_SECS;
     input_state.hint_checked = true;
-    input_state.hint_pair = ctx
-        .active_session
-        .as_ref()
-        .and_then(|s| s.board.find_best_hint_move());
+    input_state.hint_pair = suggested_swap(ctx);
     input_state.hint_pair.is_some()
 }
 

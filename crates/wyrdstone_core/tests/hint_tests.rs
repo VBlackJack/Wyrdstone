@@ -79,19 +79,14 @@ fn swap(a: (usize, usize), b: (usize, usize)) -> (CellPos, CellPos) {
 fn prefers_an_objective_rune_over_a_bigger_useless_match() {
     // Row 0 offers four Fire, rows 3 offers three Wood.
     let session = session(
-        [
-            "FFSFIG", "IGFGSA", "SAIAGI", "WWGSIS", "GSWAGA", "AIAGSI",
-        ],
+        ["FFSFIG", "IGFGSA", "SAIAGI", "WWGSIS", "GSWAGA", "AIAGSI"],
         Objective::CollectRune {
             rune: RuneType::Wood,
             target: 10,
         },
     );
     let balance = data().balance;
-    assert_eq!(
-        session.best_hint_move(&balance),
-        Some(swap((2, 3), (2, 4)))
-    );
+    assert_eq!(session.best_hint_move(&balance), Some(swap((2, 3), (2, 4))));
     assert_eq!(
         session.board.find_best_hint_move(),
         Some(swap((2, 0), (2, 1))),
@@ -103,9 +98,7 @@ fn prefers_an_objective_rune_over_a_bigger_useless_match() {
 fn prefers_dropping_a_relic() {
     // A Fire line under the relic lets it fall out; Wood offers an equal match elsewhere.
     let session = session(
-        [
-            "WWGWSI", "IGSGIA", "SAIAGS", "GSGIAG", "ASRAIS", "FFSFGA",
-        ],
+        ["WWGWSI", "IGSGIA", "SAIAGS", "GSGIAG", "ASRAIS", "FFSFGA"],
         Objective::DropRelics { target: 2 },
     );
     assert_eq!(
@@ -117,9 +110,7 @@ fn prefers_dropping_a_relic() {
 #[test]
 fn falls_back_to_the_board_hint_when_nothing_scores() {
     let session = session(
-        [
-            "FFSFIG", "IGFGSA", "SAIAGI", "WWGSIS", "GSWAGA", "AIAGSI",
-        ],
+        ["FFSFIG", "IGFGSA", "SAIAGI", "WWGSIS", "GSWAGA", "AIAGSI"],
         Objective::ClearIce { target: 4 },
     );
     assert_eq!(
