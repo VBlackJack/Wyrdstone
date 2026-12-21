@@ -14,36 +14,104 @@
  * limitations under the License.
  */
 
-//! Plays every bundled level with three bots of increasing skill and prints win rates.
+//! Plays every bundled level with four bots and two player profiles and prints win rates.
 //!
 //! Usage: `cargo run --release -p wyrdstone_core --example balance_report -- [runs] [filter]`
 //!
-//! Bots ignore the countdown (a human is limited by it, a bot is not), use no tool and no Divine
-//! Fury, and start without any building, amulet or streak bonus: the figures are a floor.
+//! Bots cast Divine Fury as soon as it is ready and use no tool. On timed levels every move costs
+//! them a fixed thinking time, the clock being stopped while the board animates, as in the game.
+//! `new` has no building, amulet or win streak; `veteran` has every building at tier 3. Moves
+//! left and star shares are those of the `mixed` bot, our model of an average player.
 
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::thread;
 use wyrdstone_core::{
-    BalanceConfig, CellPos, GameDataBundle, Language, LevelDef, LevelOutcome, LevelSession,
-    Objective,
+    BalanceConfig, CellPos, CityBonuses, CityState, GameDataBundle, Language, LevelDef,
+    LevelOutcome, LevelSession, Objective, PatronGod, ResourceBundle,
 };
 
 const DEFAULT_RUNS: u64 = 60;
-/// Share of moves the casual bot plays at random instead of following the hint.
+/// Share of moves the casual bot plays at random instead of following the board hint.
 const CASUAL_RANDOM_SHARE: f64 = 0.6;
+/// Share of moves the mixed bot plays at random instead of following the objective hint.
+const MIXED_RANDOM_SHARE: f64 = 0.4;
+/// Thinking time of one move on timed levels for the bots that follow a hint or plan.
+const QUICK_THINK_SECS: f32 = 2.5;
+/// Thinking time of one move on timed levels for the bots that model a human.
+const SLOW_THINK_SECS: f32 = 3.5;
+const VETERAN_TIER: u32 = 3;
+const RICH: u32 = 1_000_000;
 
 #[derive(Clone, Copy)]
 enum Bot {
     Casual,
     Hint,
+    Mixed,
     Planner,
 }
 
+impl Bot {
+    const fn think_secs(self) -> f32 {
+        match self {
+            Bot::Hint | Bot::Planner => QUICK_THINK_SECS,
+            Bot::Casual | Bot::Mixed => SLOW_THINK_SECS,
+        }
+    }
+}
+
+struct Profile {
+    name: &'static str,
+    bonuses: CityBonuses,
+    patron: PatronGod,
+}
+
+#[derive(Default)]
 struct Tally {
     wins: u64,
+    timeouts: u64,
     stars: [u64; 4],
-    moves_left: u64,
+    moves_left: Vec<u32>,
+}
+
+fn new_profile(data: &GameDataBundle) -> Profile {
+    let city = CityState::new(&data.balance);
+    Profile {
+        name: "new",
+        bonuses: city.compute_bonuses(&data.balance),
+        patron: city.selected_patron,
+    }
+}
+
+fn veteran_profile(data: &GameDataBundle) -> Profile {
+    let mut city = CityState::new(&data.balance);
+    city.resources = ResourceBundle {
+        wood: RICH,
+        stone: RICH,
+        gold: RICH,
+        mead: RICH,
+    };
+    // Buildings unlock one another, so keep sweeping until a pass upgrades nothing.
+    let mut upgraded = true;
+    while upgraded {
+        upgraded = false;
+        for building in &data.buildings {
+            if city.building_tier(&building.id) < VETERAN_TIER {
+                upgraded |= city.try_upgrade_building(building, &data.balance).is_ok();
+            }
+        }
+    }
+    assert!(
+        data.buildings
+            .iter()
+            .all(|b| city.building_tier(&b.id) >= VETERAN_TIER),
+        "every building must reach the veteran tier"
+    );
+    Profile {
+        name: "veteran",
+        bonuses: city.compute_bonuses(&data.balance),
+        patron: city.selected_patron,
+    }
 }
 
 fn valid_swaps(session: &LevelSession) -> Vec<(CellPos, CellPos)> {
@@ -79,6 +147,21 @@ fn progress_value(session: &LevelSession) -> f64 {
     value + session.board.find_remaining_boosters().len() as f64 * 0.35
 }
 
+fn random_or<R: Rng>(
+    session: &LevelSession,
+    share: f64,
+    rng: &mut R,
+    otherwise: impl FnOnce() -> Option<(CellPos, CellPos)>,
+) -> Option<(CellPos, CellPos)> {
+    if rng.gen_bool(share) {
+        let swaps = valid_swaps(session);
+        if !swaps.is_empty() {
+            return Some(swaps[rng.gen_range(0..swaps.len())]);
+        }
+    }
+    otherwise()
+}
+
 fn choose(
     bot: Bot,
     session: &LevelSession,
@@ -86,16 +169,13 @@ fn choose(
     rng: &mut StdRng,
 ) -> Option<(CellPos, CellPos)> {
     match bot {
-        Bot::Hint => session.board.find_best_hint_move(),
-        Bot::Casual => {
-            if rng.gen_bool(CASUAL_RANDOM_SHARE) {
-                let swaps = valid_swaps(session);
-                if !swaps.is_empty() {
-                    return Some(swaps[rng.gen_range(0..swaps.len())]);
-                }
-            }
+        Bot::Hint => session.best_hint_move(balance),
+        Bot::Casual => random_or(session, CASUAL_RANDOM_SHARE, rng, || {
             session.board.find_best_hint_move()
-        }
+        }),
+        Bot::Mixed => random_or(session, MIXED_RANDOM_SHARE, rng, || {
+            session.best_hint_move(balance)
+        }),
         Bot::Planner => valid_swaps(session)
             .into_iter()
             .map(|(a, b)| {
@@ -108,17 +188,47 @@ fn choose(
     }
 }
 
-fn play(level: &LevelDef, bot: Bot, balance: &BalanceConfig, runs: u64) -> Tally {
-    let mut tally = Tally {
-        wins: 0,
-        stars: [0; 4],
-        moves_left: 0,
+/// Casts Divine Fury with the same session calls as the game. It takes no target.
+fn cast_fury(session: &mut LevelSession, balance: &BalanceConfig, rng: &mut StdRng) {
+    let Some(outcome) = session.trigger_fury(&balance.session, rng) else {
+        return;
     };
+    if let Some((mut turn, _)) = outcome.turn {
+        while turn.advance(session, balance, rng).is_some() {}
+    }
+}
+
+fn play(
+    level: &LevelDef,
+    profile: &Profile,
+    bot: Bot,
+    balance: &BalanceConfig,
+    runs: u64,
+) -> Tally {
+    let mut tally = Tally::default();
     for seed in 0..runs {
         let mut rng = StdRng::seed_from_u64(seed);
-        let mut session = LevelSession::start(level.clone(), &mut rng);
+        let mut session = LevelSession::start_full(
+            level.clone(),
+            None,
+            profile.bonuses,
+            profile.patron,
+            None,
+            &mut rng,
+        );
         session.apply_session_tuning(&balance.session);
         while session.outcome == LevelOutcome::InProgress && session.moves_left > 0 {
+            if session.can_trigger_fury() {
+                cast_fury(&mut session, balance, &mut rng);
+                if session.outcome != LevelOutcome::InProgress {
+                    break;
+                }
+            }
+            session.tick_timer(bot.think_secs());
+            if session.outcome != LevelOutcome::InProgress {
+                tally.timeouts += 1;
+                break;
+            }
             let Some((a, b)) = choose(bot, &session, balance, &mut rng) else {
                 break;
             };
@@ -126,11 +236,44 @@ fn play(level: &LevelDef, bot: Bot, balance: &BalanceConfig, runs: u64) -> Tally
         }
         if session.outcome == LevelOutcome::Victory {
             tally.wins += 1;
-            tally.moves_left += u64::from(session.moves_left);
+            tally.moves_left.push(session.moves_left);
         }
         tally.stars[usize::from(session.earned_stars_with(&balance.session))] += 1;
     }
+    tally.moves_left.sort_unstable();
     tally
+}
+
+fn quantile(sorted: &[u32], percent: usize) -> u32 {
+    sorted
+        .get(sorted.len().saturating_sub(1) * percent / 100)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn row(level: &LevelDef, profile: &Profile, balance: &BalanceConfig, runs: u64) -> String {
+    let pct = |n: u64, of: u64| n as f64 * 100.0 / of.max(1) as f64;
+    let [casual, hint, mixed, planner] = [Bot::Casual, Bot::Hint, Bot::Mixed, Bot::Planner]
+        .map(|bot| play(level, profile, bot, balance, runs));
+    format!(
+        "{:<16}{:>6}{:>6} | {:>5.0}% {:>5.0}% {:>5.0}% {:>5.0}% | {:>3} {:>3} {:>3} | {:>4.0}% {:>4.0}% {:>4.0}% | {:>5.0}%",
+        level.id,
+        level.max_moves,
+        level
+            .time_limit_seconds
+            .map_or_else(|| "-".to_string(), |s| s.to_string()),
+        pct(casual.wins, runs),
+        pct(hint.wins, runs),
+        pct(mixed.wins, runs),
+        pct(planner.wins, runs),
+        quantile(&mixed.moves_left, 25),
+        quantile(&mixed.moves_left, 50),
+        quantile(&mixed.moves_left, 75),
+        pct(mixed.stars[1], mixed.wins),
+        pct(mixed.stars[2], mixed.wins),
+        pct(mixed.stars[3], mixed.wins),
+        pct(mixed.timeouts, runs),
+    )
 }
 
 fn main() {
@@ -141,52 +284,41 @@ fn main() {
         .unwrap_or(DEFAULT_RUNS);
     let filter = args.next().unwrap_or_default();
     let data = GameDataBundle::load_bundled(Language::En).expect("bundled data must load");
-    let balance = data.balance.clone();
-    let levels: Vec<LevelDef> = data
+    let balance = &data.balance;
+    let levels: Vec<&LevelDef> = data
         .levels
         .iter()
         .filter(|l| l.id.contains(&filter))
-        .cloned()
         .collect();
 
-    println!(
-        "{:<16}{:>6}{:>7} | {:>7} {:>6} | {:>7} {:>6} | {:>7} {:>6} {:>6} {:>6}",
-        "level", "moves", "threat", "casual", "left", "hint", "left", "plan", "left", "2*", "3*"
-    );
-    let rows: Vec<String> = thread::scope(|scope| {
-        let handles: Vec<_> = levels
-            .iter()
-            .map(|level| {
-                let balance = &balance;
-                scope.spawn(move || {
-                    let pct = |n: u64| n as f64 * 100.0 / runs.max(1) as f64;
-                    let left = |t: &Tally| t.moves_left as f64 / t.wins.max(1) as f64;
-                    let casual = play(level, Bot::Casual, balance, runs);
-                    let hint = play(level, Bot::Hint, balance, runs);
-                    let planner = play(level, Bot::Planner, balance, runs);
-                    format!(
-                        "{:<16}{:>6}{:>7} | {:>6.0}% {:>6.1} | {:>6.0}% {:>6.1} | {:>6.0}% {:>6.1} {:>5.0}% {:>5.0}%",
-                        level.id,
-                        level.max_moves,
-                        level.threat_score(),
-                        pct(casual.wins),
-                        left(&casual),
-                        pct(hint.wins),
-                        left(&hint),
-                        pct(planner.wins),
-                        left(&planner),
-                        pct(planner.stars[2]),
-                        pct(planner.stars[3]),
-                    )
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("bot thread must not panic"))
-            .collect()
-    });
-    for row in rows {
-        println!("{row}");
+    for profile in [new_profile(&data), veteran_profile(&data)] {
+        println!("\nprofile {} ({runs} runs)", profile.name);
+        println!(
+            "{:<16}{:>6}{:>6} | {:>6} {:>6} {:>6} {:>6} | {:>11} | {:>17} | {:>6}",
+            "level",
+            "moves",
+            "time",
+            "casual",
+            "hint",
+            "mixed",
+            "plan",
+            "left 25/50/75",
+            "stars 1/2/3",
+            "late"
+        );
+        let rows: Vec<String> = thread::scope(|scope| {
+            let profile = &profile;
+            let handles: Vec<_> = levels
+                .iter()
+                .map(|&level| scope.spawn(move || row(level, profile, balance, runs)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("bot thread must not panic"))
+                .collect()
+        });
+        for line in rows {
+            println!("{line}");
+        }
     }
 }
