@@ -129,7 +129,8 @@ fn objective_label_for_session(
 
 fn fury_label(i18n: &I18nCatalog, session: &LevelSession, is_compact: bool) -> String {
     let fury_ready = session.can_trigger_fury();
-    let fury_pct = ((session.fury as f32 / session.fury_max.max(1) as f32) * 100.0).round() as u32;
+    // Rounded down so that the label never shows 100% before the gauge is full.
+    let fury_pct = session.fury.saturating_mul(100) / session.fury_max.max(1);
     let patron_name = i18n.t(session.patron.name_key()).to_string();
     if is_compact {
         if fury_ready {

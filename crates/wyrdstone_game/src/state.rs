@@ -1227,6 +1227,7 @@ impl GameContext {
         self.apply_realm_era_scaling(&mut session);
         let aid = self.city.valkyrie_aid_for_level(level_id);
         session.apply_valkyrie_aid(aid, &mut self.rng);
+        session.set_fury_cost(self.data.balance.puzzle_fury_cost);
         self.active_gauntlet = None;
         self.active_level_id = Some(level_id.to_string());
         self.active_session = Some(session);
@@ -1932,6 +1933,33 @@ mod defect_tests {
             .as_mut()
             .expect("run")
             .advance_after_stage(12, 0, 0, 100, rewards);
+    }
+
+    fn fury_max(ctx: &GameContext) -> u32 {
+        ctx.active_session.as_ref().expect("session").fury_max
+    }
+
+    #[test]
+    fn only_village_levels_use_the_bigger_fury_gauge() {
+        let mut ctx = GameContext::for_tests();
+        let level_id = ctx.data.levels[0].id.clone();
+        ctx.start_level(&level_id).expect("level starts");
+        assert_eq!(fury_max(&ctx), ctx.data.balance.puzzle_fury_cost);
+
+        ctx.start_daily_trial().expect("daily starts");
+        assert_eq!(fury_max(&ctx), wyrdstone_core::FURY_CHARGE_MAX);
+        ctx.start_valhalla_blitz().expect("blitz starts");
+        assert_eq!(fury_max(&ctx), wyrdstone_core::FURY_CHARGE_MAX);
+        ctx.start_weekly_challenge().expect("weekly starts");
+        assert_eq!(fury_max(&ctx), wyrdstone_core::FURY_CHARGE_MAX);
+        ctx.city.glory = 1_000_000;
+        let boss_id = ctx.data.bosses[0].id.clone();
+        ctx.start_boss_raid(&boss_id).expect("boss starts");
+        assert_eq!(fury_max(&ctx), wyrdstone_core::FURY_CHARGE_MAX);
+        ctx.start_gauntlet().expect("gauntlet starts");
+        assert_eq!(fury_max(&ctx), wyrdstone_core::FURY_CHARGE_MAX);
+        ctx.start_expedition().expect("expedition starts");
+        assert_eq!(fury_max(&ctx), wyrdstone_core::FURY_CHARGE_MAX);
     }
 
     #[test]
