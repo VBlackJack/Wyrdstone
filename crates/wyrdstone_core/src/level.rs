@@ -1145,15 +1145,19 @@ impl LevelSession {
         self.level.building_id == WEEKLY_CHALLENGE_BUILDING_ID
     }
 
+    /// True while a running Weekly Challenge has at least a Bronze medal to keep.
+    pub fn can_bank_weekly_run(&self) -> bool {
+        self.is_weekly_challenge()
+            && self.outcome == LevelOutcome::InProgress
+            && weekly_medal_for_score(self.score) > 0
+    }
+
     /// Ends a Weekly Challenge run early, keeping the medal already earned.
     ///
     /// Returns `false` (session untouched) below Bronze or outside a running weekly board.
     /// Unplayed moves are forfeited so that quitting never pays a move bonus.
     pub fn bank_weekly_run(&mut self) -> bool {
-        if !self.is_weekly_challenge()
-            || self.outcome != LevelOutcome::InProgress
-            || weekly_medal_for_score(self.score) == 0
-        {
+        if !self.can_bank_weekly_run() {
             return false;
         }
         self.moves_left = 0;
