@@ -22,6 +22,7 @@ pub mod board;
 pub mod boss;
 pub mod city;
 pub mod expedition;
+mod hint;
 pub mod i18n;
 pub mod level;
 pub mod patron;

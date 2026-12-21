@@ -1371,6 +1371,12 @@ impl LevelSession {
         }
     }
 
+    /// The swap that helps the unfinished objectives most, or the board's own hint when no
+    /// swap does. Reads the session only: no random draw, no state change.
+    pub fn best_hint_move(&self, balance: &BalanceConfig) -> Option<(CellPos, CellPos)> {
+        crate::hint::best_move(self, balance)
+    }
+
     /// Returns true when the Divine Fury gauge is fully charged and ready to unleash.
     pub fn can_trigger_fury(&self) -> bool {
         !self.is_trial && self.outcome == LevelOutcome::InProgress && self.fury >= self.fury_max

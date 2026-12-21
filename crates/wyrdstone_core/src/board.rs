@@ -805,7 +805,45 @@ impl Board {
     /// Applies gravity, Bifrost portal transfers, and refills empty cells, returning fall trajectories.
     pub fn apply_gravity_and_refill_tracked<R: Rng>(&mut self, rng: &mut R) -> Vec<FallMove> {
         let mut moves = Vec::new();
-        self.apply_column_gravity_only(&mut moves);
+        self.settle_pieces(&mut moves);
+
+        // Spawn fresh random runes into any remaining empty playable cells from above.
+        for col in 0..self.cols {
+            let mut spawn_offset = 1i32;
+            let mut write_row = self.rows as i32 - 1;
+            while write_row >= 0 {
+                let wpos = CellPos::new(col, write_row as usize);
+                let wi = self.idx(wpos);
+                let wcell = self.cells[wi];
+                if !wcell.blocked
+                    && !wcell.chained
+                    && wcell.crate_layers == 0
+                    && !wcell.has_movable_piece()
+                {
+                    self.cells[wi].rune = Some(self.random_rune(rng));
+                    self.cells[wi].booster = Booster::None;
+                    self.cells[wi].relic = false;
+                    self.cells[wi].curse_turns = 0;
+                    moves.push(FallMove {
+                        col,
+                        from_row: -spawn_offset,
+                        to_row: write_row as usize,
+                    });
+                    spawn_offset += 1;
+                }
+                write_row -= 1;
+            }
+        }
+        moves
+    }
+
+    /// Gravity and portal transfers without refill: what a move does for sure, before luck.
+    pub(crate) fn apply_gravity_without_refill(&mut self) {
+        self.settle_pieces(&mut Vec::new());
+    }
+
+    fn settle_pieces(&mut self, moves: &mut Vec<FallMove>) {
+        self.apply_column_gravity_only(moves);
 
         // Iteratively transfer movable pieces through Bifrost portals when destination is empty.
         if !self.portals.is_empty() {
@@ -846,38 +884,9 @@ impl Board {
                 if !moved_any {
                     break;
                 }
-                self.apply_column_gravity_only(&mut moves);
+                self.apply_column_gravity_only(moves);
             }
         }
-
-        // Spawn fresh random runes into any remaining empty playable cells from above.
-        for col in 0..self.cols {
-            let mut spawn_offset = 1i32;
-            let mut write_row = self.rows as i32 - 1;
-            while write_row >= 0 {
-                let wpos = CellPos::new(col, write_row as usize);
-                let wi = self.idx(wpos);
-                let wcell = self.cells[wi];
-                if !wcell.blocked
-                    && !wcell.chained
-                    && wcell.crate_layers == 0
-                    && !wcell.has_movable_piece()
-                {
-                    self.cells[wi].rune = Some(self.random_rune(rng));
-                    self.cells[wi].booster = Booster::None;
-                    self.cells[wi].relic = false;
-                    self.cells[wi].curse_turns = 0;
-                    moves.push(FallMove {
-                        col,
-                        from_row: -spawn_offset,
-                        to_row: write_row as usize,
-                    });
-                    spawn_offset += 1;
-                }
-                write_row -= 1;
-            }
-        }
-        moves
     }
 
     fn apply_column_gravity_only(&mut self, moves: &mut Vec<FallMove>) {
