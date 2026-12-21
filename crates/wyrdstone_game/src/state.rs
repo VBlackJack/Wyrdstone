@@ -33,7 +33,7 @@ use wyrdstone_core::{
 };
 
 /// File name of the primary save inside the platform data directory.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "dev-capture")))]
 const SAVE_FILE_NAME: &str = "wyrdstone_save.json";
 /// Primary save key in browser `localStorage` on WASM32 web builds.
 #[cfg(target_arch = "wasm32")]
@@ -1384,12 +1384,17 @@ fn resolve_backup_path(save_path: Option<&std::path::Path>) -> Option<PathBuf> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn resolve_save_path() -> Option<PathBuf> {
-    #[cfg(not(target_os = "android"))]
+    // The visual review tool must never read nor write the player's save.
+    #[cfg(feature = "dev-capture")]
+    {
+        None
+    }
+    #[cfg(all(not(feature = "dev-capture"), not(target_os = "android")))]
     {
         directories::ProjectDirs::from("com", "julienbombled", "Wyrdstone")
             .map(|dirs| dirs.data_local_dir().join(SAVE_FILE_NAME))
     }
-    #[cfg(target_os = "android")]
+    #[cfg(all(not(feature = "dev-capture"), target_os = "android"))]
     {
         bevy::window::ANDROID_APP
             .get()

@@ -18,6 +18,8 @@
 
 mod art_util;
 mod audio;
+#[cfg(feature = "dev-capture")]
+mod capture;
 mod city_ui;
 mod fjord_art;
 mod match3_scene;
@@ -75,6 +77,8 @@ pub fn run_app() {
                 ..default()
             },
             resizable: true,
+            // The visual review tool renders off-screen and must not take over the desktop.
+            visible: !cfg!(feature = "dev-capture"),
             ..default()
         }),
         ..default()
@@ -253,6 +257,8 @@ pub fn run_app() {
             .run_if(in_state(AppState::LevelResult)),
     )
     .add_systems(OnExit(AppState::LevelResult), result_ui::cleanup_result_ui);
+    #[cfg(feature = "dev-capture")]
+    capture::install(&mut app);
     app.run();
 }
 

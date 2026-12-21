@@ -21,6 +21,10 @@ crate-type = ["rlib", "cdylib"]
 name = "wyrdstone"
 path = "src/main.rs"
 
+[features]
+# Drives the game through every screen in a hidden window and writes one PNG per screen.
+dev-capture = []
+
 [dependencies]
 wyrdstone_core = { path = "../wyrdstone_core" }
 rand.workspace = true
