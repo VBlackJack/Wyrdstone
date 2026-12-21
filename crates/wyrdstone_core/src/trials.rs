@@ -121,7 +121,8 @@ impl TrialDef {
     }
 }
 
-fn parse_cell_token(token: &str) -> Result<Cell, String> {
+/// Parses one board token; shared by the Trials grids and the voyage boards.
+pub(crate) fn parse_cell_token(token: &str) -> Result<Cell, String> {
     let mut chars = token.chars();
     let Some(base) = chars.next() else {
         return Err("empty token".to_string());

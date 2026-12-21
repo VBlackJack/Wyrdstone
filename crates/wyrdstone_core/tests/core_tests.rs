@@ -3262,6 +3262,7 @@ fn progressive_mode_unlocks_shortage_sources_and_quest_progress() {
             PlayMode::ValhallaBlitz,
             PlayMode::WeeklyChallenge,
             PlayMode::BossRaids,
+            PlayMode::Voyage,
         ]
     );
     assert_eq!(city.next_locked_mode(), Some(PlayMode::Expedition));

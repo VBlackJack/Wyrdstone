@@ -29,6 +29,17 @@ use serde::{Deserialize, Serialize};
 const DEFAULT_WIN_STREAK_BOOSTER_THRESHOLD: u32 = 2;
 /// Default number of starting boosters granted once the win streak threshold is reached.
 const DEFAULT_WIN_STREAK_STARTING_BOOSTERS: u32 = 1;
+// Great Voyage defaults.
+const DEFAULT_VOYAGE_REPLAY_REWARD_PCT: u32 = 25;
+const DEFAULT_VOYAGE_NEW_STAR_GLORY: u32 = 3;
+const DEFAULT_VOYAGE_NEW_STAR_REWARD: ResourceBundle = ResourceBundle {
+    wood: 10,
+    stone: 10,
+    gold: 15,
+    mead: 3,
+};
+const DEFAULT_VOYAGE_CURSE_TURNS: u8 = 7;
+
 /// Default Clan Rank spoils bonus (percent) per rank.
 const DEFAULT_CLAN_RANK_SCOUT_RESOURCE_BONUS_PCT: u32 = 0;
 const DEFAULT_CLAN_RANK_HUSCARL_RESOURCE_BONUS_PCT: u32 = 5;
@@ -587,6 +598,31 @@ fn default_clan_rank_high_king_glory() -> u32 {
     DEFAULT_CLAN_RANK_HIGH_KING_GLORY
 }
 
+/// Rewards and hazards of the Great Voyage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoyageTuning {
+    /// Share of the stage reward and victory Glory granted when a cleared stage is replayed.
+    pub replay_reward_pct: u32,
+    /// Resources granted for each star earned on a stage for the first time.
+    pub new_star_reward: ResourceBundle,
+    /// Glory granted for each star earned on a stage for the first time.
+    pub new_star_glory: u32,
+    /// Turns before a rune that starts cursed detonates.
+    pub curse_turns: u8,
+}
+
+impl Default for VoyageTuning {
+    fn default() -> Self {
+        Self {
+            replay_reward_pct: DEFAULT_VOYAGE_REPLAY_REWARD_PCT,
+            new_star_reward: DEFAULT_VOYAGE_NEW_STAR_REWARD,
+            new_star_glory: DEFAULT_VOYAGE_NEW_STAR_GLORY,
+            curse_turns: DEFAULT_VOYAGE_CURSE_TURNS,
+        }
+    }
+}
+
 /// Tunable gameplay and animation parameters loaded from `assets/data/balance.ron`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BalanceConfig {
@@ -701,6 +737,8 @@ pub struct BalanceConfig {
     pub boss: BossTuning,
     #[serde(default)]
     pub blitz: BlitzTuning,
+    #[serde(default)]
+    pub voyage: VoyageTuning,
 }
 
 impl BalanceConfig {

@@ -18,7 +18,7 @@
 //! out-of-range tuning values are reported together so a data mistake is fixed in a single pass.
 
 use crate::balance::BalanceConfig;
-use crate::board::{ActiveTool, RuneType};
+use crate::board::{ActiveTool, Board, CellPos, RuneType};
 use crate::boss::BOSS_RAID_BUILDING_ID;
 use crate::city::{
     validate_city_content, QuestCondition, LOGIN_TRIBUTE_DAYS, MAX_DAILY_STREAK_CYCLE,
@@ -27,18 +27,25 @@ use crate::expedition::{EXPEDITION_BUILDING_ID, MAX_EXPEDITION_ICE_CELLS};
 use crate::i18n::Language;
 use crate::level::{LevelDef, Objective, DAILY_TRIAL_BUILDING_ID};
 use crate::save::GameDataBundle;
+use crate::voyage::{
+    voyage_stage_id, VoyageRealmDef, VoyageStageDef, VOYAGE_BUILDING_ID, VOYAGE_CHESTS_PER_REALM,
+    VOYAGE_MAX_REALM_STARS, VOYAGE_REALM_IDS, VOYAGE_SPEAKERS, VOYAGE_STAGES_PER_REALM,
+};
 use std::collections::HashSet;
 
 /// Identifiers that levels and collections may use as a building source without being a village
-/// building: the synthetic Daily Trial, Boss Raid and Expedition boards.
-pub const RESERVED_BUILDING_IDS: [&str; 3] = [
+/// building: the synthetic Daily Trial, Boss Raid, Expedition and Voyage boards.
+pub const RESERVED_BUILDING_IDS: [&str; 4] = [
     DAILY_TRIAL_BUILDING_ID,
     BOSS_RAID_BUILDING_ID,
     EXPEDITION_BUILDING_ID,
+    VOYAGE_BUILDING_ID,
 ];
 
 /// Smallest number of rune types a board can be played with.
 const MIN_RUNE_TYPES: usize = 3;
+/// Cells a straight run needs before it can ever be matched.
+const MIN_RUN_LEN: usize = 3;
 /// Maximum allowed phase-2 HP percentage threshold.
 const MAX_PERCENT: u32 = 100;
 
@@ -48,6 +55,8 @@ pub fn validate_bundle(b: &GameDataBundle) -> Result<(), String> {
     check_unique_ids(b, &mut problems);
     check_references(b, &mut problems);
     check_levels(&b.levels, &mut problems);
+    check_layouts(b, &mut problems);
+    check_voyage(b, &mut problems);
     check_bosses(b, &mut problems);
     check_trials(b, &mut problems);
     check_tool_shop(b, &mut problems);
@@ -322,6 +331,282 @@ fn check_levels(levels: &[LevelDef], problems: &mut Vec<String>) {
     }
 }
 
+fn check_layouts(b: &GameDataBundle, problems: &mut Vec<String>) {
+    for level in &b.levels {
+        check_layout("level", level, problems);
+    }
+    for trial in &b.trials {
+        // An unreadable grid is reported by `check_trials`.
+        if let Ok(board) = trial.build_board() {
+            let mut level = trial.to_level_def();
+            read_board_layout(&board, &mut level);
+            check_layout("trial", &level, problems);
+        }
+    }
+    for boss in &b.bosses {
+        check_layout("boss", &boss.to_level_def(), problems);
+    }
+}
+
+/// Copies the obstacles of a hand-written board into its level definition.
+fn read_board_layout(board: &Board, level: &mut LevelDef) {
+    for row in 0..board.rows() {
+        for col in 0..board.cols() {
+            let Some(cell) = board.get(CellPos::new(col, row)) else {
+                continue;
+            };
+            if cell.blocked {
+                level.blocked_cells.push((col, row));
+            }
+            if cell.ice_layers > 0 {
+                level.ice_cells.push((col, row, cell.ice_layers));
+            }
+            if cell.chained {
+                level.chained_cells.push((col, row));
+            }
+            if cell.crate_layers > 0 {
+                level.crate_cells.push((col, row, cell.crate_layers));
+            }
+            if cell.relic {
+                level.relic_cells.push((col, row));
+            }
+        }
+    }
+}
+
+/// Playable cells of a level, and which of them a match can reach.
+struct Layout<'a> {
+    level: &'a LevelDef,
+    blocked: HashSet<(usize, usize)>,
+}
+
+impl Layout<'_> {
+    fn is_playable(&self, col: usize, row: usize) -> bool {
+        col < self.level.cols && row < self.level.rows && !self.blocked.contains(&(col, row))
+    }
+
+    /// True when the cell belongs to a straight run of at least three playable cells.
+    fn is_matchable(&self, col: usize, row: usize) -> bool {
+        if !self.is_playable(col, row) {
+            return false;
+        }
+        let horizontal = 1
+            + (0..col)
+                .rev()
+                .take_while(|&c| self.is_playable(c, row))
+                .count()
+            + (col + 1..self.level.cols)
+                .take_while(|&c| self.is_playable(c, row))
+                .count();
+        let vertical = 1
+            + (0..row)
+                .rev()
+                .take_while(|&r| self.is_playable(col, r))
+                .count()
+            + (row + 1..self.level.rows)
+                .take_while(|&r| self.is_playable(col, r))
+                .count();
+        horizontal >= MIN_RUN_LEN || vertical >= MIN_RUN_LEN
+    }
+
+    fn lowest_playable(&self, col: usize) -> Option<usize> {
+        (0..self.level.rows)
+            .rev()
+            .find(|&row| self.is_playable(col, row))
+    }
+
+    /// True when a relic can leave the board: it falls as the matchable cells below it are
+    /// cleared, and may cross portals.
+    fn relic_reaches_exit(&self, start: (usize, usize)) -> bool {
+        let mut seen: HashSet<(usize, usize)> = HashSet::new();
+        let mut open = vec![start];
+        while let Some((col, row)) = open.pop() {
+            if !self.is_playable(col, row) || !seen.insert((col, row)) {
+                continue;
+            }
+            if self.lowest_playable(col) == Some(row) {
+                return true;
+            }
+            let below = (row + 1..self.level.rows).find(|&r| self.is_playable(col, r));
+            let through_portals = self
+                .level
+                .portals
+                .iter()
+                .filter(|(source, _)| *source == (col, row))
+                .map(|&(_, destination)| destination);
+            open.extend(
+                below
+                    .map(|r| (col, r))
+                    .into_iter()
+                    .chain(through_portals)
+                    .filter(|&(c, r)| self.is_matchable(c, r)),
+            );
+        }
+        false
+    }
+}
+
+/// Rules every board must respect so that no objective is unreachable by construction.
+fn check_layout(kind: &str, level: &LevelDef, problems: &mut Vec<String>) {
+    let layout = Layout {
+        level,
+        blocked: level.blocked_cells.iter().copied().collect(),
+    };
+    let owner = format!("{kind} '{}'", level.id);
+    let obstacles = level
+        .ice_cells
+        .iter()
+        .map(|&(c, r, _)| ("ice", c, r))
+        .chain(level.chained_cells.iter().map(|&(c, r)| ("chain", c, r)))
+        .chain(level.crate_cells.iter().map(|&(c, r, _)| ("crate", c, r)))
+        .chain(level.fog_cells.iter().map(|&(c, r)| ("fog", c, r)))
+        .chain(level.cursed_cells.iter().map(|&(c, r, _)| ("curse", c, r)))
+        .chain(level.relic_cells.iter().map(|&(c, r)| ("relic", c, r)));
+    for (what, col, row) in obstacles {
+        if layout.blocked.contains(&(col, row)) {
+            problems.push(format!("{owner}: {what} ({col}, {row}) on a blocked cell"));
+        }
+    }
+    for &(col, row) in &level.relic_cells {
+        if level
+            .crate_cells
+            .iter()
+            .any(|&(c, r, _)| (c, r) == (col, row))
+        {
+            problems.push(format!("{owner}: relic ({col}, {row}) on a crate"));
+        }
+    }
+    if level
+        .objectives
+        .iter()
+        .any(|o| matches!(o, Objective::ClearIce { .. }))
+    {
+        for &(col, row, _) in &level.ice_cells {
+            if layout.is_playable(col, row) && !layout.is_matchable(col, row) {
+                problems.push(format!(
+                    "{owner}: ice ({col}, {row}) belongs to no run of {MIN_RUN_LEN} cells"
+                ));
+            }
+        }
+    }
+    let reachable = level
+        .relic_cells
+        .iter()
+        .filter(|&&cell| layout.relic_reaches_exit(cell))
+        .count();
+    for objective in &level.objectives {
+        if let Objective::DropRelics { target } = objective {
+            if *target as usize > reachable {
+                problems.push(format!(
+                    "{owner}: DropRelics target {target} exceeds {reachable} relics able to exit"
+                ));
+            }
+        }
+    }
+    for &(source, destination) in &level.portals {
+        for (end, (col, row)) in [("source", source), ("destination", destination)] {
+            if !layout.is_playable(col, row) {
+                problems.push(format!(
+                    "{owner}: portal {end} ({col}, {row}) is blocked or out of bounds"
+                ));
+            }
+        }
+        if !level.relic_cells.is_empty() && layout.lowest_playable(source.0) == Some(source.1) {
+            problems.push(format!(
+                "{owner}: portal source ({}, {}) is a relic exit",
+                source.0, source.1
+            ));
+        }
+    }
+}
+
+fn check_voyage(b: &GameDataBundle, problems: &mut Vec<String>) {
+    let ids: Vec<&str> = b.voyage.iter().map(|realm| realm.id.as_str()).collect();
+    if ids != VOYAGE_REALM_IDS {
+        problems.push(format!(
+            "voyage: realms must be {VOYAGE_REALM_IDS:?} in order, got {ids:?}"
+        ));
+    }
+    for realm in &b.voyage {
+        check_voyage_realm(b, realm, problems);
+    }
+}
+
+fn check_voyage_realm(b: &GameDataBundle, realm: &VoyageRealmDef, problems: &mut Vec<String>) {
+    let owner = format!("voyage realm '{}'", realm.id);
+    for key in [
+        &realm.name_key,
+        &realm.epithet_key,
+        &realm.intro_key,
+        &realm.outro_key,
+        &realm.mechanic_key,
+    ] {
+        for lang in [Language::En, Language::Fr] {
+            if !b.i18n.has_key(lang, key) {
+                problems.push(format!("{owner}: missing {lang:?} locale key '{key}'"));
+            }
+        }
+    }
+    if !VOYAGE_SPEAKERS.contains(&realm.speaker.as_str()) {
+        problems.push(format!("{owner}: unknown speaker '{}'", realm.speaker));
+    }
+    if realm.stages.len() != VOYAGE_STAGES_PER_REALM {
+        problems.push(format!(
+            "{owner}: {} stages, expected {VOYAGE_STAGES_PER_REALM}",
+            realm.stages.len()
+        ));
+    }
+    for (index, stage) in realm.stages.iter().enumerate() {
+        let expected = voyage_stage_id(&realm.id, index + 1);
+        if stage.id != expected {
+            problems.push(format!(
+                "{owner}: stage id '{}' should be '{expected}'",
+                stage.id
+            ));
+        }
+        check_voyage_stage(b, stage, problems);
+    }
+    if realm.chests.len() != VOYAGE_CHESTS_PER_REALM {
+        problems.push(format!(
+            "{owner}: {} chests, expected {VOYAGE_CHESTS_PER_REALM}",
+            realm.chests.len()
+        ));
+    }
+    let thresholds: Vec<u32> = realm.chests.iter().map(|chest| chest.stars).collect();
+    if thresholds.windows(2).any(|pair| pair[0] >= pair[1])
+        || thresholds
+            .iter()
+            .any(|&stars| stars == 0 || stars > VOYAGE_MAX_REALM_STARS)
+    {
+        problems.push(format!(
+            "{owner}: chest thresholds must increase within 1..={VOYAGE_MAX_REALM_STARS}, got {thresholds:?}"
+        ));
+    }
+}
+
+fn check_voyage_stage(b: &GameDataBundle, stage: &VoyageStageDef, problems: &mut Vec<String>) {
+    let level = match stage.to_level_def(&b.balance.voyage) {
+        Ok(level) => level,
+        Err(problem) => {
+            problems.push(problem);
+            return;
+        }
+    };
+    check_levels(std::slice::from_ref(&level), problems);
+    check_layout("stage", &level, problems);
+    if let Some(id) = stage.boss_id.as_deref() {
+        if b.boss_by_id(id).is_none() {
+            problems.push(format!("stage '{}': unknown boss id '{id}'", stage.id));
+        }
+        if !matches!(stage.objectives.as_slice(), [Objective::ReachScore { .. }]) {
+            problems.push(format!(
+                "stage '{}': a boss stage needs exactly one score objective, its HP",
+                stage.id
+            ));
+        }
+    }
+}
+
 fn check_bosses(b: &GameDataBundle, problems: &mut Vec<String>) {
     for boss in &b.bosses {
         if boss.max_hp == 0 {
@@ -525,6 +810,16 @@ fn check_balance(bal: &BalanceConfig, b: &GameDataBundle, problems: &mut Vec<Str
             "balance.daily.glacial_frost_chance: {} is not a probability",
             d.glacial_frost_chance
         ));
+    }
+
+    if bal.voyage.replay_reward_pct > MAX_PERCENT {
+        problems.push(format!(
+            "balance.voyage.replay_reward_pct: {} exceeds {MAX_PERCENT}",
+            bal.voyage.replay_reward_pct
+        ));
+    }
+    if bal.voyage.curse_turns == 0 {
+        problems.push("balance.voyage.curse_turns: must be positive".to_string());
     }
 
     // Expedition.

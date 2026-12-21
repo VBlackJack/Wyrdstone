@@ -178,13 +178,16 @@ fn load_bundled_runs_validation_and_succeeds() {
 #[test]
 fn reserved_ids_come_from_the_building_constants() {
     use wyrdstone_core::validate::RESERVED_BUILDING_IDS;
-    use wyrdstone_core::{BOSS_RAID_BUILDING_ID, DAILY_TRIAL_BUILDING_ID, EXPEDITION_BUILDING_ID};
+    use wyrdstone_core::{
+        BOSS_RAID_BUILDING_ID, DAILY_TRIAL_BUILDING_ID, EXPEDITION_BUILDING_ID, VOYAGE_BUILDING_ID,
+    };
     assert_eq!(
         RESERVED_BUILDING_IDS,
         [
             DAILY_TRIAL_BUILDING_ID,
             BOSS_RAID_BUILDING_ID,
-            EXPEDITION_BUILDING_ID
+            EXPEDITION_BUILDING_ID,
+            VOYAGE_BUILDING_ID
         ]
     );
 }
