@@ -332,6 +332,8 @@ pub(super) fn spawn_modes_drawer(
                     i18n.t(mode.name_key()).to_string()
                 };
                 match mode {
+                    // The voyage opens from its own screen, not from this drawer yet.
+                    PlayMode::Voyage => {}
                     PlayMode::DailyTrial => {
                         let daily_btn = if !daily_unlocked {
                             i18n.t("mode.locked.button").to_string()

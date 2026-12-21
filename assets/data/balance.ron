@@ -169,4 +169,10 @@ BalanceConfig(
         glory_gold: 35,
         glory_valkyrie: 60,
     ),
+    voyage: (
+        replay_reward_pct: 25,
+        new_star_reward: ResourceBundle(wood: 10, stone: 10, gold: 15, mead: 3),
+        new_star_glory: 3,
+        curse_turns: 7,
+    ),
 )

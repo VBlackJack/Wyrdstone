@@ -1020,16 +1020,18 @@ pub enum PlayMode {
     WeeklyChallenge,
     BossRaids,
     Expedition,
+    Voyage,
 }
 
 impl PlayMode {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::DailyTrial,
         Self::YggdrasilTrials,
         Self::ValhallaBlitz,
         Self::WeeklyChallenge,
         Self::BossRaids,
         Self::Expedition,
+        Self::Voyage,
     ];
 
     pub const fn name_key(self) -> &'static str {
@@ -1040,6 +1042,7 @@ impl PlayMode {
             Self::WeeklyChallenge => "city.panel.weekly.button",
             Self::BossRaids => "city.panel.raids.button",
             Self::Expedition => "city.panel.expedition.button",
+            Self::Voyage => "voyage.mode.name",
         }
     }
 
@@ -1051,6 +1054,7 @@ impl PlayMode {
             Self::WeeklyChallenge => "mode.unlock.weekly",
             Self::BossRaids => "mode.unlock.raids",
             Self::Expedition => "mode.unlock.expedition",
+            Self::Voyage => "mode.unlock.voyage",
         }
     }
 }
