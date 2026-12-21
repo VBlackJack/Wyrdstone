@@ -1442,7 +1442,7 @@ fn spawn_result_ui(
                                                 }
                                             },
                                         );
-                                        if session.can_use_last_stand() {
+                                        if ctx.can_offer_last_stand() {
                                             let ls_cost = last_stand_cost();
                                             let can_afford_ls =
                                                 ctx.city.resources.can_afford(&ls_cost);

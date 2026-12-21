@@ -946,6 +946,7 @@ pub fn tick_board_animation(
                     play_sfx(&mut commands, &sound_bank, SfxKind::Victory);
                     haptics.send(HapticEvent(HapticKind::Victory));
                     input_state.dirty_hud = true;
+                    input_state.valhalla_bonus_shown = false;
                     input_state.phase = BoardAnimPhase::VictoryCelebration {
                         elapsed: 0.0,
                         duration: ctx.anim_duration(1.6),
@@ -1412,7 +1413,7 @@ pub fn tick_board_animation(
                 ctx.city.stats.record_clear(report.stats);
                 {
                     let today = crate::state::today_day_index();
-                    ctx.city.daily_bounties.ensure_for_day(today);
+                    ctx.roll_daily_bounties(today);
                     ctx.city.daily_bounties.record_progress(
                         DailyBountyKind::ClearRunes,
                         report.stats.runes_cleared as u32,
@@ -1834,6 +1835,7 @@ pub fn tick_board_animation(
                                         .min(VICTORY_MAX_SECS),
                                 );
                                 input_state.dirty_hud = true;
+                                input_state.valhalla_bonus_shown = false;
                                 input_state.phase = BoardAnimPhase::VictoryCelebration {
                                     elapsed: 0.0,
                                     duration: victory_secs,
@@ -2045,25 +2047,25 @@ pub fn tick_board_animation(
                                 session,
                                 &input_state,
                             );
-                            let bonus_pts = ctx.data.balance.remaining_move_bonus;
-                            let label = if burst_index == 1 && session.moves_left > 0 {
-                                ctx.data.i18n.t_fmt(
-                                    "match3.valhalla.bonus",
-                                    &[("pts", (session.moves_left * bonus_pts).to_string())],
-                                )
-                            } else {
-                                ctx.data
+                            // The move bonus was scored once: later strikes are decoration.
+                            let bonus = session
+                                .moves_left
+                                .saturating_mul(ctx.data.balance.remaining_move_bonus);
+                            if !input_state.valhalla_bonus_shown && bonus > 0 {
+                                input_state.valhalla_bonus_shown = true;
+                                let label = ctx
+                                    .data
                                     .i18n
-                                    .t_fmt("match3.popup.score", &[("n", bonus_pts.to_string())])
-                            };
-                            spawn_floating_score(
-                                &mut commands,
-                                &[burst_cells[0]],
-                                label,
-                                COLOR_ACCENT_GOLD,
-                                32.0,
-                                &input_state,
-                            );
+                                    .t_fmt("match3.valhalla.bonus", &[("pts", bonus.to_string())]);
+                                spawn_floating_score(
+                                    &mut commands,
+                                    &[burst_cells[0]],
+                                    label,
+                                    COLOR_ACCENT_GOLD,
+                                    32.0,
+                                    &input_state,
+                                );
+                            }
                             play_sfx(&mut commands, &sound_bank, SfxKind::MatchCombo(burst_index));
                         }
                     }
@@ -2218,7 +2220,7 @@ fn enter_defeat_beat(
 }
 
 /// Returns true when the Match-3 scene transitions in-place to a new stage (e.g. Ragnarok Gauntlet).
-fn finalize_level_transition(
+pub(super) fn finalize_level_transition(
     commands: &mut Commands,
     ctx: &mut GameContext,
     sound_bank: &SoundBank,
@@ -2281,6 +2283,9 @@ fn finalize_level_transition(
         ctx.last_mastery_rank_up = None;
         if outcome == LevelOutcome::Victory {
             let before_modes_mask = ctx.city.unlocked_modes_mask();
+            let glory_before = ctx.city.glory;
+            // A solved Trial replayed for nothing new earns its consolation and no progression.
+            let mut trial_replay = false;
             if ctx.tutorial_step == 1 {
                 ctx.tutorial_step = 2;
             }
@@ -2354,13 +2359,15 @@ fn finalize_level_transition(
                 }
             } else if building_id == wyrdstone_core::TRIAL_BUILDING_ID {
                 if let Some(trial) = ctx.data.trial_by_id(&level_id).cloned() {
-                    let (first_clear, hit_par, glory, awarded) =
-                        ctx.city.record_trial_victory(&trial, trial_moves_used);
-                    ctx.last_rewards = awarded;
-                    ctx.last_glory_reward = glory;
-                    ctx.last_trial_par = Some(hit_par);
-                    ctx.last_trial_first_clear = first_clear;
-                    ctx.last_stars = if hit_par { 3 } else { 2 };
+                    let s = &mut *ctx;
+                    let victory =
+                        s.city
+                            .record_trial_victory(&trial, trial_moves_used, &s.data.balance);
+                    trial_replay = !victory.first_clear && !victory.first_par;
+                    ctx.last_rewards = victory.resources;
+                    ctx.last_trial_par = Some(victory.hit_par);
+                    ctx.last_trial_first_clear = victory.first_clear;
+                    ctx.last_stars = if victory.hit_par { 3 } else { 2 };
                 }
             } else if building_id == wyrdstone_core::expedition::EXPEDITION_BUILDING_ID {
                 let wave = ctx.active_expedition.as_ref().map(|r| r.wave).unwrap_or(1);
@@ -2390,6 +2397,10 @@ fn finalize_level_transition(
                     SKALD_XP_BOARD_WIN
                 };
                 ctx.city.skald_pass.add_xp(exp_xp);
+                ctx.roll_daily_bounties(crate::state::today_day_index());
+                ctx.city
+                    .daily_bounties
+                    .record_progress(DailyBountyKind::WinBoards, 1);
                 if ctx
                     .active_expedition
                     .as_ref()
@@ -2409,32 +2420,31 @@ fn finalize_level_transition(
                 next_state.set(AppState::FjordCity);
                 return false;
             } else if let Some(ref boss) = boss_def {
-                ctx.last_glory_reward = boss.glory_reward;
                 ctx.city.record_boss_victory_with_rewards(boss, &rewards);
                 ctx.last_rewards = rewards;
             } else if building_id == wyrdstone_core::BLITZ_BUILDING_ID {
-                let (medal, glory, is_new_best) =
+                let (medal, _, is_new_best) =
                     ctx.city
                         .record_blitz_run(score, &rewards, &ctx.data.balance);
                 ctx.last_blitz_medal = Some(medal);
                 ctx.last_blitz_new_best = is_new_best;
-                ctx.last_glory_reward = glory;
             } else if building_id == wyrdstone_core::WEEKLY_CHALLENGE_BUILDING_ID {
                 let week_idx =
-                    wyrdstone_core::weekly_challenge_week_index(crate::state::today_day_index());
-                let (medal, is_new_best, total_res, bonus_glory) = ctx
+                    wyrdstone_core::weekly_week_from_level_id(&level_id).unwrap_or_else(|| {
+                        wyrdstone_core::weekly_challenge_week_index(crate::state::today_day_index())
+                    });
+                let (medal, is_new_best, total_res, _) = ctx
                     .city
                     .record_weekly_challenge_run(week_idx, score, &rewards);
                 ctx.last_weekly_medal = Some(medal);
                 ctx.last_weekly_new_best = is_new_best;
                 ctx.last_rewards = total_res;
-                ctx.last_glory_reward = bonus_glory;
             } else if building_id == wyrdstone_core::level::DAILY_TRIAL_BUILDING_ID {
-                let streak = ctx.city.record_daily_victory(
-                    crate::state::today_day_index(),
-                    &rewards,
-                    &ctx.data.balance,
-                );
+                let day = wyrdstone_core::daily_day_from_level_id(&level_id)
+                    .unwrap_or_else(crate::state::today_day_index);
+                let streak = ctx
+                    .city
+                    .record_daily_victory(day, &rewards, &ctx.data.balance);
                 ctx.last_rewards = wyrdstone_core::CityState::scale_daily_rewards_with(
                     &rewards,
                     streak,
@@ -2458,40 +2468,43 @@ fn finalize_level_transition(
                     ctx.last_mastery_rank_up = Some((building_id.clone(), new_stars, tool));
                 }
             }
-            ctx.last_discovered_relic_key = ctx
-                .city
-                .discover_next_relic_for_building(&building_id, &ctx.data.collections);
-            ctx.city
-                .daily_bounties
-                .ensure_for_day(crate::state::today_day_index());
-            ctx.city
-                .daily_bounties
-                .record_progress(DailyBountyKind::WinBoards, 1);
-            ctx.city.record_endless_decree_progress(
-                &ctx.data.quests,
-                wyrdstone_core::EndlessDecreeKind::WinRaids,
-                1,
-            );
-            if boss_def.is_some() || building_id == wyrdstone_core::GAUNTLET_BUILDING_ID {
+            ctx.last_discovered_relic_key = None;
+            ctx.last_skald_xp_gained = 0;
+            if !trial_replay {
+                ctx.last_discovered_relic_key = ctx
+                    .city
+                    .discover_next_relic_for_building(&building_id, &ctx.data.collections);
+                ctx.roll_daily_bounties(crate::state::today_day_index());
+                ctx.city
+                    .daily_bounties
+                    .record_progress(DailyBountyKind::WinBoards, 1);
                 ctx.city.record_endless_decree_progress(
                     &ctx.data.quests,
-                    wyrdstone_core::EndlessDecreeKind::DefeatBosses,
+                    wyrdstone_core::EndlessDecreeKind::WinRaids,
                     1,
                 );
+                if boss_def.is_some() || building_id == wyrdstone_core::GAUNTLET_BUILDING_ID {
+                    ctx.city.record_endless_decree_progress(
+                        &ctx.data.quests,
+                        wyrdstone_core::EndlessDecreeKind::DefeatBosses,
+                        1,
+                    );
+                }
+                let skald_xp = if building_id == wyrdstone_core::GAUNTLET_BUILDING_ID
+                    || building_id == wyrdstone_core::BOSS_RAID_BUILDING_ID
+                {
+                    SKALD_XP_BOSS_WIN
+                } else if building_id == wyrdstone_core::level::DAILY_TRIAL_BUILDING_ID
+                    || building_id == wyrdstone_core::WEEKLY_CHALLENGE_BUILDING_ID
+                {
+                    SKALD_XP_DAILY_WIN
+                } else {
+                    SKALD_XP_BOARD_WIN
+                };
+                ctx.city.skald_pass.add_xp(skald_xp);
+                ctx.last_skald_xp_gained = skald_xp;
             }
-            let skald_xp = if building_id == wyrdstone_core::GAUNTLET_BUILDING_ID
-                || building_id == wyrdstone_core::BOSS_RAID_BUILDING_ID
-            {
-                SKALD_XP_BOSS_WIN
-            } else if building_id == wyrdstone_core::level::DAILY_TRIAL_BUILDING_ID
-                || building_id == wyrdstone_core::WEEKLY_CHALLENGE_BUILDING_ID
-            {
-                SKALD_XP_DAILY_WIN
-            } else {
-                SKALD_XP_BOARD_WIN
-            };
-            ctx.city.skald_pass.add_xp(skald_xp);
-            ctx.last_skald_xp_gained = skald_xp;
+            ctx.last_glory_reward = ctx.city.glory.saturating_sub(glory_before);
             ctx.last_unlocked_modes = wyrdstone_core::newly_unlocked_modes(
                 before_modes_mask,
                 ctx.city.unlocked_modes_mask(),
@@ -2505,7 +2518,7 @@ fn finalize_level_transition(
                 ctx.city.record_level_defeat(&level_id);
             }
             if building_id == wyrdstone_core::expedition::EXPEDITION_BUILDING_ID {
-                ctx.active_expedition = None;
+                ctx.fail_expedition();
             }
             if building_id == wyrdstone_core::GAUNTLET_BUILDING_ID {
                 if let Some(run) = ctx.active_gauntlet.take() {
@@ -2526,6 +2539,7 @@ fn finalize_level_transition(
             }
             ctx.last_discovered_relic_key = None;
         }
+        ctx.restore_entropy_rng();
         ctx.active_modal = ActiveModal::None;
         ctx.persist();
         next_state.set(AppState::LevelResult);

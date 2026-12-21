@@ -43,6 +43,16 @@ use crate::turn::ClearStatsDelta;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
+/// What one Yggdrasil Trial victory earned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrialVictory {
+    pub first_clear: bool,
+    pub hit_par: bool,
+    pub first_par: bool,
+    pub glory: u32,
+    pub resources: ResourceBundle,
+}
+
 /// Minimum Glory that unlocks Boss Raids early alongside Hall progression.
 pub const BOSS_RAIDS_UNLOCK_GLORY: u32 = 50;
 
@@ -1205,6 +1215,21 @@ impl CityState {
         Some((reward, xp))
     }
 
+    /// Rolls the bounty board over to `day_index`, first paying every completed bounty that was
+    /// left unclaimed. Returns what was paid (zero when nothing was).
+    pub fn ensure_daily_bounties(&mut self, day_index: u64) -> ResourceBundle {
+        let mut paid = ResourceBundle::default();
+        if day_index > self.daily_bounties.day_index {
+            for idx in 0..self.daily_bounties.bounties.len() {
+                if let Some((reward, _)) = self.try_claim_bounty(idx) {
+                    paid.add(&reward);
+                }
+            }
+        }
+        self.daily_bounties.ensure_for_day(day_index);
+        paid
+    }
+
     /// Claims one unlocked tier (`1..=10`) on the free Skald's Path reward track.
     pub fn try_claim_skald_tier(
         &mut self,
@@ -1525,7 +1550,7 @@ impl CityState {
         balance: &BalanceConfig,
     ) -> Result<(), &'static str> {
         if self.crafted_amulets.contains(&amulet.id) {
-            self.equipped_amulet = Some(amulet.id.clone());
+            self.equip_primary_amulet(&amulet.id);
             return Ok(());
         }
         if !self.resources.can_afford(&amulet.cost) {
@@ -1559,9 +1584,36 @@ impl CityState {
         self.resources.subtract(&cost);
         let next = (current + 1).min(MAX_AMULET_TIER);
         self.amulet_tiers.insert(amulet.id.clone(), next);
-        self.equipped_amulet = Some(amulet.id.clone());
         self.glory = self.glory.saturating_add(balance.amulet_glory);
         Ok(next)
+    }
+
+    /// Puts an amulet in the primary slot; taking it from the second slot swaps the two.
+    fn equip_primary_amulet(&mut self, amulet_id: &str) {
+        let previous = self.equipped_amulet.replace(amulet_id.to_string());
+        if self.equipped_amulet_secondary.as_deref() == Some(amulet_id) {
+            self.equipped_amulet_secondary = previous;
+        }
+    }
+
+    /// Moves the primary slot to the next crafted amulet that the second slot does not hold.
+    pub fn cycle_primary_amulet(&mut self, amulets: &[AmuletDef]) {
+        let choices: Vec<&str> = amulets
+            .iter()
+            .map(|a| a.id.as_str())
+            .filter(|id| {
+                self.amulet_tier(id) > 0 && self.equipped_amulet_secondary.as_deref() != Some(*id)
+            })
+            .collect();
+        if choices.is_empty() {
+            return;
+        }
+        let next = self
+            .equipped_amulet
+            .as_deref()
+            .and_then(|current| choices.iter().position(|id| *id == current))
+            .map_or(0, |i| (i + 1) % choices.len());
+        self.equipped_amulet = Some(choices[next].to_string());
     }
 
     /// Scales an amulet's base effect to an explicit tier (`1..=3`).
@@ -1681,8 +1733,10 @@ impl CityState {
 
     /// Brews a single-raid Runeforge War Draught for the next expedition/raid.
     pub fn try_brew_war_draught(&mut self, draught: WarDraught) -> Result<(), &'static str> {
-        if self.active_war_draught == Some(draught) {
-            return Err("city.panel.shop.draught_active");
+        match self.active_war_draught {
+            Some(active) if active == draught => return Err("city.panel.shop.draught_active"),
+            Some(_) => return Err("city.panel.shop.draught_busy"),
+            None => {}
         }
         let cost = draught.cost();
         if !self.resources.can_afford(&cost) {
@@ -1817,7 +1871,10 @@ impl CityState {
         rewards: &ResourceBundle,
         balance: &BalanceConfig,
     ) -> u32 {
-        let new_streak = if self.stats.last_daily_day_index > 0
+        let new_streak = if self.stats.last_daily_day_index >= day_index {
+            // An older day never breaks the streak.
+            self.stats.daily_streak.max(1)
+        } else if self.stats.last_daily_day_index > 0
             && self.stats.last_daily_day_index.saturating_add(1) == day_index
         {
             (self.stats.daily_streak % MAX_DAILY_STREAK_CYCLE).saturating_add(1)
@@ -1826,7 +1883,7 @@ impl CityState {
         };
         let scaled_rewards = Self::scale_daily_rewards_with(rewards, new_streak, balance);
         self.resources.add(&scaled_rewards);
-        self.stats.last_daily_day_index = day_index;
+        self.stats.last_daily_day_index = self.stats.last_daily_day_index.max(day_index);
         self.stats.daily_streak = new_streak;
         self.stats.best_daily_streak = self.stats.best_daily_streak.max(new_streak);
         self.stats.daily_completions = self.stats.daily_completions.saturating_add(1);
@@ -2163,29 +2220,39 @@ impl CityState {
         (medal, glory, is_new_best)
     }
 
-    /// Records a Yggdrasil Trial puzzle victory, granting first-clear & first-Par rewards once.
-    /// Returns `(is_first_clear, hit_par, glory_awarded, resources_awarded)`.
+    /// Records a Yggdrasil Trial puzzle victory. Full spoils on the first clear and the Par
+    /// bonus on the first Par; a replay that earns neither gets a small consolation.
     pub fn record_trial_victory(
         &mut self,
         trial: &TrialDef,
         moves_used: u32,
-    ) -> (bool, bool, u32, ResourceBundle) {
-        let is_first_clear = self.completed_trials.insert(trial.id.clone());
+        balance: &BalanceConfig,
+    ) -> TrialVictory {
+        let first_clear = self.completed_trials.insert(trial.id.clone());
         let hit_par = moves_used <= trial.par_moves;
-        let is_first_par = hit_par && self.par_trials.insert(trial.id.clone());
-        let mut glory_awarded = 0u32;
-        let mut resources_awarded = ResourceBundle::default();
-        if is_first_clear {
-            resources_awarded.add(&trial.first_clear_rewards);
-            self.resources.add(&trial.first_clear_rewards);
-            glory_awarded = glory_awarded.saturating_add(trial.first_clear_glory);
+        let first_par = hit_par && self.par_trials.insert(trial.id.clone());
+        let mut glory = 0u32;
+        let mut resources = ResourceBundle::default();
+        if first_clear {
+            resources.add(&trial.first_clear_rewards);
+            glory = glory.saturating_add(trial.first_clear_glory);
         }
-        if is_first_par {
-            glory_awarded = glory_awarded.saturating_add(TRIAL_PAR_BONUS_GLORY);
+        if first_par {
+            glory = glory.saturating_add(TRIAL_PAR_BONUS_GLORY);
         }
-        self.glory = self.glory.saturating_add(glory_awarded);
+        if !first_clear && !first_par {
+            resources.add(&balance.trial_replay_reward);
+        }
+        self.resources.add(&resources);
+        self.glory = self.glory.saturating_add(glory);
         self.stats.total_victories = self.stats.total_victories.saturating_add(1);
-        (is_first_clear, hit_par, glory_awarded, resources_awarded)
+        TrialVictory {
+            first_clear,
+            hit_par,
+            first_par,
+            glory,
+            resources,
+        }
     }
 
     /// Records the outcome of a Ragnarok Gauntlet boss-rush attempt and returns total Glory awarded.

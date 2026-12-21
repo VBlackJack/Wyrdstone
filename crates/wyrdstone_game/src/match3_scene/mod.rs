@@ -371,6 +371,8 @@ pub struct Match3InputState {
     pub confirm_loki_shuffle: bool,
     pub confirm_restart: bool,
     pub skip_valhalla: bool,
+    /// The end-of-level move bonus popup was already shown.
+    pub valhalla_bonus_shown: bool,
     pub reduced_motion: bool,
     pub idle_secs: f32,
     pub hint_pair: Option<(CellPos, CellPos)>,
@@ -1399,10 +1401,7 @@ fn execute_patron_fury(
     else {
         return;
     };
-    ctx_ref
-        .city
-        .daily_bounties
-        .ensure_for_day(crate::state::today_day_index());
+    ctx_ref.roll_daily_bounties(crate::state::today_day_index());
     ctx_ref
         .city
         .daily_bounties
@@ -1864,30 +1863,21 @@ pub fn handle_match3_hud_buttons(
                     input_state.dirty_hud = true;
                     continue;
                 }
-                let was_expedition = ctx
-                    .active_session
-                    .as_ref()
-                    .map(|s| {
-                        s.level.building_id == wyrdstone_core::expedition::EXPEDITION_BUILDING_ID
-                    })
-                    .unwrap_or(false);
-                if was_expedition {
-                    ctx.active_expedition = None;
-                }
                 if ctx
                     .active_session
-                    .as_ref()
-                    .is_some_and(|s| s.level.building_id == wyrdstone_core::GAUNTLET_BUILDING_ID)
+                    .as_mut()
+                    .is_some_and(|s| s.bank_weekly_run())
                 {
-                    ctx.active_gauntlet = None;
+                    anim::finalize_level_transition(
+                        &mut commands,
+                        &mut ctx,
+                        &sound_bank,
+                        &mut input_state,
+                        &mut next_state,
+                    );
+                    return;
                 }
-                let is_trial_retreat = ctx.active_session.as_ref().is_some_and(|s| s.is_trial);
-                if !is_trial_retreat {
-                    ctx.city.reset_win_streak();
-                }
-                ctx.persist();
-                ctx.active_session = None;
-                ctx.armed_tool = None;
+                ctx.abandon_active_session();
                 ctx.active_modal = ActiveModal::None;
                 scroll_mem.modal_offset_y = 0.0;
                 next_state.set(AppState::FjordCity);

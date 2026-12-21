@@ -48,17 +48,18 @@ pub use boss::{
 pub use city::{
     validate_city_content, AmuletDef, AmuletEffect, BuildingDef, CityBonuses, CityState, ClanStats,
     CollectionDef, DivineSynergy, QuestCondition, QuestDef, ResourceBundle, ResourceKind,
-    ToolInventory, ToolRecipeDef, WarDraught, COLLECTION_RECHARGE_REWARD_PCT, HUB_BUILDING_ID,
-    MASTERY_HARVEST_PCT_AT_4_STARS, MASTERY_HARVEST_PCT_AT_5_STARS, MASTERY_SPOILS_PCT_PER_STAR,
-    MAX_DAILY_STREAK_CYCLE, MAX_MASTERY_STARS,
+    ToolInventory, ToolRecipeDef, TrialVictory, WarDraught, COLLECTION_RECHARGE_REWARD_PCT,
+    HUB_BUILDING_ID, MASTERY_HARVEST_PCT_AT_4_STARS, MASTERY_HARVEST_PCT_AT_5_STARS,
+    MASTERY_SPOILS_PCT_PER_STAR, MAX_DAILY_STREAK_CYCLE, MAX_MASTERY_STARS,
 };
 pub use expedition::{
     ExpeditionBoon, ExpeditionOath, ExpeditionRelic, ExpeditionRun, EXPEDITION_BUILDING_ID,
 };
 pub use i18n::{I18nCatalog, Language};
 pub use level::{
-    BlitzMedal, DailyBlessing, LevelDef, LevelOutcome, LevelSession, Objective, ObjectiveProgress,
-    ThreatRating, BLITZ_BUILDING_ID, DAILY_TRIAL_BUILDING_ID,
+    daily_day_from_level_id, weekly_week_from_level_id, BlitzMedal, DailyBlessing, LevelDef,
+    LevelOutcome, LevelSession, Objective, ObjectiveProgress, ThreatRating, BLITZ_BUILDING_ID,
+    DAILY_TRIAL_BUILDING_ID,
 };
 pub use patron::{PatronGod, FURY_CHARGE_MAX};
 pub use retention::{
@@ -84,8 +85,8 @@ pub use retention::{
     SKALD_PASS_XP_PER_TIER, SKALD_XP_BOARD_WIN, SKALD_XP_BOSS_WIN, SKALD_XP_DAILY_WIN,
     VALKYRIE_AID_TIER1_FAILS, VALKYRIE_AID_TIER1_MOVES, VALKYRIE_AID_TIER1_SECS,
     VALKYRIE_AID_TIER2_FAILS, VALKYRIE_AID_TIER2_FURY, VALKYRIE_AID_TIER2_MOVES,
-    VALKYRIE_AID_TIER2_SECS, WEEKLY_CHALLENGE_BUILDING_ID, WEEKLY_MEDAL_THRESHOLDS,
-    WONDER_MAX_STAGE,
+    VALKYRIE_AID_TIER2_SECS, WEEKLY_CHALLENGE_BUILDING_ID, WEEKLY_GOLD_MEDAL,
+    WEEKLY_MEDAL_THRESHOLDS, WONDER_MAX_STAGE,
 };
 pub use save::{GameDataBundle, SaveData};
 pub use text::{

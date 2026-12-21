@@ -29,7 +29,7 @@ use wyrdstone_core::save::{DEFAULT_BGM_VOLUME, DEFAULT_SFX_VOLUME};
 use wyrdstone_core::{
     last_stand_cost, ActiveTool, BalanceConfig, CityState, DailyBlessing, ExpeditionRun,
     GameDataBundle, GauntletRun, Language, LevelOutcome, LevelSession, OfflineVaultSummary,
-    ResourceBundle, SaveData, HUB_BUILDING_ID,
+    ResourceBundle, SaveData, HUB_BUILDING_ID, OFFLINE_VAULT_MIN_ABSENCE_SECS,
 };
 
 /// File name of the primary save inside the platform data directory.
@@ -155,7 +155,16 @@ pub struct GameContext {
     pub celebration_message: Option<String>,
     pub celebration_timer_secs: f32,
     pub pending_dialogue: Option<ChapterDialogue>,
+    /// Offline vault already credited to the city, waiting for the player to read the receipt.
     pub pending_offline_vault: Option<OfflineVaultSummary>,
+    /// Latest wall-clock instant the running game has seen (never serialized).
+    pub wall_clock_seen_unix_secs: u64,
+    /// Bounties paid automatically at a day change and not announced yet.
+    pub pending_bounty_payout: ResourceBundle,
+    /// Expedition lost on the result screen, kept in memory so Last Stand can revive it.
+    pub defeated_expedition: Option<ExpeditionRun>,
+    /// True while `rng` runs on the fixed seed of a Trial.
+    trial_seeded: bool,
     pub last_stand_pre_defeat_streak: u32,
     pub last_skald_xp_gained: u32,
     pub last_unlocked_modes: Vec<wyrdstone_core::PlayMode>,
@@ -291,7 +300,7 @@ impl GameContext {
 
         let now = now_unix_secs();
         let today = today_day_index();
-        let mut pending_offline_vault = None;
+        let mut last_saved_unix_secs = 0;
         let (city, has_existing_save, regen_anchor) = match loaded_save {
             Some(mut saved) => {
                 data.i18n.set_language(saved.language);
@@ -327,19 +336,13 @@ impl GameContext {
                     let cap = saved.city.max_energy(&data.balance);
                     saved.city.energy = cap;
                 }
-                pending_offline_vault = saved.city.compute_offline_vault(
-                    &data.buildings,
-                    saved.last_saved_unix_secs,
-                    now,
-                );
+                last_saved_unix_secs = saved.last_saved_unix_secs;
                 saved.city.sanitize_collections(&data.collections);
-                saved.city.daily_bounties.ensure_for_day(today);
                 let progressed = has_saved_progress(&saved.city, tutorial_step);
                 (saved.city, progressed || has_unreadable_save, anchor)
             }
             None => {
-                let mut fresh = CityState::new(&data.balance);
-                fresh.daily_bounties.ensure_for_day(today);
+                let fresh = CityState::new(&data.balance);
                 (fresh, has_unreadable_save, now)
             }
         };
@@ -351,7 +354,7 @@ impl GameContext {
             .unwrap_or_else(|| HUB_BUILDING_ID.to_string());
         let regen_secs = data.balance.energy_regen_seconds as f32;
 
-        Self {
+        let mut ctx = Self {
             data,
             city,
             has_existing_save,
@@ -395,7 +398,11 @@ impl GameContext {
             celebration_message: None,
             celebration_timer_secs: 0.0,
             pending_dialogue: None,
-            pending_offline_vault,
+            pending_offline_vault: None,
+            wall_clock_seen_unix_secs: last_saved_unix_secs,
+            pending_bounty_payout: ResourceBundle::default(),
+            defeated_expedition: None,
+            trial_seeded: false,
             last_stand_pre_defeat_streak: 0,
             last_skald_xp_gained: 0,
             last_unlocked_modes: Vec::new(),
@@ -411,7 +418,98 @@ impl GameContext {
             primary_copied_aside,
             newer_backup_preserved,
             rng: StdRng::from_entropy(),
+        };
+        ctx.observe_wall_clock(now);
+        ctx.roll_daily_bounties(today);
+        ctx
+    }
+
+    /// Credits the offline vault for the time the game did not run since it was last seen
+    /// (closed, suspended or asleep), saving at once so a period is never paid twice.
+    pub fn observe_wall_clock(&mut self, now: u64) {
+        let seen = self.wall_clock_seen_unix_secs;
+        // Moved first: the save below looks at the clock again.
+        self.wall_clock_seen_unix_secs = seen.max(now);
+        let Some(summary) = self
+            .city
+            .compute_offline_vault(&self.data.buildings, seen, now)
+        else {
+            return;
+        };
+        self.city
+            .claim_offline_vault(&summary, &self.data.buildings, now);
+        match self.pending_offline_vault.as_mut() {
+            Some(receipt) => {
+                receipt.elapsed_secs += summary.elapsed_secs;
+                receipt.capped_secs += summary.capped_secs;
+                receipt.cycles += summary.cycles;
+                receipt.rewards.add(&summary.rewards);
+            }
+            None => self.pending_offline_vault = Some(summary),
         }
+        // A read-only session keeps the credit in memory, as it does all its progress.
+        if !self.save_read_only {
+            self.persist();
+        }
+    }
+
+    /// Rolls the bounty board over, paying what was completed and left unclaimed.
+    pub fn roll_daily_bounties(&mut self, today: u64) {
+        let paid = self.city.ensure_daily_bounties(today);
+        self.pending_bounty_payout.add(&paid);
+    }
+
+    /// Leaves a Trial's fixed seed behind.
+    pub fn restore_entropy_rng(&mut self) {
+        if self.trial_seeded {
+            self.rng = StdRng::from_entropy();
+            self.trial_seeded = false;
+        }
+    }
+
+    /// Settles what the previous board left behind before another one is launched.
+    fn prepare_launch(&mut self) {
+        self.forfeit_gauntlet();
+        self.defeated_expedition = None;
+        self.restore_entropy_rng();
+    }
+
+    /// Ends a running Gauntlet, paying the stages already cleared as a defeat would.
+    pub fn forfeit_gauntlet(&mut self) {
+        if let Some(run) = self.active_gauntlet.take() {
+            self.city
+                .record_gauntlet_result(run.stages_cleared(), false, &run.total_rewards);
+        }
+    }
+
+    /// Retreats from the running board.
+    pub fn abandon_active_session(&mut self) {
+        if let Some(session) = self.active_session.take() {
+            if session.level.building_id == wyrdstone_core::EXPEDITION_BUILDING_ID {
+                self.active_expedition = None;
+            }
+            if !session.is_trial {
+                self.city.reset_win_streak();
+            }
+        }
+        self.forfeit_gauntlet();
+        self.restore_entropy_rng();
+        self.armed_tool = None;
+        self.persist();
+    }
+
+    /// Ends the Expedition after a lost wave. The run leaves the save immediately.
+    pub fn fail_expedition(&mut self) {
+        self.defeated_expedition = self.active_expedition.take();
+    }
+
+    /// True when the defeat screen may sell Last Stand for the current board.
+    pub fn can_offer_last_stand(&self) -> bool {
+        self.active_session.as_ref().is_some_and(|session| {
+            session.can_use_last_stand()
+                && (session.level.building_id != wyrdstone_core::EXPEDITION_BUILDING_ID
+                    || self.defeated_expedition.is_some())
+        })
     }
 
     /// Toggles an exclusive modal overlay and clears transient confirmation flags.
@@ -474,6 +572,7 @@ impl GameContext {
     /// While the existing save is unreadable (`save_read_only`), nothing is written until the
     /// unreadable file has been copied aside.
     pub fn persist(&mut self) {
+        self.observe_wall_clock(now_unix_secs());
         if let Err(err) = self.persist_checked() {
             warn!("Wyrdstone save write skipped or failed: {err}");
         }
@@ -736,12 +835,16 @@ impl GameContext {
         self.open_inspector_upgrade_tab = false;
         self.pending_dialogue = None;
         self.pending_offline_vault = None;
+        self.wall_clock_seen_unix_secs = now_unix_secs();
+        self.pending_bounty_payout = ResourceBundle::default();
+        self.defeated_expedition = None;
+        self.restore_entropy_rng();
         self.last_stand_pre_defeat_streak = 0;
         self.last_unlocked_modes.clear();
         self.last_mastery_rank_up = None;
         self.shortage_guidance = None;
         self.city.sanitize_collections(&self.data.collections);
-        self.city.daily_bounties.ensure_for_day(today_day_index());
+        self.roll_daily_bounties(today_day_index());
         self.energy_regen_anchor_unix_secs = now_unix_secs();
         self.has_existing_save = true;
         self.persist_checked().map_err(|e| {
@@ -808,12 +911,16 @@ impl GameContext {
         self.celebration_timer_secs = 0.0;
         self.pending_dialogue = None;
         self.pending_offline_vault = None;
+        self.wall_clock_seen_unix_secs = now_unix_secs();
+        self.pending_bounty_payout = ResourceBundle::default();
+        self.defeated_expedition = None;
+        self.restore_entropy_rng();
         self.last_stand_pre_defeat_streak = 0;
         self.last_unlocked_modes.clear();
         self.last_mastery_rank_up = None;
         self.shortage_guidance = None;
         self.city.sanitize_collections(&self.data.collections);
-        self.city.daily_bounties.ensure_for_day(today_day_index());
+        self.roll_daily_bounties(today_day_index());
         self.energy_regen_anchor_unix_secs = now_unix_secs();
         self.has_existing_save = true;
         self.persist();
@@ -849,14 +956,18 @@ impl GameContext {
         let Some(session) = self.active_session.as_ref() else {
             return Err("city.error.level_not_found");
         };
-        if !session.can_use_last_stand() {
+        if !self.can_offer_last_stand() {
             return Err("city.error.level_not_found");
         }
+        let is_expedition = session.level.building_id == wyrdstone_core::EXPEDITION_BUILDING_ID;
         let cost = last_stand_cost();
         if !self.city.resources.can_afford(&cost) {
             return Err("city.error.not_enough_resources");
         }
         self.city.resources.subtract(&cost);
+        if is_expedition {
+            self.active_expedition = self.defeated_expedition.take();
+        }
         self.city.stats.win_streak = self.last_stand_pre_defeat_streak;
         self.city.stats.best_win_streak = self
             .city
@@ -878,6 +989,7 @@ impl GameContext {
         let day_idx = today_day_index();
         let level_def =
             wyrdstone_core::LevelDef::daily_challenge_with(day_idx, &self.data.balance.daily);
+        self.prepare_launch();
         let amulet = self.city.active_amulet_effect(&self.data.amulets);
         let city_bonuses = self.city.compute_bonuses(&self.data.balance);
         let mut session = LevelSession::start_full(
@@ -909,6 +1021,7 @@ impl GameContext {
         if !self.city.try_spend_energy(&self.data.balance) {
             return Err("city.error.not_enough_energy");
         }
+        self.prepare_launch();
         let amulet = self.city.active_amulet_effect(&self.data.amulets);
         let city_bonuses = self.city.compute_bonuses(&self.data.balance);
         let mut session = LevelSession::start_valhalla_blitz_with(
@@ -936,9 +1049,12 @@ impl GameContext {
             return Err("city.error.not_enough_energy");
         }
         let day_idx = today_day_index();
-        let week_idx = wyrdstone_core::weekly_challenge_week_index(day_idx);
+        // A clock set back keeps playing the latest week, so the run can still be recorded.
+        let week_idx = wyrdstone_core::weekly_challenge_week_index(day_idx)
+            .max(self.city.weekly_challenge.week_index);
         self.city.weekly_challenge.ensure_for_week(week_idx);
         let level_def = wyrdstone_core::LevelDef::weekly_challenge(week_idx);
+        self.prepare_launch();
         let amulet = self.city.active_amulet_effect(&self.data.amulets);
         let city_bonuses = self.city.compute_bonuses(&self.data.balance);
         let mut session = LevelSession::start_full(
@@ -971,6 +1087,7 @@ impl GameContext {
         if !self.city.try_spend_energy(&self.data.balance) {
             return Err("city.error.not_enough_energy");
         }
+        self.prepare_launch();
         let amulet = self.city.active_amulet_effect(&self.data.amulets);
         let city_bonuses = self.city.compute_bonuses(&self.data.balance);
         let mut session = LevelSession::start_full(
@@ -1014,6 +1131,7 @@ impl GameContext {
         if !self.city.try_spend_energy(&self.data.balance) {
             return Err("city.error.not_enough_energy");
         }
+        self.prepare_launch();
         let amulet = self.city.active_amulet_effect(&self.data.amulets);
         let city_bonuses = self.city.compute_bonuses(&self.data.balance);
         let mut session = LevelSession::start_boss_with(
@@ -1047,6 +1165,7 @@ impl GameContext {
                 self.active_modal = ActiveModal::ExpeditionBoons;
                 return Ok(false);
             }
+            self.prepare_launch();
             let amulet = self.city.active_amulet_effect(&self.data.amulets);
             let city_bonuses = self.city.compute_bonuses(&self.data.balance);
             let mut session = LevelSession::start_expedition_wave_full(
@@ -1080,6 +1199,7 @@ impl GameContext {
         if !self.city.try_spend_energy(&self.data.balance) {
             return Err("city.error.not_enough_energy");
         }
+        self.prepare_launch();
         let run = ExpeditionRun::new();
         let amulet = self.city.active_amulet_effect(&self.data.amulets);
         let city_bonuses = self.city.compute_bonuses(&self.data.balance);
@@ -1116,6 +1236,7 @@ impl GameContext {
             return Err("city.error.level_not_found");
         };
         run.apply_boon(boon, &mut self.city);
+        self.prepare_launch();
         let amulet = self.city.active_amulet_effect(&self.data.amulets);
         let city_bonuses = self.city.compute_bonuses(&self.data.balance);
         let mut session = LevelSession::start_expedition_wave_full(
@@ -1149,9 +1270,9 @@ impl GameContext {
         let Ok(session) = LevelSession::start_trial(&trial, &self.data.balance) else {
             return Err("city.error.level_not_found");
         };
+        self.prepare_launch();
         self.rng = StdRng::seed_from_u64(trial.seed);
-        self.active_expedition = None;
-        self.active_gauntlet = None;
+        self.trial_seeded = true;
         self.active_level_id = Some(trial.id);
         self.active_session = Some(session);
         self.active_modal = ActiveModal::None;
@@ -1201,6 +1322,7 @@ impl GameContext {
         if !self.city.try_spend_energy(&self.data.balance) {
             return Err("city.error.not_enough_energy");
         }
+        self.prepare_launch();
         let run = GauntletRun::new(&self.data.bosses);
         let Some(boss_id) = run.current_boss_id() else {
             return Err("city.error.level_not_found");
@@ -1255,21 +1377,19 @@ impl GameContext {
             &mut self.rng,
         );
         session.apply_daily_blessing_with(self.today_blessing(), &self.data.balance.session);
-        let flame = self.city.valhalla_flame_tier();
-        if flame != wyrdstone_core::ValhallaFlameTier::None {
-            session.active_flame_tier = flame;
+        // The move pool and Fury are carried over the run: the loadout adds neither again.
+        let (moves, fury) = (session.moves_left, session.fury);
+        if let Some(draught) = self
+            .active_session
+            .as_ref()
+            .and_then(|previous| previous.active_war_draught)
+        {
+            session.apply_war_draught(draught, &mut self.rng);
         }
-        if let Some(extra) = self.city.secondary_amulet_effect(&self.data.amulets) {
-            if !matches!(extra, wyrdstone_core::AmuletEffect::ExtraMoves(_)) {
-                session.apply_extra_amulet_effect(extra, &mut self.rng);
-            }
-        }
-        let synergies = self.city.active_synergies();
-        for &syn in &synergies {
-            if !matches!(syn, wyrdstone_core::DivineSynergy::TricksterTempo) {
-                session.apply_synergies(&[syn], &mut self.rng);
-            }
-        }
+        self.apply_loadout_extras(&mut session);
+        session.initial_moves = moves;
+        session.moves_left = moves;
+        session.fury = fury;
         self.apply_realm_era_scaling(&mut session);
         self.active_level_id = Some(session.level.id.clone());
         self.active_session = Some(session);
@@ -1440,6 +1560,20 @@ fn has_saved_progress(city: &CityState, tutorial_step: u8) -> bool {
         || city.realm_era > 0
 }
 
+/// Catches a wake-up (sleep, suspended app) before anything records a new save time.
+pub fn watch_wall_clock(mut ctx: ResMut<GameContext>) {
+    let now = now_unix_secs();
+    let seen = ctx.wall_clock_seen_unix_secs;
+    if now <= seen {
+        return;
+    }
+    if seen > 0 && now - seen >= OFFLINE_VAULT_MIN_ABSENCE_SECS {
+        ctx.observe_wall_clock(now);
+    } else {
+        ctx.bypass_change_detection().wall_clock_seen_unix_secs = now;
+    }
+}
+
 /// Regeneration speed as a percentage (100 = base rate), raised by the Mead Hall tier.
 fn regen_speed_pct(city: &CityState, balance: &BalanceConfig) -> u64 {
     100 + u64::from(city.compute_bonuses(balance).energy_regen_speed_pct)
@@ -1533,6 +1667,237 @@ pub fn tick_energy_regen(mut ctx: ResMut<GameContext>) {
     }
     if gained > 0 {
         ctx.persist();
+    }
+}
+
+#[cfg(test)]
+impl GameContext {
+    /// A fresh in-memory context that never touches a save file.
+    fn for_tests() -> Self {
+        let data = GameDataBundle::load_bundled(Language::En).expect("bundled data loads");
+        let city = CityState::new(&data.balance);
+        Self {
+            data,
+            city,
+            has_existing_save: false,
+            selected_building_id: HUB_BUILDING_ID.to_string(),
+            selected_difficulty: 0,
+            active_modal: ActiveModal::None,
+            confirm_reset: false,
+            confirm_import_backup: false,
+            confirm_end_expedition: false,
+            confirm_ascension: false,
+            audio_muted: false,
+            bgm_volume: DEFAULT_BGM_VOLUME,
+            sfx_volume: DEFAULT_SFX_VOLUME,
+            colorblind_mode: false,
+            fast_animations: false,
+            reduced_motion: false,
+            tutorial_step: 0,
+            active_session: None,
+            active_level_id: None,
+            active_expedition: None,
+            active_gauntlet: None,
+            armed_tool: None,
+            last_outcome: None,
+            last_rewards: ResourceBundle::default(),
+            last_score: 0,
+            last_stars: 0,
+            last_daily_streak: None,
+            last_glory_reward: 0,
+            last_blitz_medal: None,
+            last_blitz_new_best: false,
+            last_weekly_medal: None,
+            last_weekly_new_best: false,
+            last_trial_par: None,
+            last_trial_first_clear: false,
+            last_gauntlet_stages: None,
+            last_defeat_out_of_time: false,
+            open_inspector_on_city_enter: false,
+            open_inspector_upgrade_tab: false,
+            last_discovered_relic_key: None,
+            status_notice_key: None,
+            celebration_message: None,
+            celebration_timer_secs: 0.0,
+            pending_dialogue: None,
+            pending_offline_vault: None,
+            wall_clock_seen_unix_secs: now_unix_secs(),
+            pending_bounty_payout: ResourceBundle::default(),
+            defeated_expedition: None,
+            trial_seeded: false,
+            last_stand_pre_defeat_streak: 0,
+            last_skald_xp_gained: 0,
+            last_unlocked_modes: Vec::new(),
+            last_mastery_rank_up: None,
+            shortage_guidance: None,
+            energy_regen_timer: Timer::from_seconds(60.0, TimerMode::Repeating),
+            energy_regen_anchor_unix_secs: 0,
+            save_path: None,
+            save_read_only: false,
+            save_read_only_cause: None,
+            save_read_only_has_progress: false,
+            save_file_verified: false,
+            primary_copied_aside: false,
+            newer_backup_preserved: false,
+            rng: StdRng::seed_from_u64(42),
+        }
+    }
+}
+
+#[cfg(test)]
+mod defect_tests {
+    use super::*;
+    use rand::Rng;
+
+    fn start_and_lose_expedition(ctx: &mut GameContext) {
+        ctx.start_expedition().expect("expedition starts");
+        ctx.active_session.as_mut().expect("session").outcome = LevelOutcome::Defeat;
+        ctx.fail_expedition();
+    }
+
+    fn rich(ctx: &mut GameContext) {
+        ctx.city.resources = ResourceBundle {
+            wood: 10_000,
+            stone: 10_000,
+            gold: 10_000,
+            mead: 10_000,
+        };
+    }
+
+    #[test]
+    fn a_trial_keeps_the_expedition_and_its_seed_ends_with_it() {
+        let mut ctx = GameContext::for_tests();
+        ctx.start_expedition().expect("expedition starts");
+        let trial = ctx.data.trials[0].clone();
+
+        ctx.start_trial(&trial.id).expect("trial starts");
+        assert!(ctx.active_expedition.is_some());
+        ctx.abandon_active_session();
+
+        assert!(ctx.active_expedition.is_some());
+        let mut seeded = StdRng::seed_from_u64(trial.seed);
+        assert_ne!(ctx.rng.gen::<u64>(), seeded.gen::<u64>());
+    }
+
+    #[test]
+    fn last_stand_revives_a_lost_expedition_that_left_the_save() {
+        let mut ctx = GameContext::for_tests();
+        rich(&mut ctx);
+        start_and_lose_expedition(&mut ctx);
+        assert!(ctx.build_save_snapshot().active_expedition.is_none());
+
+        assert!(ctx.can_offer_last_stand());
+        ctx.try_use_last_stand().expect("last stand");
+
+        assert_eq!(ctx.active_expedition.as_ref().map(|r| r.wave), Some(1));
+        assert!(ctx.defeated_expedition.is_none());
+    }
+
+    #[test]
+    fn a_lost_expedition_is_not_revived_after_another_board() {
+        let mut ctx = GameContext::for_tests();
+        start_and_lose_expedition(&mut ctx);
+        let trial_id = ctx.data.trials[0].id.clone();
+        ctx.start_trial(&trial_id).expect("trial starts");
+        assert!(ctx.defeated_expedition.is_none());
+    }
+
+    fn start_gauntlet_one_stage_in(ctx: &mut GameContext) {
+        ctx.city.glory = wyrdstone_core::GAUNTLET_UNLOCK_GLORY;
+        ctx.start_gauntlet().expect("gauntlet starts");
+        let rewards = ResourceBundle {
+            gold: 70,
+            ..Default::default()
+        };
+        ctx.active_gauntlet
+            .as_mut()
+            .expect("run")
+            .advance_after_stage(12, 0, 0, 100, rewards);
+    }
+
+    #[test]
+    fn retreating_from_the_gauntlet_pays_like_a_defeat() {
+        let mut ctx = GameContext::for_tests();
+        start_gauntlet_one_stage_in(&mut ctx);
+        let (gold, glory) = (ctx.city.resources.gold, ctx.city.glory);
+
+        ctx.abandon_active_session();
+
+        assert_eq!(ctx.city.resources.gold, gold + 70);
+        assert_eq!(
+            ctx.city.glory,
+            glory + wyrdstone_core::GAUNTLET_STAGE_PARTIAL_GLORY
+        );
+        assert!(ctx.active_gauntlet.is_none());
+    }
+
+    #[test]
+    fn later_gauntlet_stages_keep_the_loadout_bonuses() {
+        let mut ctx = GameContext::for_tests();
+        ctx.city.glory = 1_000_000;
+        ctx.city.patron_devotion.insert(ctx.city.selected_patron, 5);
+        ctx.start_gauntlet().expect("gauntlet starts");
+        let first = ctx.active_session.clone().expect("stage 1");
+        ctx.active_gauntlet
+            .as_mut()
+            .expect("run")
+            .advance_after_stage(12, 3, 0, 100, ResourceBundle::default());
+
+        ctx.advance_gauntlet_stage().expect("stage 2");
+
+        let second = ctx.active_session.as_ref().expect("stage 2");
+        assert_eq!(second.score_bonus_pct, first.score_bonus_pct);
+        assert_eq!(second.resource_bonus_pct, first.resource_bonus_pct);
+        assert_eq!(second.boss_damage_bonus_pct, first.boss_damage_bonus_pct);
+        assert_eq!(second.fury, 3, "starting fury is a stage 1 bonus");
+        let blessing_moves = match ctx.today_blessing() {
+            DailyBlessing::IdunnGrace => ctx.data.balance.session.blessing_idunn_extra_moves,
+            _ => 0,
+        };
+        assert_eq!(
+            second.moves_left,
+            12 + wyrdstone_core::GAUNTLET_STAGE_BONUS_MOVES + blessing_moves
+        );
+    }
+
+    fn city_with_a_harvesting_building(ctx: &mut GameContext) {
+        ctx.city
+            .building_tiers
+            .insert(HUB_BUILDING_ID.to_string(), 1);
+    }
+
+    #[test]
+    fn an_absence_is_credited_at_once_and_only_once() {
+        let mut ctx = GameContext::for_tests();
+        city_with_a_harvesting_building(&mut ctx);
+        let now = now_unix_secs();
+        ctx.wall_clock_seen_unix_secs = now - 4 * OFFLINE_VAULT_MIN_ABSENCE_SECS;
+        let before = ctx.city.resources;
+
+        ctx.observe_wall_clock(now);
+
+        let receipt = ctx.pending_offline_vault.clone().expect("receipt");
+        assert!(!receipt.rewards.is_zero());
+        let mut expected = before;
+        expected.add(&receipt.rewards);
+        assert_eq!(ctx.city.resources, expected);
+
+        ctx.observe_wall_clock(now);
+        ctx.persist();
+        ctx.observe_wall_clock(now - 100);
+        ctx.observe_wall_clock(now);
+        assert_eq!(ctx.city.resources, expected);
+    }
+
+    #[test]
+    fn saving_after_a_wake_up_credits_the_sleep_first() {
+        let mut ctx = GameContext::for_tests();
+        city_with_a_harvesting_building(&mut ctx);
+        ctx.wall_clock_seen_unix_secs = now_unix_secs() - 4 * OFFLINE_VAULT_MIN_ABSENCE_SECS;
+
+        ctx.persist();
+
+        assert!(ctx.pending_offline_vault.is_some());
     }
 }
 
@@ -1676,6 +2041,10 @@ mod read_only_notice_tests {
             celebration_timer_secs: 0.0,
             pending_dialogue: None,
             pending_offline_vault: None,
+            wall_clock_seen_unix_secs: 0,
+            pending_bounty_payout: ResourceBundle::default(),
+            defeated_expedition: None,
+            trial_seeded: false,
             last_stand_pre_defeat_streak: 0,
             last_skald_xp_gained: 0,
             last_unlocked_modes: Vec::new(),

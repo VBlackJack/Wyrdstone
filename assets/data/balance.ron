@@ -151,6 +151,7 @@ BalanceConfig(
         exposed_turns: 2,
         exposed_damage_bonus_pct: 50,
     ),
+    trial_replay_reward: ResourceBundle(wood: 5, stone: 5, gold: 10, mead: 0),
     blitz: (
         duration_secs: 75,
         chain_window_secs: 4.5,

@@ -109,7 +109,7 @@
         speaker: "brokk",
         title_key: "quest.q14.title",
         desc_key: "quest.q14.desc",
-        condition: CompleteDailyTrials(count: 3),
+        condition: CompleteDailyTrials(count: 2),
         reward: ResourceBundle(wood: 180, stone: 180, gold: 240, mead: 60),
     ),
     QuestDef(

@@ -330,7 +330,7 @@ fn fake_result(ctx: &mut GameContext, outcome: LevelOutcome) {
 fn install_profile(ctx: &mut GameContext, profile: Profile) {
     ctx.rng = StdRng::seed_from_u64(CAPTURE_SEED);
     ctx.city = CityState::new(&ctx.data.balance);
-    ctx.city.daily_bounties.ensure_for_day(today_day_index());
+    ctx.roll_daily_bounties(today_day_index());
     ctx.has_existing_save = profile != Profile::Fresh;
     ctx.tutorial_step = if profile == Profile::Fresh { 0 } else { 3 };
     ctx.active_modal = ActiveModal::None;

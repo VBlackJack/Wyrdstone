@@ -545,6 +545,14 @@ fn default_move_reward_bonus_pct_per_move() -> u32 {
 fn default_move_reward_bonus_cap_pct() -> u32 {
     30
 }
+fn default_trial_replay_reward() -> ResourceBundle {
+    ResourceBundle {
+        wood: 5,
+        stone: 5,
+        gold: 10,
+        mead: 0,
+    }
+}
 fn default_victory_glory() -> u32 {
     10
 }
@@ -674,6 +682,9 @@ pub struct BalanceConfig {
     pub daily_streak_tool_rewards: Vec<StreakToolReward>,
     #[serde(default = "default_expedition_glory_per_wave")]
     pub expedition_glory_per_wave: u32,
+    /// Consolation paid when a solved trial is replayed without earning anything new.
+    #[serde(default = "default_trial_replay_reward")]
+    pub trial_replay_reward: ResourceBundle,
     #[serde(default)]
     pub session: SessionTuning,
     #[serde(default)]

@@ -2902,8 +2902,9 @@ fn all_bundled_yggdrasil_trials_are_solvable_within_par() {
             trial.par_moves
         );
 
-        let (first_clear, hit_par, glory_1, res_1) = city.record_trial_victory(trial, used);
-        assert!(first_clear && hit_par);
+        let first = city.record_trial_victory(trial, used, &data.balance);
+        assert!(first.first_clear && first.hit_par && first.first_par);
+        let (glory_1, res_1) = (first.glory, first.resources);
         assert_eq!(
             glory_1,
             trial.first_clear_glory + wyrdstone_core::TRIAL_PAR_BONUS_GLORY
@@ -2911,10 +2912,10 @@ fn all_bundled_yggdrasil_trials_are_solvable_within_par() {
         assert_eq!(res_1, trial.first_clear_rewards);
 
         // Replaying already-Par trial grants zero duplicate first-clear rewards.
-        let (first_2, hit_par_2, glory_2, res_2) = city.record_trial_victory(trial, used);
-        assert!(!first_2 && hit_par_2);
-        assert_eq!(glory_2, 0);
-        assert!(res_2.is_zero());
+        let replay = city.record_trial_victory(trial, used, &data.balance);
+        assert!(!replay.first_clear && replay.hit_par && !replay.first_par);
+        assert_eq!(replay.glory, 0);
+        assert_eq!(replay.resources, data.balance.trial_replay_reward);
     }
     assert_eq!(city.completed_trials.len(), 6);
     assert_eq!(city.par_trials.len(), 6);

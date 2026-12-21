@@ -406,9 +406,10 @@ pub struct DailyBountyBoard {
 }
 
 impl DailyBountyBoard {
-    /// Generates 3 distinct deterministic bounties when the UTC day changes.
+    /// Generates 3 distinct deterministic bounties when the UTC day moves forward. A clock set
+    /// back keeps the current board and its progress.
     pub fn ensure_for_day(&mut self, day_index: u64) {
-        if self.day_index == day_index && !self.bounties.is_empty() {
+        if day_index <= self.day_index && !self.bounties.is_empty() {
             return;
         }
         self.day_index = day_index;
@@ -1136,6 +1137,9 @@ pub const fn weekly_medal_for_score(score: u32) -> u8 {
     }
 }
 
+/// Medal tier that completes the Weekly Seeded Challenge and earns its third star.
+pub const WEEKLY_GOLD_MEDAL: u8 = 3;
+
 /// Returns the localization key for Weekly Seeded Challenge medal tier `0..=4`.
 pub const fn weekly_medal_name_key(medal: u8) -> &'static str {
     match medal {
@@ -1212,9 +1216,10 @@ pub struct WeeklyChallengeState {
 }
 
 impl WeeklyChallengeState {
-    /// Resets weekly record and medal progression when a new UTC week starts.
+    /// Resets weekly record and medal progression when a new UTC week starts. A clock set back
+    /// keeps the current record.
     pub fn ensure_for_week(&mut self, week_index: u64) {
-        if self.week_index != week_index {
+        if week_index > self.week_index {
             self.week_index = week_index;
             self.best_score = 0;
             self.claimed_medal = 0;
@@ -1231,11 +1236,14 @@ impl WeeklyChallengeState {
         glory: &mut u32,
     ) -> (u8, bool, ResourceBundle, u32) {
         self.ensure_for_week(week_index);
+        let reached = weekly_medal_for_score(score);
+        if week_index < self.week_index {
+            return (reached, false, ResourceBundle::default(), 0);
+        }
         let is_new_best = score > self.best_score;
         if is_new_best {
             self.best_score = score;
         }
-        let reached = weekly_medal_for_score(score);
         let mut bonus_res = ResourceBundle::default();
         let mut bonus_glory = 0u32;
         if reached > self.claimed_medal {

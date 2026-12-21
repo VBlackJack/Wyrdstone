@@ -37,8 +37,9 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::ui::{FocusPolicy, RelativeCursorPosition};
 use wyrdstone_core::{
-    ActiveTool, BlitzMedal, BossState, I18nCatalog, LevelSession, Objective, ObjectiveProgress,
-    RuneType,
+    weekly_medal_for_score, weekly_medal_name_key, ActiveTool, BlitzMedal, BossState, I18nCatalog,
+    LevelSession, Objective, ObjectiveProgress, RuneType, WEEKLY_GOLD_MEDAL,
+    WEEKLY_MEDAL_THRESHOLDS,
 };
 
 fn moves_label(i18n: &I18nCatalog, session: &LevelSession) -> String {
@@ -85,6 +86,24 @@ fn objective_label_for_session(
             ),
             None => i18n.t("match3.blitz.valkyrie_reached").to_string(),
         };
+    }
+    if session.is_weekly_challenge() {
+        let medal = weekly_medal_for_score(session.score);
+        // Gold ends the run, so it stays the last target shown.
+        let next = usize::from(medal.min(WEEKLY_GOLD_MEDAL - 1));
+        let key = if is_compact {
+            "match3.weekly.progress_compact"
+        } else {
+            "match3.weekly.progress"
+        };
+        return i18n.t_fmt(
+            key,
+            &[
+                ("score", session.score.to_string()),
+                ("target", WEEKLY_MEDAL_THRESHOLDS[next].to_string()),
+                ("medal", i18n.t(weekly_medal_name_key(medal)).to_string()),
+            ],
+        );
     }
     let counts = [
         ("done", prog.done.to_string()),
@@ -225,6 +244,9 @@ pub(super) fn projected_stars(
     session: &LevelSession,
     tuning: &wyrdstone_core::SessionTuning,
 ) -> u8 {
+    if session.is_weekly_challenge() {
+        return weekly_medal_for_score(session.score).clamp(1, WEEKLY_GOLD_MEDAL);
+    }
     let ratio = if session.initial_moves > 0 {
         session.moves_left as f32 / session.initial_moves as f32
     } else {

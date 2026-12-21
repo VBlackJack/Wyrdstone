@@ -386,7 +386,8 @@ pub fn setup_city_ui(
     let hud_mode = HudLayoutMode::from_viewport(win_w, win_h);
     let is_portrait = hud_mode.is_portrait();
     let today = today_day_index();
-    ctx.city.daily_bounties.ensure_for_day(today);
+    ctx.roll_daily_bounties(today);
+    announce_bounty_payout(&mut ctx);
     ctx.city
         .weekly_challenge
         .ensure_for_week(wyrdstone_core::weekly_challenge_week_index(today));
@@ -3631,6 +3632,9 @@ pub fn handle_city_buttons(
             if ctx.active_modal == ActiveModal::ChapterDialogue {
                 ctx.pending_dialogue = None;
             }
+            if ctx.active_modal == ActiveModal::WelcomeBack {
+                ctx.pending_offline_vault = None;
+            }
             ctx.active_modal = ActiveModal::None;
             ctx.confirm_import_backup = false;
             ctx.confirm_end_expedition = false;
@@ -3928,6 +3932,18 @@ pub fn handle_city_buttons(
         rebuild = true;
     }
 
+    // Checked first so that an idle frame does not mark the context as changed.
+    if !ctx.pending_bounty_payout.is_zero() && announce_bounty_payout(&mut ctx) {
+        rebuild = true;
+    }
+
+    // The vault can be credited while the hub is up, when the app wakes from sleep.
+    if ctx.pending_offline_vault.is_some() && ctx.active_modal == ActiveModal::None {
+        ctx.active_modal = ActiveModal::WelcomeBack;
+        scroll_mem.modal_offset_y = 0.0;
+        rebuild = true;
+    }
+
     // Open queued Chapter Dialogue once the building rise animation finishes and no other modal is open.
     if ctx.pending_dialogue.is_some() && ctx.active_modal == ActiveModal::None {
         if layout_mode.pending_chapter_delay_secs > 0.0 {
@@ -4117,25 +4133,17 @@ pub fn handle_city_buttons(
                 rebuild = true;
             }
             CityAction::CycleAmulet => {
-                let crafted: Vec<String> = ctx
+                if ctx
                     .data
                     .amulets
                     .iter()
-                    .filter(|a| ctx.city.amulet_tier(&a.id) > 0)
-                    .map(|a| a.id.clone())
-                    .collect();
-                if crafted.is_empty() {
+                    .all(|a| ctx.city.amulet_tier(&a.id) == 0)
+                {
                     ctx.active_modal = ActiveModal::Amulets;
                     scroll_mem.modal_offset_y = 0.0;
                 } else {
-                    let next_idx = ctx
-                        .city
-                        .equipped_amulet
-                        .as_deref()
-                        .and_then(|cur| crafted.iter().position(|id| id == cur))
-                        .map(|i| (i + 1) % crafted.len())
-                        .unwrap_or(0);
-                    ctx.city.equipped_amulet = Some(crafted[next_idx].clone());
+                    let s = &mut *ctx;
+                    s.city.cycle_primary_amulet(&s.data.amulets);
                     ctx.persist();
                 }
                 play_sfx(&mut commands, &sound_bank, SfxKind::Swap);
@@ -4843,6 +4851,9 @@ pub fn handle_city_buttons(
                     if ctx.active_modal == ActiveModal::ChapterDialogue {
                         ctx.pending_dialogue = None;
                     }
+                    if ctx.active_modal == ActiveModal::WelcomeBack {
+                        ctx.pending_offline_vault = None;
+                    }
                     ctx.active_modal = ActiveModal::None;
                     ctx.confirm_import_backup = false;
                     ctx.confirm_end_expedition = false;
@@ -4945,18 +4956,12 @@ pub fn handle_city_buttons(
                     continue;
                 }
                 if let Some(amulet) = ctx.data.amulet_by_id(amulet_id).cloned() {
-                    let prev_primary = ctx.city.equipped_amulet.clone();
-                    let was_secondary =
-                        ctx.city.equipped_amulet_secondary.as_deref() == Some(amulet_id.as_str());
                     let res = {
                         let s = &mut *ctx;
                         s.city.try_craft_amulet(&amulet, &s.data.balance)
                     };
                     match res {
                         Ok(()) => {
-                            if was_secondary {
-                                ctx.city.equipped_amulet_secondary = prev_primary;
-                            }
                             ctx.status_notice_key = None;
                             ctx.persist();
                             play_sfx(&mut commands, &sound_bank, SfxKind::Upgrade);
@@ -5366,6 +5371,22 @@ enum FocusQuestResult {
     LaunchedMatch3,
 }
 
+/// Tells the player about bounties paid automatically at the last day change.
+fn announce_bounty_payout(ctx: &mut GameContext) -> bool {
+    if ctx.pending_bounty_payout.is_zero() {
+        return false;
+    }
+    let paid = std::mem::take(&mut ctx.pending_bounty_payout);
+    let summary = modals::format_reward_summary(&ctx.data.i18n, paid, 0);
+    ctx.celebration_message = Some(
+        ctx.data
+            .i18n
+            .t_fmt("city.bounties.auto_paid_toast", &[("reward", summary)]),
+    );
+    ctx.celebration_timer_secs = CELEBRATION_DURATION_SECS;
+    true
+}
+
 fn claim_quest_by_id(
     commands: &mut Commands,
     ctx: &mut GameContext,
@@ -5380,7 +5401,11 @@ fn claim_quest_by_id(
         s.city.try_claim_quest(&quest, &s.data.balance)
     };
     if claimed {
-        let summary = modals::format_reward_summary(&ctx.data.i18n, quest.reward, 0);
+        let summary = modals::format_reward_summary(
+            &ctx.data.i18n,
+            quest.reward,
+            ctx.data.balance.quest_glory,
+        );
         ctx.celebration_message = Some(celebration_claim_line(
             &ctx.data.i18n,
             ctx.data.i18n.t(&quest.title_key).to_string(),
@@ -5734,12 +5759,8 @@ fn claim_offline_vault_action(
     ctx: &mut GameContext,
     sound_bank: &SoundBank,
 ) -> Option<wyrdstone_core::ResourceBundle> {
+    // Already credited when it was computed: this only closes the receipt.
     let summary = ctx.pending_offline_vault.take()?;
-    let now = now_unix_secs();
-    {
-        let s = &mut *ctx;
-        s.city.claim_offline_vault(&summary, &s.data.buildings, now);
-    }
     let reward_str = modals::format_reward_summary(&ctx.data.i18n, summary.rewards, 0);
     ctx.celebration_message = Some(
         ctx.data
@@ -5749,7 +5770,6 @@ fn claim_offline_vault_action(
     ctx.celebration_timer_secs = CELEBRATION_DURATION_SECS;
     ctx.active_modal = ActiveModal::None;
     ctx.status_notice_key = None;
-    ctx.persist();
     play_sfx(commands, sound_bank, SfxKind::Victory);
     Some(summary.rewards)
 }

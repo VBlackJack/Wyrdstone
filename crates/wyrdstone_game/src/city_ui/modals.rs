@@ -1131,7 +1131,9 @@ pub(super) fn spawn_tool_shop_modal(
             for draught in wyrdstone_core::WarDraught::ALL {
                 let cost = draught.cost();
                 let is_active = ctx.city.active_war_draught == Some(draught);
-                let can_afford = !is_active && ctx.city.resources.can_afford(&cost);
+                // Only one draught can wait for the next raid.
+                let is_busy = !is_active && ctx.city.active_war_draught.is_some();
+                let can_afford = !is_active && !is_busy && ctx.city.resources.can_afford(&cost);
                 modal
                     .spawn((
                         Node {
@@ -1182,6 +1184,8 @@ pub(super) fn spawn_tool_shop_modal(
                             row,
                             if is_active {
                                 i18n.t("city.panel.shop.draught_active")
+                            } else if is_busy {
+                                i18n.t("city.panel.shop.draught_busy")
                             } else {
                                 i18n.t("city.panel.shop.brew")
                             },

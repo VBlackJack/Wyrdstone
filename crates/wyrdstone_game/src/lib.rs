@@ -42,7 +42,7 @@ use bevy::window::MonitorSelection;
 use bevy::window::{MonitorSelection, WindowMode};
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::window::{WindowPosition, WindowResizeConstraints, WindowResolution};
-use state::{tick_energy_regen, AppState, GameContext};
+use state::{tick_energy_regen, watch_wall_clock, AppState, GameContext};
 use theme::COLOR_BG_DEEP;
 #[cfg(not(target_arch = "wasm32"))]
 use theme::{WINDOW_DEFAULT_HEIGHT, WINDOW_DEFAULT_WIDTH, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH};
@@ -161,6 +161,8 @@ pub fn run_app() {
             platform::sync_android_safe_area.before(InputSystem),
         );
     }
+    // First in the frame, so a wake-up is credited before anything saves.
+    app.add_systems(First, watch_wall_clock);
     app.add_systems(
         Update,
         (
