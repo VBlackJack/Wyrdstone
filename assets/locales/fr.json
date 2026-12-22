@@ -573,7 +573,7 @@
   "city.panel.raids.gauntlet_locked": "Requis : 50 Gloire ou 1 Boss vaincu",
   "city.panel.stats.trials": "Épreuves d'Yggdrasil : {done}/{total} résolues ({par} sceaux d'or)",
   "city.panel.stats.gauntlet": "Gantelet du Ragnarok : Étape {best}/{total} ({clears} complètes)",
-  "match3.hud.trial_par": "Or : {par}",
+  "match3.hud.trial_par": "Sceau d'or : {par}",
   "match3.hud.gauntlet_stage": "Gantelet {cur}/{total}",
   "match3.callout.gauntlet_next": "ÉTAPE {stage}/{total} : {boss} (+{bonus} Coups !)",
   "result.trial.par_achieved": "Sceau d'or obtenu !",
@@ -865,5 +865,11 @@
   "city.goal.wonder": "Faire grandir Yggdrasil",
   "city.goal.quest_line": "Quête : {quest} ({cur}/{target})",
   "result.ready.more": "+{count} autres",
-  "result.ready.all": "{count} récompenses prêtes"
+  "result.ready.all": "{count} nouveautés au village",
+  "match3.gauntlet.forfeited": "Gantelet abandonné :\n{reward}",
+  "match3.pause.restart_blocked.daily": "Le Défi du Jour ne se recommence pas.",
+  "match3.pause.restart_blocked.expedition": "Une vague d'Expédition ne se recommence pas.",
+  "match3.pause.restart_blocked.gauntlet": "Un Gantelet ne se recommence pas.",
+  "match3.pause.restart_blocked.energy": "Pas assez d'Endurance pour recommencer.",
+  "result.button.new_gauntlet_cost": "Nouveau Gantelet\n(-{cost} End.)"
 }

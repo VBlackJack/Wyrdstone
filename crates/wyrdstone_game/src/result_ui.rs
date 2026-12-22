@@ -1531,6 +1531,12 @@ fn spawn_result_ui(
                         } else {
                             ("result.button.try_again", "result.button.try_again_cost")
                         };
+                        // After a lost Gauntlet this starts again from the first boss.
+                        let cost_key = if !is_victory && ctx.last_gauntlet_stages.is_some() {
+                            "result.button.new_gauntlet_cost"
+                        } else {
+                            cost_key
+                        };
                         let label = if replay_free {
                             i18n.t(free_key).to_string()
                         } else {

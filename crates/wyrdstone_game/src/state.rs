@@ -690,16 +690,18 @@ impl GameContext {
         }
     }
 
-    /// Ends a running Gauntlet, paying the stages already cleared as a defeat would.
-    pub fn forfeit_gauntlet(&mut self) {
-        if let Some(run) = self.active_gauntlet.take() {
+    /// Ends a running Gauntlet, paying the stages already cleared as a defeat would. Returns
+    /// the resources and Glory paid, when there were any.
+    pub fn forfeit_gauntlet(&mut self) -> Option<(ResourceBundle, u32)> {
+        let run = self.active_gauntlet.take()?;
+        let glory =
             self.city
                 .record_gauntlet_result(run.stages_cleared(), false, &run.total_rewards);
-        }
+        (glory > 0 || !run.total_rewards.is_zero()).then_some((run.total_rewards, glory))
     }
 
-    /// Retreats from the running board.
-    pub fn abandon_active_session(&mut self) {
+    /// Retreats from the running board. Returns what a forfeited Gauntlet paid.
+    pub fn abandon_active_session(&mut self) -> Option<(ResourceBundle, u32)> {
         if let Some(session) = self.active_session.take() {
             if session.level.building_id == wyrdstone_core::EXPEDITION_BUILDING_ID {
                 self.active_expedition = None;
@@ -708,10 +710,11 @@ impl GameContext {
                 self.city.reset_win_streak();
             }
         }
-        self.forfeit_gauntlet();
+        let paid = self.forfeit_gauntlet();
         self.restore_entropy_rng();
         self.armed_tool = None;
         self.persist();
+        paid
     }
 
     /// Ends the Expedition after a lost wave. The run leaves the save immediately.
@@ -2048,6 +2051,16 @@ mod defect_tests {
             .as_mut()
             .expect("run")
             .advance_after_stage(12, 0, 0, 100, rewards);
+    }
+
+    #[test]
+    fn retreating_from_a_gauntlet_reports_what_it_paid() {
+        let mut ctx = GameContext::for_tests();
+        start_gauntlet_one_stage_in(&mut ctx);
+        let (rewards, glory) = ctx.abandon_active_session().expect("a cleared stage pays");
+        assert_eq!(rewards.gold, 70);
+        assert_eq!(glory, wyrdstone_core::GAUNTLET_STAGE_PARTIAL_GLORY);
+        assert_eq!(ctx.abandon_active_session(), None);
     }
 
     fn fury_max(ctx: &GameContext) -> u32 {
