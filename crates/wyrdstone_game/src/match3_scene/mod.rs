@@ -59,7 +59,8 @@ pub(super) const FLOATING_TEXT_RISE_SPEED_PX: f32 = 58.0;
 /// Longer than a score popup: a medal line has to be read.
 pub(super) const BOARD_TOAST_LIFETIME_SECS: f32 = 2.4;
 pub(super) const BOARD_TOAST_FONT_SIZE: f32 = 28.0;
-/// Widest a board toast may be, as a share of the window width.
+/// Widest a board toast may be, as a share of the window width. It also stays within the board,
+/// which the side panels of a landscape screen never cover.
 pub(super) const BOARD_TOAST_MAX_WIDTH_RATIO: f32 = 0.86;
 pub(super) const SHAKE_DURATION_SECS: f32 = 0.18;
 pub(super) const SHAKE_AMPLITUDE_PX: f32 = 6.5;
@@ -390,6 +391,7 @@ pub struct Match3InputState {
     pub cell_step: f32,
     pub board_origin: Vec2,
     pub window_width: f32,
+    pub board_width: f32,
     pub board_center_y: f32,
     pub hud_mode: HudLayoutMode,
     pub side_rail_width_px: f32,
@@ -772,6 +774,7 @@ pub(super) fn compute_board_layout(
     let center_y_offset = (bottom_reserved - top_reserved) * 0.5;
     layout.board_center_y = center_y_offset;
     layout.window_width = win_w;
+    layout.board_width = board_w;
     layout.board_origin = Vec2::new(
         -board_w * 0.5 + step * 0.5,
         board_h * 0.5 - step * 0.5 + center_y_offset,
@@ -2089,6 +2092,7 @@ pub fn handle_match3_hud_buttons(
                             reduced_motion: ctx.reduced_motion,
                             hud_mode: input_state.hud_mode,
                             window_width: input_state.window_width,
+                            board_width: input_state.board_width,
                             side_rail_width_px: input_state.side_rail_width_px,
                             last_fullscreen: input_state.last_fullscreen,
                             measured_top_hud_px: input_state.measured_top_hud_px,

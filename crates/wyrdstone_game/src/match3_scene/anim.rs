@@ -899,7 +899,9 @@ pub(super) fn spawn_floating_score(
 /// Text popup held over the middle of the board.
 pub(super) fn spawn_board_toast(commands: &mut Commands, label: String, layout: &Match3InputState) {
     let wrap = TextLayout::new_with_justify(JustifyText::Center);
-    let bounds = TextBounds::new_horizontal(layout.window_width * BOARD_TOAST_MAX_WIDTH_RATIO);
+    let bounds = TextBounds::new_horizontal(
+        (layout.window_width * BOARD_TOAST_MAX_WIDTH_RATIO).min(layout.board_width),
+    );
     commands
         .spawn((
             Match3Cleanup,
