@@ -845,7 +845,7 @@
   "building.longship_dock.short_name": "Port",
   "building.odin_shrine.short_name": "Sanctuaire",
   "building.meadery.short_name": "Hydromel",
-  "building.watchtower.short_name": "Tour de Guet",
+  "building.watchtower.short_name": "Tour",
   "city.pin.wonder": "Yggdrasil {stage}/{max}",
   "city.pin.wonder_short": "Arbre {stage}/{max}",
   "ui.number.decimal_separator": ",",

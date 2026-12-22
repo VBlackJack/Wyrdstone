@@ -206,6 +206,7 @@ pub fn run_app() {
             city_ui::handle_city_buttons,
             city_ui::update_city_hover_tooltip,
             city_ui::sync_map_building_layout,
+            city_ui::sync_card_and_dock,
             city_ui::animate_fjord_harvest_orbs,
             ui_style::compact_short_inspector,
         )
@@ -381,6 +382,7 @@ mod system_param_tests {
         assert_system_valid(city_ui::handle_city_buttons);
         assert_system_valid(city_ui::update_city_hover_tooltip);
         assert_system_valid(city_ui::sync_map_building_layout);
+        assert_system_valid(city_ui::sync_card_and_dock);
         assert_system_valid(city_ui::animate_fjord_harvest_orbs);
         assert_system_valid(city_ui::animate_city_ambience);
         assert_system_valid(city_ui::animate_map_pins);
