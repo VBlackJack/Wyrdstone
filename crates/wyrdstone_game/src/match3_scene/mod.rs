@@ -3439,7 +3439,8 @@ mod press_tests {
         ctx
     }
 
-    /// The match-3 scene on a window of the given size, with its systems in the game's order.
+    /// The match-3 scene on a window of the given size, with its systems in the game's order,
+    /// without the board pointer input and the toast animation.
     fn scene(ctx: GameContext, win: Vec2) -> App {
         let mut app = App::new();
         app.init_resource::<Assets<Image>>()
@@ -3841,6 +3842,59 @@ mod press_tests {
         play_a_turn_under_a_finger(&mut app, lock_the_board);
         let session = ctx(&app).active_session.as_ref().expect("a board");
         assert!(session.last_shuffled, "nothing was shuffled");
+    }
+
+    #[test]
+    fn a_button_held_as_the_board_ends_is_disarmed_at_once() {
+        type Ending = (fn(&mut LevelSession), fn(&BoardAnimPhase) -> bool);
+        let won: Ending = (
+            |s| s.objectives.iter_mut().for_each(|o| o.done = o.target),
+            |phase| matches!(phase, BoardAnimPhase::VictoryCelebration { .. }),
+        );
+        let lost: Ending = (
+            |s| {
+                s.moves_left = 0;
+                for objective in &mut s.objectives {
+                    objective.done = 0;
+                    objective.target = u32::MAX;
+                }
+            },
+            |phase| matches!(phase, BoardAnimPhase::DefeatBeat { .. }),
+        );
+        for (before_end, ended) in [won, lost] {
+            let mut app = scene(level_context(), DESKTOP);
+            let pause = hold(&mut app, PAUSE);
+            let (a, b) = ctx(&app)
+                .active_session
+                .as_ref()
+                .and_then(|s| s.board.find_hint_move())
+                .expect("a move");
+            state(&mut app).phase = BoardAnimPhase::Swapping {
+                a,
+                b,
+                elapsed: 0.0,
+                duration: TICK_SECS,
+            };
+            for _ in 0..MAX_TURN_FRAMES {
+                if matches!(state(&mut app).phase, BoardAnimPhase::Falling { .. }) {
+                    session(&mut app, before_end);
+                }
+                frame(&mut app, TICK_SECS);
+                if ended(&state(&mut app).phase) {
+                    break;
+                }
+                assert_held(&app, pause);
+            }
+            assert!(ended(&state(&mut app).phase), "the board did not end");
+            assert_redrawn(&app, pause);
+            assert!(!state(&mut app).press_arm.is_armed(), "still armed");
+
+            app.world_mut()
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .release(MouseButton::Left);
+            frame(&mut app, 0.0);
+            assert_eq!(ctx(&app).active_modal, ActiveModal::None);
+        }
     }
 
     fn marked_text<T: Component>(app: &mut App) -> (Entity, String) {
