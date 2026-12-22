@@ -643,6 +643,7 @@
   "city.bounties.auto_paid_toast": "Bounties paid since your last visit: {reward} and {xp} Skald XP",
   "match3.weekly.progress": "Score {score} / {target} - Medal: {medal}",
   "match3.weekly.progress_compact": "{score}/{target} - {medal}",
+  "match3.hud.restart_unavailable": "This raid cannot be restarted.",
   "match3.weekly.banked": "Run banked - {medal} medal: {reward}",
   "match3.weekly.secured": "{medal} medal secured",
   "city.vault.title": "Welcome Back, Jarl!",

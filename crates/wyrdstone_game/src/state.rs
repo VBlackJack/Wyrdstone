@@ -569,6 +569,13 @@ impl GameContext {
     /// Weekly run that is banked instead. A refused restart changes nothing. Returns the run
     /// that was banked.
     pub fn restart_board(&mut self) -> Result<Option<WeeklyReceipt>, &'static str> {
+        // A new run is all the launcher offers, which would drop the Expedition under way.
+        if self.active_session.as_ref().is_some_and(|s| {
+            s.outcome == LevelOutcome::InProgress
+                && s.level.building_id == wyrdstone_core::expedition::EXPEDITION_BUILDING_ID
+        }) {
+            return Err("match3.hud.restart_unavailable");
+        }
         self.banked_weekly = None;
         let streak = self.city.stats.win_streak;
         if self
@@ -2187,6 +2194,18 @@ mod defect_tests {
             assert_eq!(ctx.city.resources, expected, "{ending}");
             assert_eq!(ctx.city.stats.total_victories, 1, "{ending}");
         }
+    }
+
+    #[test]
+    fn restarting_an_expedition_wave_is_refused() {
+        let mut ctx = GameContext::for_tests();
+        ctx.start_expedition().expect("expedition starts");
+        let energy = ctx.city.energy;
+
+        assert!(ctx.restart_board().is_err());
+
+        assert_eq!(ctx.city.energy, energy);
+        assert!(ctx.active_expedition.is_some());
     }
 
     #[test]
