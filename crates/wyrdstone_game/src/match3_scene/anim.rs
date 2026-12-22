@@ -20,9 +20,10 @@ use super::{
     cell_to_world, grid_to_world_f, rebuild_board_now, BlastBeam, BoardAnimPhase, BoardTileVisual,
     BoosterPulse, BoosterShimmer, BurstParticle, FloatingScore, FloatingScoreShadow, FlyingOrb,
     FuryReadyPulse, LowMovesPulse, Match3Backdrop, Match3Cleanup, Match3Entity, Match3InputState,
-    Match3TimerText, SanctuaryEmber, SanctuaryTorchGlow, UndoSnapshot, FLOATING_TEXT_LIFETIME_SECS,
-    FLOATING_TEXT_RISE_SPEED_PX, HINT_IDLE_SECS, PARTICLES_PER_CLEARED_TILE, PARTICLE_GRAVITY_PX,
-    PARTICLE_LIFETIME_SECS, PARTICLE_SIZE_PX, PARTICLE_SPEED_PX, SANCTUARY_EMBER_HALF_H_RATIO,
+    Match3TimerText, SanctuaryEmber, SanctuaryTorchGlow, UndoSnapshot, BOARD_TOAST_FONT_SIZE,
+    BOARD_TOAST_LIFETIME_SECS, FLOATING_TEXT_LIFETIME_SECS, FLOATING_TEXT_RISE_SPEED_PX,
+    HINT_IDLE_SECS, PARTICLES_PER_CLEARED_TILE, PARTICLE_GRAVITY_PX, PARTICLE_LIFETIME_SECS,
+    PARTICLE_SIZE_PX, PARTICLE_SPEED_PX, SANCTUARY_EMBER_HALF_H_RATIO,
     SANCTUARY_EMBER_HALF_W_RATIO, SHAKE_AMPLITUDE_PX, SHAKE_DURATION_SECS,
 };
 use crate::audio::{play_sfx, SfxKind, SoundBank};
@@ -35,8 +36,9 @@ use bevy::prelude::*;
 use bevy::window::{PrimaryWindow, WindowResized};
 use std::collections::{HashMap, HashSet};
 use wyrdstone_core::{
-    ActiveTool, Booster, CellPos, DailyBountyKind, LevelOutcome, PatronGod, TurnStep,
-    SKALD_XP_BOARD_WIN, SKALD_XP_BOSS_WIN, SKALD_XP_DAILY_WIN, VICTORY_SKIP_MAX_DETONATIONS,
+    weekly_medal_name_key, ActiveTool, Booster, CellPos, DailyBountyKind, LevelOutcome, PatronGod,
+    TurnStep, SKALD_XP_BOARD_WIN, SKALD_XP_BOSS_WIN, SKALD_XP_DAILY_WIN,
+    VICTORY_SKIP_MAX_DETONATIONS,
 };
 
 type BackdropQuery<'w, 's> = Query<
@@ -891,6 +893,61 @@ pub(super) fn spawn_floating_score(
                 Transform::from_xyz(1.5, -1.5, -0.05),
             ));
         });
+}
+
+/// Text popup held over the middle of the board.
+pub(super) fn spawn_board_toast(commands: &mut Commands, label: String, layout: &Match3InputState) {
+    commands
+        .spawn((
+            Match3Cleanup,
+            FloatingScore {
+                elapsed: 0.0,
+                lifetime: BOARD_TOAST_LIFETIME_SECS,
+            },
+            Text2d::new(label.clone()),
+            TextFont {
+                font_size: BOARD_TOAST_FONT_SIZE,
+                ..default()
+            },
+            TextColor(COLOR_ACCENT_GOLD),
+            Transform::from_xyz(0.0, layout.board_center_y, Z_SELECTION_RING + 3.0),
+        ))
+        .with_children(|p| {
+            p.spawn((
+                FloatingScoreShadow { base_alpha: 0.90 },
+                Text2d::new(label),
+                TextFont {
+                    font_size: BOARD_TOAST_FONT_SIZE,
+                    ..default()
+                },
+                TextColor(Color::srgba(0.03, 0.04, 0.08, 0.90)),
+                Transform::from_xyz(1.8, -1.8, -0.05),
+            ));
+        });
+}
+
+/// Secures a Weekly medal the moment the score reaches it. The move that earned it can no
+/// longer be undone.
+pub fn secure_weekly_medal(
+    mut commands: Commands,
+    mut ctx: ResMut<GameContext>,
+    mut input_state: ResMut<Match3InputState>,
+) {
+    // Bypassed so that an ordinary frame does not mark the context as changed.
+    let Some(medal) = ctx.bypass_change_detection().secure_weekly_medal() else {
+        return;
+    };
+    ctx.set_changed();
+    input_state.undo_snapshot = None;
+    input_state.dirty_hud = true;
+    let name = ctx.data.i18n.t(weekly_medal_name_key(medal)).to_string();
+    spawn_board_toast(
+        &mut commands,
+        ctx.data
+            .i18n
+            .t_fmt("match3.weekly.secured", &[("medal", name)]),
+        &input_state,
+    );
 }
 
 /// Advances the stepped Match-3 animation state machine (swap -> clear -> fall -> cascade).
@@ -2280,7 +2337,7 @@ pub(super) fn finalize_level_transition(
         ctx.last_mastery_rank_up = None;
         if outcome == LevelOutcome::Victory {
             let before_modes_mask = ctx.city.unlocked_modes_mask();
-            let glory_before = ctx.city.glory;
+            let mut glory_before = ctx.city.glory;
             // A solved Trial replayed for nothing new earns its consolation and no progression.
             let mut trial_replay = false;
             if ctx.tutorial_step == 1 {
@@ -2386,11 +2443,12 @@ pub(super) fn finalize_level_transition(
                 ctx.last_blitz_medal = Some(medal);
                 ctx.last_blitz_new_best = is_new_best;
             } else if building_id == wyrdstone_core::WEEKLY_CHALLENGE_BUILDING_ID {
-                let (medal, is_new_best, total_res) =
-                    ctx.record_weekly_run(&level_id, score, &rewards);
-                ctx.last_weekly_medal = Some(medal);
-                ctx.last_weekly_new_best = is_new_best;
-                ctx.last_rewards = total_res;
+                let receipt = ctx.record_weekly_run(&level_id, score, &rewards);
+                ctx.last_weekly_medal = Some(receipt.medal);
+                ctx.last_weekly_new_best = receipt.is_new_best;
+                ctx.last_rewards = receipt.rewards;
+                // Count the medal Glory already paid as earned by this board.
+                glory_before = glory_before.saturating_sub(receipt.glory_paid_early);
             } else if building_id == wyrdstone_core::level::DAILY_TRIAL_BUILDING_ID {
                 let day = wyrdstone_core::daily_day_from_level_id(&level_id)
                     .unwrap_or_else(crate::state::today_day_index);

@@ -643,6 +643,8 @@
   "city.bounties.auto_paid_toast": "Bounties paid since your last visit: {reward} and {xp} Skald XP",
   "match3.weekly.progress": "Score {score} / {target} - Medal: {medal}",
   "match3.weekly.progress_compact": "{score}/{target} - {medal}",
+  "match3.weekly.banked": "Run banked - {medal} medal: {reward}",
+  "match3.weekly.secured": "{medal} medal secured",
   "city.vault.title": "Welcome Back, Jarl!",
   "city.vault.away_hours": "Your Fjord worked for {hours}h{mins} (Vault cap: {cap}h).",
   "city.vault.away_mins": "Your Fjord worked for {mins} min (Vault cap: {cap}h).",

@@ -44,7 +44,7 @@ use wyrdstone_core::{
     SKALD_PASS_XP_PER_TIER, WONDER_MAX_STAGE,
 };
 
-pub(super) fn format_reward_summary(i18n: &I18nCatalog, res: ResourceBundle, glory: u32) -> String {
+pub(crate) fn format_reward_summary(i18n: &I18nCatalog, res: ResourceBundle, glory: u32) -> String {
     let mut parts = Vec::new();
     if glory > 0 {
         parts.push(i18n.t_fmt("city.panel.reward.glory", &[("glory", glory.to_string())]));

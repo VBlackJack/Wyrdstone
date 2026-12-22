@@ -110,6 +110,26 @@ pub struct ChapterDialogue {
     pub line2_key: String,
 }
 
+/// What the running Weekly Challenge was paid before it ended.
+#[derive(Debug, Clone, Copy)]
+struct WeeklyRun {
+    best_before: u32,
+    rewards: ResourceBundle,
+    glory: u32,
+}
+
+/// What a recorded Weekly Challenge run earned.
+#[derive(Debug, Clone, Copy)]
+pub struct WeeklyReceipt {
+    pub medal: u8,
+    pub is_new_best: bool,
+    pub rewards: ResourceBundle,
+    /// Medal Glory of the whole run.
+    pub glory: u32,
+    /// The share of `glory` paid before the run was recorded.
+    pub glory_paid_early: u32,
+}
+
 /// Shared mutable state across all Wyrdstone scenes.
 #[derive(Resource)]
 pub struct GameContext {
@@ -145,6 +165,10 @@ pub struct GameContext {
     pub last_blitz_new_best: bool,
     pub last_weekly_medal: Option<u8>,
     pub last_weekly_new_best: bool,
+    /// Medals already paid to the running Weekly Challenge, for its end-of-run receipt.
+    weekly_run: Option<WeeklyRun>,
+    /// The Weekly Challenge run the last launch banked.
+    banked_weekly: Option<WeeklyReceipt>,
     pub last_trial_par: Option<bool>,
     pub last_trial_first_clear: bool,
     pub last_gauntlet_stages: Option<(u32, u32)>,
@@ -162,6 +186,8 @@ pub struct GameContext {
     pub wall_clock_seen_unix_secs: u64,
     /// Bounties paid automatically at a day change and not announced yet.
     pub pending_bounty_payout: ResourceBundle,
+    /// Skald XP that came with `pending_bounty_payout`.
+    pub pending_bounty_xp: u32,
     /// Expedition lost on the result screen, kept in memory so Last Stand can revive it.
     pub defeated_expedition: Option<ExpeditionRun>,
     /// True while `rng` runs on the fixed seed of a Trial.
@@ -186,8 +212,6 @@ pub struct GameContext {
     /// True once the primary file is known to be good this session (loaded or written by us),
     /// which is the only time its content may be rotated into the `.bak` copy.
     save_file_verified: bool,
-    /// Skald XP that came with `pending_bounty_payout`.
-    pub pending_bounty_xp: u32,
     /// True once the unreadable primary was copied aside this session, so no further
     /// `.corrupt-<unix_secs>` copy is made while resolving the read-only state.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -390,6 +414,8 @@ impl GameContext {
             last_blitz_new_best: false,
             last_weekly_medal: None,
             last_weekly_new_best: false,
+            weekly_run: None,
+            banked_weekly: None,
             last_trial_par: None,
             last_trial_first_clear: false,
             last_gauntlet_stages: None,
@@ -404,6 +430,7 @@ impl GameContext {
             pending_offline_vault: None,
             wall_clock_seen_unix_secs: last_saved_unix_secs,
             pending_bounty_payout: ResourceBundle::default(),
+            pending_bounty_xp: 0,
             defeated_expedition: None,
             trial_seeded: false,
             last_stand_pre_defeat_streak: 0,
@@ -430,7 +457,6 @@ impl GameContext {
     /// Credits the offline vault for the time the game did not run since it was last seen
     /// (closed, suspended or asleep), saving at once so a period is never paid twice.
     pub fn observe_wall_clock(&mut self, now: u64) {
-            pending_bounty_xp: 0,
         let seen = self.wall_clock_seen_unix_secs;
         // Moved first: the save below looks at the clock again.
         self.wall_clock_seen_unix_secs = seen.max(now);
@@ -459,6 +485,14 @@ impl GameContext {
 
     /// Rolls the bounty board over, paying what was completed and left unclaimed.
     pub fn roll_daily_bounties(&mut self, today: u64) {
+        let claimable_xp: u32 = self
+            .city
+            .daily_bounties
+            .bounties
+            .iter()
+            .filter(|b| b.is_claimable())
+            .map(|b| b.skald_xp)
+            .sum();
         let paid = self.city.ensure_daily_bounties(today);
         if !paid.is_zero() {
             self.pending_bounty_payout.add(&paid);
@@ -480,6 +514,35 @@ impl GameContext {
         self.forfeit_gauntlet();
         self.defeated_expedition = None;
         self.restore_entropy_rng();
+        self.weekly_run = None;
+    }
+
+    /// Pays and saves a Weekly medal as soon as its score is reached, so that closing the game
+    /// keeps it. Returns the medal newly secured.
+    pub fn secure_weekly_medal(&mut self) -> Option<u8> {
+        let session = self.active_session.as_ref()?;
+        let week = wyrdstone_core::weekly_week_from_level_id(&session.level.id)?;
+        let score = session.score;
+        let stored = &self.city.weekly_challenge;
+        if week != stored.week_index
+            || wyrdstone_core::weekly_medal_for_score(score) <= stored.claimed_medal
+        {
+            return None;
+        }
+        let city = &mut self.city;
+        let (medal, _, rewards, glory) = city.weekly_challenge.record_run(
+            week,
+            score,
+            &mut city.resources,
+            &mut city.tools,
+            &mut city.glory,
+        );
+        if let Some(run) = self.weekly_run.as_mut() {
+            run.rewards.add(&rewards);
+            run.glory = run.glory.saturating_add(glory);
+        }
+        self.persist();
+        Some(medal)
     }
 
     /// Records the running Weekly Challenge when it already holds a medal, as a retreat would.
@@ -488,20 +551,12 @@ impl GameContext {
             return;
         };
         if !session.bank_weekly_run() {
-        let claimable_xp: u32 = self
-            .city
-            .daily_bounties
-            .bounties
-            .iter()
-            .filter(|b| b.is_claimable())
-            .map(|b| b.skald_xp)
-            .sum();
             return;
         }
         let level_id = session.level.id.clone();
         let score = session.score;
         let rewards = session.earned_rewards(&self.data.balance);
-        self.record_weekly_run(&level_id, score, &rewards);
+        self.banked_weekly = Some(self.record_weekly_run(&level_id, score, &rewards));
         self.record_board_progress(
             wyrdstone_core::WEEKLY_CHALLENGE_BUILDING_ID,
             false,
@@ -511,8 +566,10 @@ impl GameContext {
     }
 
     /// Restarts the running board. Giving it up breaks the win streak, except on a Trial or a
-    /// Weekly run that is banked instead. A refused restart changes nothing.
-    pub fn restart_board(&mut self) -> Result<(), &'static str> {
+    /// Weekly run that is banked instead. A refused restart changes nothing. Returns the run
+    /// that was banked.
+    pub fn restart_board(&mut self) -> Result<Option<WeeklyReceipt>, &'static str> {
+        self.banked_weekly = None;
         let streak = self.city.stats.win_streak;
         if self
             .active_session
@@ -525,22 +582,35 @@ impl GameContext {
         if result.is_err() {
             self.city.stats.win_streak = streak;
         }
-        result
+        result.map(|()| self.banked_weekly.take())
     }
 
-    /// Records a Weekly Challenge run under the week of its board, returning
-    /// `(medal, is_new_best, rewards)`.
+    /// Records a Weekly Challenge run under the week of its board. The receipt counts the medals
+    /// paid while the run was played.
     pub fn record_weekly_run(
         &mut self,
         level_id: &str,
         score: u32,
         rewards: &ResourceBundle,
-    ) -> (u8, bool, ResourceBundle) {
+    ) -> WeeklyReceipt {
         let week = wyrdstone_core::weekly_week_from_level_id(level_id)
             .unwrap_or_else(|| wyrdstone_core::weekly_challenge_week_index(today_day_index()));
-        let (medal, is_new_best, total, _) =
+        let (medal, is_new_best, total, glory) =
             self.city.record_weekly_challenge_run(week, score, rewards);
-        (medal, is_new_best, total)
+        let mut receipt = WeeklyReceipt {
+            medal,
+            is_new_best,
+            rewards: total,
+            glory,
+            glory_paid_early: 0,
+        };
+        if let Some(run) = self.weekly_run.take() {
+            receipt.is_new_best = score > run.best_before;
+            receipt.rewards.add(&run.rewards);
+            receipt.glory = receipt.glory.saturating_add(run.glory);
+            receipt.glory_paid_early = run.glory;
+        }
+        receipt
     }
 
     /// Credits what every won board feeds: relics, bounties, the Endless Decree and Skald XP.
@@ -959,6 +1029,8 @@ impl GameContext {
         self.last_blitz_new_best = false;
         self.last_weekly_medal = None;
         self.last_weekly_new_best = false;
+        self.weekly_run = None;
+        self.banked_weekly = None;
         self.last_trial_par = None;
         self.last_trial_first_clear = false;
         self.last_gauntlet_stages = None;
@@ -969,6 +1041,7 @@ impl GameContext {
         self.pending_offline_vault = None;
         self.wall_clock_seen_unix_secs = now_unix_secs();
         self.pending_bounty_payout = ResourceBundle::default();
+        self.pending_bounty_xp = 0;
         self.defeated_expedition = None;
         self.restore_entropy_rng();
         self.last_stand_pre_defeat_streak = 0;
@@ -1031,6 +1104,8 @@ impl GameContext {
         self.last_blitz_new_best = false;
         self.last_weekly_medal = None;
         self.last_weekly_new_best = false;
+        self.weekly_run = None;
+        self.banked_weekly = None;
         self.last_trial_par = None;
         self.last_trial_first_clear = false;
         self.last_gauntlet_stages = None;
@@ -1045,10 +1120,10 @@ impl GameContext {
         self.pending_offline_vault = None;
         self.wall_clock_seen_unix_secs = now_unix_secs();
         self.pending_bounty_payout = ResourceBundle::default();
+        self.pending_bounty_xp = 0;
         self.defeated_expedition = None;
         self.restore_entropy_rng();
         self.last_stand_pre_defeat_streak = 0;
-        self.pending_bounty_xp = 0;
         self.last_unlocked_modes.clear();
         self.last_mastery_rank_up = None;
         self.shortage_guidance = None;
@@ -1127,7 +1202,6 @@ impl GameContext {
         let city_bonuses = self.city.compute_bonuses(&self.data.balance);
         let mut session = LevelSession::start_full(
             level_def,
-        self.pending_bounty_xp = 0;
             amulet,
             city_bonuses,
             self.city.selected_patron,
@@ -1208,6 +1282,11 @@ impl GameContext {
         self.active_gauntlet = None;
         self.active_level_id = Some(format!("weekly_{week_idx}"));
         self.active_session = Some(session);
+        self.weekly_run = Some(WeeklyRun {
+            best_before: self.city.weekly_challenge.best_score,
+            rewards: ResourceBundle::default(),
+            glory: 0,
+        });
         self.active_modal = ActiveModal::None;
         self.armed_tool = None;
         self.status_notice_key = None;
@@ -1846,6 +1925,8 @@ impl GameContext {
             last_blitz_new_best: false,
             last_weekly_medal: None,
             last_weekly_new_best: false,
+            weekly_run: None,
+            banked_weekly: None,
             last_trial_par: None,
             last_trial_first_clear: false,
             last_gauntlet_stages: None,
@@ -1860,6 +1941,7 @@ impl GameContext {
             pending_offline_vault: None,
             wall_clock_seen_unix_secs: now_unix_secs(),
             pending_bounty_payout: ResourceBundle::default(),
+            pending_bounty_xp: 0,
             defeated_expedition: None,
             trial_seeded: false,
             last_stand_pre_defeat_streak: 0,
@@ -1883,6 +1965,7 @@ impl GameContext {
 
 #[cfg(test)]
 mod defect_tests {
+    use super::read_only_notice_tests::TempSaveDir;
     use super::*;
     use rand::Rng;
 
@@ -1948,7 +2031,6 @@ mod defect_tests {
         };
         ctx.active_gauntlet
             .as_mut()
-            pending_bounty_xp: 0,
             .expect("run")
             .advance_after_stage(12, 0, 0, 100, rewards);
     }
@@ -2029,6 +2111,82 @@ mod defect_tests {
         ctx.start_weekly_challenge().expect("weekly starts");
         ctx.active_session.as_mut().expect("session").score =
             wyrdstone_core::WEEKLY_MEDAL_THRESHOLDS[0];
+    }
+
+    fn medal_rewards(medals: std::ops::RangeInclusive<u8>) -> (ResourceBundle, u32) {
+        medals.fold((ResourceBundle::default(), 0), |(mut res, glory), medal| {
+            let (reward, _, gained) = wyrdstone_core::weekly_medal_reward(medal);
+            res.add(&reward);
+            (res, glory + gained)
+        })
+    }
+
+    #[test]
+    fn a_weekly_medal_is_saved_the_moment_it_is_reached() {
+        let dir = TempSaveDir::new("weekly_medal");
+        let mut ctx = GameContext::for_tests();
+        ctx.save_path = Some(dir.path.join("save.json"));
+        ctx.start_weekly_challenge().expect("weekly starts");
+        let (resources, glory) = (ctx.city.resources, ctx.city.glory);
+        ctx.active_session.as_mut().expect("session").score =
+            wyrdstone_core::WEEKLY_MEDAL_THRESHOLDS[1];
+
+        assert_eq!(ctx.secure_weekly_medal(), Some(2));
+        assert_eq!(ctx.secure_weekly_medal(), None);
+
+        // The game closes here: only the file is left.
+        let json = std::fs::read_to_string(dir.path.join("save.json")).expect("saved");
+        let saved: SaveData = SaveData::from_json(&json).expect("readable");
+        let (medals, medal_glory) = medal_rewards(1..=2);
+        let mut expected = resources;
+        expected.add(&medals);
+        assert_eq!(saved.city.weekly_challenge.claimed_medal, 2);
+        assert_eq!(saved.city.resources, expected);
+        assert_eq!(saved.city.glory, glory + medal_glory);
+        assert_eq!(saved.city.stats.total_victories, 0, "the run is not over");
+    }
+
+    #[test]
+    fn a_secured_medal_is_paid_once_and_kept_on_the_receipt() {
+        for ending in ["end", "restart", "launch"] {
+            let mut ctx = GameContext::for_tests();
+            weekly_at_bronze(&mut ctx);
+            let level_id = ctx.active_level_id.clone().expect("level");
+            let before = ctx.city.resources;
+            assert_eq!(ctx.secure_weekly_medal(), Some(1));
+            let session = ctx.active_session.clone().expect("session");
+            let mut banked = session.clone();
+            assert!(banked.bank_weekly_run());
+            let base = banked.earned_rewards(&ctx.data.balance);
+            let (medals, medal_glory) = medal_rewards(1..=1);
+            let mut expected = before;
+            expected.add(&medals);
+            expected.add(&base);
+
+            match ending {
+                "end" => {
+                    let receipt = ctx.record_weekly_run(&level_id, session.score, &base);
+                    let mut total = base;
+                    total.add(&medals);
+                    assert!(receipt.is_new_best);
+                    assert_eq!(receipt.rewards, total);
+                    assert_eq!(receipt.glory, medal_glory);
+                    assert_eq!(receipt.glory_paid_early, medal_glory);
+                }
+                "restart" => {
+                    let receipt = ctx.restart_board().expect("restart").expect("banked");
+                    let mut total = base;
+                    total.add(&medals);
+                    assert_eq!((receipt.medal, receipt.rewards), (1, total));
+                }
+                _ => {
+                    let trial_id = ctx.data.trials[0].id.clone();
+                    ctx.start_trial(&trial_id).expect("trial starts");
+                }
+            }
+            assert_eq!(ctx.city.resources, expected, "{ending}");
+            assert_eq!(ctx.city.stats.total_victories, 1, "{ending}");
+        }
     }
 
     #[test]
@@ -2216,12 +2374,12 @@ mod read_only_notice_tests {
         assert_eq!(read_only_notice(None), NOTICE_SAVE_READ_ONLY);
     }
 
-    struct TempSaveDir {
-        path: PathBuf,
+    pub(super) struct TempSaveDir {
+        pub(super) path: PathBuf,
     }
 
     impl TempSaveDir {
-        fn new(tag: &str) -> Self {
+        pub(super) fn new(tag: &str) -> Self {
             let unique = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos())
@@ -2285,6 +2443,8 @@ mod read_only_notice_tests {
             last_blitz_new_best: false,
             last_weekly_medal: None,
             last_weekly_new_best: false,
+            weekly_run: None,
+            banked_weekly: None,
             last_trial_par: None,
             last_trial_first_clear: false,
             last_gauntlet_stages: None,
@@ -2299,6 +2459,7 @@ mod read_only_notice_tests {
             pending_offline_vault: None,
             wall_clock_seen_unix_secs: 0,
             pending_bounty_payout: ResourceBundle::default(),
+            pending_bounty_xp: 0,
             defeated_expedition: None,
             trial_seeded: false,
             last_stand_pre_defeat_streak: 0,
@@ -2371,4 +2532,3 @@ mod energy_regen_tests {
         assert_eq!(anchor, now);
     }
 }
-            pending_bounty_xp: 0,
