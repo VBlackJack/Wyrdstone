@@ -1222,6 +1222,9 @@ impl LevelSession {
         if run.stage_index > 0 {
             session.initial_moves = run.moves_left;
             session.moves_left = run.moves_left;
+            // The carried Fury is counted on the boss gauge, which the flat bonuses of the
+            // first stage were already resized to.
+            session.set_fury_cost(balance.boss_fury_cost);
             session.fury = run.carried_fury.min(session.fury_max);
             session.overdrive_turns_left = run.carried_overdrive_turns;
         }

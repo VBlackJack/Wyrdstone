@@ -50,8 +50,10 @@ const QUICK_THINK_SECS: f32 = 2.5;
 const SLOW_THINK_SECS: f32 = 3.5;
 const VETERAN_TIER: u32 = 3;
 const RICH: u32 = 1_000_000;
-/// Safety stop of a simulated Expedition.
-const MAX_EXPEDITION_WAVE: u32 = 60;
+/// First wave of the per-wave table of the Expedition.
+const FIRST_TABLED_WAVE: u32 = 5;
+/// Wave a simulated Expedition stops at, so that waves up to 60 are played.
+const MAX_EXPEDITION_WAVE: u32 = 61;
 
 #[derive(Clone, Copy)]
 enum Bot {
@@ -358,6 +360,7 @@ fn boss_fights(
                 &mut rng,
             );
             session.apply_session_tuning(&balance.session);
+            session.set_fury_cost(balance.boss_fury_cost);
             play_out(&mut session, bot, casts, balance, &mut rng)
         })
         .collect()
@@ -449,6 +452,7 @@ fn gauntlet_run(
             patron,
             rng,
         );
+        session.set_fury_cost(balance.boss_fury_cost);
         if !play_out(&mut session, Bot::Mixed, true, balance, rng).won {
             break;
         }
@@ -544,6 +548,17 @@ fn expedition_report(data: &GameDataBundle, runs: u64) {
             for runs_of_god in &waves {
                 let passed = runs_of_god.iter().filter(|&&w| w > boss_wave).count();
                 print!(" {:>5.0}%", share(passed, runs));
+            }
+            println!();
+        }
+        println!("win rate of each wave, over the runs that reach it (runs)");
+        for wave in FIRST_TABLED_WAVE..MAX_EXPEDITION_WAVE {
+            print!("{:<20}", format!("wave {wave}"));
+            for runs_of_god in &waves {
+                let reached = runs_of_god.iter().filter(|&&w| w >= wave).count();
+                let passed = runs_of_god.iter().filter(|&&w| w > wave).count();
+                let rate = passed as f64 * 100.0 / reached.max(1) as f64;
+                print!(" {rate:>5.0}% ({reached:>3})");
             }
             println!();
         }

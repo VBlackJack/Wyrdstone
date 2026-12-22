@@ -225,6 +225,7 @@ fn the_first_boss_is_a_real_fight_that_divine_fury_wins() {
             &mut rng,
         );
         session.apply_session_tuning(&data.balance.session);
+        session.set_fury_cost(data.balance.boss_fury_cost);
         let mut played = 0;
         while session.outcome == LevelOutcome::InProgress && session.moves_left > 0 {
             if session.can_trigger_fury() {

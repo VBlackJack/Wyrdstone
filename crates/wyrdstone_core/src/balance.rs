@@ -578,12 +578,16 @@ fn default_harvest_interval_seconds() -> u64 {
 fn default_watchtower_fury_pct_per_tier() -> u32 {
     15
 }
+fn default_boss_fury_cost() -> u32 {
+    250
+}
+
 fn default_gauntlet_boss_hp_pct() -> u32 {
-    101
+    113
 }
 
 fn default_expedition_boss_hp_pct() -> u32 {
-    25
+    37
 }
 
 fn default_puzzle_fury_cost() -> u32 {
@@ -709,6 +713,9 @@ pub struct BalanceConfig {
     /// wave scale.
     #[serde(default = "default_expedition_boss_hp_pct")]
     pub expedition_boss_hp_pct: u32,
+    /// Divine Fury gauge of Boss Raids and the Ragnarok Gauntlet.
+    #[serde(default = "default_boss_fury_cost")]
+    pub boss_fury_cost: u32,
     #[serde(default = "default_puzzle_fury_cost")]
     pub puzzle_fury_cost: u32,
     #[serde(default)]
