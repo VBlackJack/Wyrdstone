@@ -3225,13 +3225,28 @@ mod voyage_finish_tests {
         world
             .run_system_once(crate::audio::init_sound_bank)
             .expect("sounds build");
+        // A first clear pays the whole stage reward, plus the bonus of every star earned.
+        let ctx = world.resource::<GameContext>();
+        let session = ctx.active_session.as_ref().expect("boss board");
+        let balance = &ctx.data.balance;
+        let stars = u32::from(session.earned_stars_with(&balance.session));
+        let mut expected = session.earned_rewards(balance);
+        let mut glory = balance.victory_glory;
+        for _ in 0..stars {
+            expected.add(&balance.voyage.new_star_reward);
+            glory += balance.voyage.new_star_glory;
+        }
+        assert!(stars > 0 && expected.wood > 0);
+        let glory_before = ctx.city.glory;
+
         world.run_system_once(finish).expect("the board finishes");
 
         let ctx = world.resource::<GameContext>();
         assert!(ctx.city.completed_levels.contains(&boss_stage));
         assert!(ctx.city.defeated_bosses.is_empty());
         assert_eq!(ctx.city.stats.bosses_defeated, 0);
-        assert!(ctx.last_rewards.wood > 0, "the clear paid its stage reward");
+        assert_eq!(ctx.last_rewards, expected);
+        assert_eq!(ctx.city.glory, glory_before + glory);
     }
 }
 

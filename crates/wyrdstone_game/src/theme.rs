@@ -61,6 +61,8 @@ pub const FONT_TITLE_MD: f32 = 28.0;
 pub const FONT_HEADING: f32 = 21.0;
 pub const FONT_BODY: f32 = 16.0;
 pub const FONT_SMALL: f32 = 14.0;
+/// Average advance of the UI font, in em, used to size a text before it is laid out.
+pub const GLYPH_ADVANCE_EM: f32 = 0.56;
 
 /// Nordic fjord UI color palette.
 pub const COLOR_BG_DEEP: Color = Color::srgb(0.06, 0.09, 0.14);
