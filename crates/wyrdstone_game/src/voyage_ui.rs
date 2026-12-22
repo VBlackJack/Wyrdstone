@@ -498,8 +498,10 @@ pub fn handle_voyage(
         screen.safe = *safe;
         screen.dirty = true;
     }
-    // Endurance comes back while the screen is open.
-    if ctx.city.energy != screen.energy {
+    // Endurance comes back while the screen is open. A redraw would replace the button under
+    // a finger and lose its tap, so it waits for the release.
+    let holding = mouse.pressed(MouseButton::Left) || touches.iter().next().is_some();
+    if ctx.city.energy != screen.energy && !holding {
         screen.energy = ctx.city.energy;
         screen.dirty = true;
     }
@@ -2136,6 +2138,7 @@ fn spawn_card(
                     row_gap: Val::Px(gap),
                     padding: UiRect::all(Val::Px(pad)),
                     overflow: Overflow::clip(),
+                    overflow_clip_margin: OverflowClipMargin::padding_box(),
                     ..default()
                 },
                 modal_shadow(),
@@ -2525,6 +2528,40 @@ mod tests {
         world.resource_mut::<GameContext>().city.energy += 1;
         world.run_system_once(handle_voyage).expect("voyage input");
         assert_ne!(roots.single(&world), first);
+    }
+
+    #[test]
+    fn endurance_coming_back_does_not_swallow_a_tap_on_play() {
+        let mut ctx = voyage_context();
+        ctx.voyage_card = Some(wyrdstone_core::voyage_stage_id("midgard", 1));
+        let mut world = voyage_world(ctx, Vec2::new(640.0, 360.0));
+        world.run_system_once(handle_voyage).expect("voyage input");
+        let play = |world: &mut World| {
+            world
+                .query::<(Entity, &VoyageAction)>()
+                .iter(world)
+                .find(|(_, action)| **action == VoyageAction::Play)
+                .map(|(entity, _)| entity)
+                .expect("the card has a Play button")
+        };
+        let button = play(&mut world);
+
+        world.entity_mut(button).insert(Interaction::Pressed);
+        world
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        world.run_system_once(handle_voyage).expect("press");
+        world.resource_mut::<GameContext>().city.energy += 1;
+        world.resource_mut::<ButtonInput<MouseButton>>().clear();
+        world.run_system_once(handle_voyage).expect("held");
+        assert_eq!(play(&mut world), button, "redrawn under the finger");
+
+        world.entity_mut(button).insert(Interaction::Hovered);
+        world
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+        world.run_system_once(handle_voyage).expect("release");
+        assert!(world.resource::<GameContext>().active_session.is_some());
     }
 
     #[test]

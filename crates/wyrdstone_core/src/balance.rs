@@ -775,7 +775,8 @@ pub struct BalanceConfig {
     /// Divine Fury gauge of Boss Raids and the Ragnarok Gauntlet.
     #[serde(default = "default_boss_fury_cost")]
     pub boss_fury_cost: u32,
-    /// Fury needed to fill the gauge on village levels; other modes keep `FURY_CHARGE_MAX`.
+    /// Fury needed to fill the gauge on village levels and normal voyage stages; boss fights
+    /// use `boss_fury_cost`.
     #[serde(default = "default_puzzle_fury_cost")]
     pub puzzle_fury_cost: u32,
     #[serde(default)]
