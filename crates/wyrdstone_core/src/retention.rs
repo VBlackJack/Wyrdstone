@@ -398,20 +398,46 @@ impl DailyBounty {
     }
 }
 
+/// How far back the clock may step while the stored bounty day is kept.
+pub const CLOCK_TOLERANCE_DAYS: u64 = 1;
+/// How far back the clock may step while the stored challenge week is kept.
+pub const CLOCK_TOLERANCE_WEEKS: u64 = 1;
+/// Paid claims remembered for boards that were replaced.
+const CLAIM_LOG_LEN: usize = 32;
+
 /// Deterministic set of 3 rotating daily contracts keyed by UTC day index.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DailyBountyBoard {
     pub day_index: u64,
     pub bounties: Vec<DailyBounty>,
+    /// Bounties already claimed on boards that were replaced, so no day pays twice.
+    #[serde(default)]
+    pub claimed_log: Vec<(u64, DailyBountyKind)>,
 }
 
 impl DailyBountyBoard {
-    /// Generates 3 distinct deterministic bounties when the UTC day moves forward. A clock set
-    /// back keeps the current board and its progress.
+    /// Whether `day_index` replaces the board: a later day, or one so far back that the stored
+    /// day can only come from a clock that was ahead.
+    pub fn is_replaced_by(&self, day_index: u64) -> bool {
+        self.bounties.is_empty()
+            || day_index > self.day_index
+            || day_index.saturating_add(CLOCK_TOLERANCE_DAYS) < self.day_index
+    }
+
+    /// Generates 3 distinct deterministic bounties for a new UTC day. A clock set back by no more
+    /// than `CLOCK_TOLERANCE_DAYS` keeps the current board and its progress.
     pub fn ensure_for_day(&mut self, day_index: u64) {
-        if day_index <= self.day_index && !self.bounties.is_empty() {
+        if !self.is_replaced_by(day_index) {
             return;
         }
+        for bounty in self.bounties.iter().filter(|b| b.claimed) {
+            let entry = (self.day_index, bounty.kind);
+            if !self.claimed_log.contains(&entry) {
+                self.claimed_log.push(entry);
+            }
+        }
+        let excess = self.claimed_log.len().saturating_sub(CLAIM_LOG_LEN);
+        self.claimed_log.drain(..excess);
         self.day_index = day_index;
         self.bounties.clear();
         let mut pool = DailyBountyKind::ALL.to_vec();
@@ -427,7 +453,7 @@ impl DailyBountyBoard {
                 kind,
                 target: kind.target(),
                 progress: 0,
-                claimed: false,
+                claimed: self.claimed_log.contains(&(day_index, kind)),
                 skald_xp: 45,
                 reward: kind.reward(),
             });
@@ -1213,17 +1239,34 @@ pub struct WeeklyChallengeState {
     pub week_index: u64,
     pub best_score: u32,
     pub claimed_medal: u8,
+    /// Medals already paid for other weeks, so no week pays twice.
+    #[serde(default)]
+    pub claimed_log: Vec<(u64, u8)>,
 }
 
 impl WeeklyChallengeState {
-    /// Resets weekly record and medal progression when a new UTC week starts. A clock set back
-    /// keeps the current record.
+    /// Resets the weekly record when the UTC week changes. A clock set back by no more than
+    /// `CLOCK_TOLERANCE_WEEKS` keeps the current record.
     pub fn ensure_for_week(&mut self, week_index: u64) {
-        if week_index > self.week_index {
-            self.week_index = week_index;
-            self.best_score = 0;
-            self.claimed_medal = 0;
+        let kept = week_index <= self.week_index
+            && week_index.saturating_add(CLOCK_TOLERANCE_WEEKS) >= self.week_index;
+        if kept {
+            return;
         }
+        if self.claimed_medal > 0 {
+            let left = self.week_index;
+            self.claimed_log.retain(|&(week, _)| week != left);
+            self.claimed_log.push((left, self.claimed_medal));
+            let excess = self.claimed_log.len().saturating_sub(CLAIM_LOG_LEN);
+            self.claimed_log.drain(..excess);
+        }
+        self.week_index = week_index;
+        self.best_score = 0;
+        self.claimed_medal = self
+            .claimed_log
+            .iter()
+            .find(|&&(week, _)| week == week_index)
+            .map_or(0, |&(_, medal)| medal);
     }
 
     /// Records a Weekly Challenge run, granting any newly reached medal tier rewards once per week.
@@ -1235,7 +1278,10 @@ impl WeeklyChallengeState {
         tools: &mut ToolInventory,
         glory: &mut u32,
     ) -> (u8, bool, ResourceBundle, u32) {
-        self.ensure_for_week(week_index);
+        // A finished run never moves the stored week back.
+        if week_index > self.week_index {
+            self.ensure_for_week(week_index);
+        }
         let reached = weekly_medal_for_score(score);
         if week_index < self.week_index {
             return (reached, false, ResourceBundle::default(), 0);

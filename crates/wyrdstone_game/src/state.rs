@@ -1169,10 +1169,11 @@ impl GameContext {
         // Before the week can roll over: the run being left belongs to the stored week.
         self.prepare_launch();
         let day_idx = today_day_index();
-        // A clock set back keeps playing the latest week, so the run can still be recorded.
-        let week_idx = wyrdstone_core::weekly_challenge_week_index(day_idx)
-            .max(self.city.weekly_challenge.week_index);
-        self.city.weekly_challenge.ensure_for_week(week_idx);
+        self.city
+            .weekly_challenge
+            .ensure_for_week(wyrdstone_core::weekly_challenge_week_index(day_idx));
+        // A clock set slightly back keeps playing the stored week, so the run can be recorded.
+        let week_idx = self.city.weekly_challenge.week_index;
         let level_def = wyrdstone_core::LevelDef::weekly_challenge(week_idx);
         let amulet = self.city.active_amulet_effect(&self.data.amulets);
         let city_bonuses = self.city.compute_bonuses(&self.data.balance);

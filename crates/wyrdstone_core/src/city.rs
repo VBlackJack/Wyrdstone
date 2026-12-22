@@ -1219,7 +1219,7 @@ impl CityState {
     /// left unclaimed. Returns what was paid (zero when nothing was).
     pub fn ensure_daily_bounties(&mut self, day_index: u64) -> ResourceBundle {
         let mut paid = ResourceBundle::default();
-        if day_index > self.daily_bounties.day_index {
+        if self.daily_bounties.is_replaced_by(day_index) {
             for idx in 0..self.daily_bounties.bounties.len() {
                 if let Some((reward, _)) = self.try_claim_bounty(idx) {
                     paid.add(&reward);
