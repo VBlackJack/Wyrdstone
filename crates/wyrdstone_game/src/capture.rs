@@ -380,6 +380,31 @@ fn all_shots() -> Vec<Shot> {
         &[],
     );
     add(
+        "voyage_bossplay",
+        &voyage_views,
+        Profile::Mid,
+        AppState::Match3,
+        |c| {
+            voyage_progress(c, 3, 5);
+            start_voyage(c, &voyage_stage_id("jotunheim", 6));
+        },
+        &[],
+    );
+    add(
+        "voyage_furytip",
+        &voyage_views,
+        Profile::Mid,
+        AppState::Match3,
+        |c| {
+            voyage_progress(c, 3, 5);
+            start_voyage(c, &voyage_stage_id("jotunheim", 6));
+            if let Some(session) = c.active_session.as_mut() {
+                session.fury = session.fury_max;
+            }
+        },
+        &[],
+    );
+    add(
         "voyage_result",
         &voyage_views,
         Profile::Mid,
