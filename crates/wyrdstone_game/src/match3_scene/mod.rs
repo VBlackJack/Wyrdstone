@@ -2053,6 +2053,16 @@ pub fn handle_match3_hud_buttons(
                             &input_state,
                         );
                     }
+                    if let Err(err_key) = res {
+                        // The toast is drawn on the board, under the pause menu.
+                        ctx.active_modal = ActiveModal::None;
+                        anim::spawn_board_toast(
+                            &mut commands,
+                            ctx.data.i18n.t(err_key).to_string(),
+                            &input_state,
+                        );
+                        input_state.dirty_hud = true;
+                    }
                     if res.is_ok() {
                         *input_state = Match3InputState {
                             reduced_motion: ctx.reduced_motion,
