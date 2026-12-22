@@ -914,6 +914,7 @@
   "voyage.ui.reward_replay": "Rejouée",
   "voyage.ui.objective.ice": "Briser {target} glaces",
   "voyage.ui.objective.rune": "{rune} : {target}",
+  "voyage.ui.objective.hp": "PV : {hp}",
   "voyage.ui.objective.score": "Marquer {target} points",
   "voyage.ui.objective.relics": "Reliques à faire descendre : {target}",
   "voyage.ui.boss": "Boss : {boss}",

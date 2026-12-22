@@ -2044,7 +2044,8 @@ fn spawn_miniature(
         });
 }
 
-fn objective_line(ctx: &GameContext, objective: &Objective) -> String {
+/// On a boss stage the score target is the boss's hit points, as the board shows it.
+fn objective_line(ctx: &GameContext, objective: &Objective, boss_stage: bool) -> String {
     let i18n = &ctx.data.i18n;
     match objective {
         Objective::ClearIce { target } => {
@@ -2057,6 +2058,9 @@ fn objective_line(ctx: &GameContext, objective: &Objective) -> String {
                 ("target", target.to_string()),
             ],
         ),
+        Objective::ReachScore { target } if boss_stage => {
+            i18n.t_fmt("voyage.ui.objective.hp", &[("hp", target.to_string())])
+        }
         Objective::ReachScore { target } => i18n.t_fmt(
             "voyage.ui.objective.score",
             &[("target", target.to_string())],
@@ -2242,7 +2246,7 @@ fn spawn_card(
                                 }
                                 label(
                                     row,
-                                    objective_line(ctx, objective),
+                                    objective_line(ctx, objective, stage.boss_id.is_some()),
                                     body_font(FONT_BODY),
                                     COLOR_TEXT_PRIMARY,
                                 );
@@ -2534,6 +2538,25 @@ mod tests {
                 "{realm}: {line}"
             );
         }
+    }
+
+    #[test]
+    fn a_boss_card_shows_hit_points_where_a_stage_shows_a_score() {
+        let ctx = GameContext::for_tests();
+        let score = Objective::ReachScore { target: 40800 };
+        let hp = objective_line(&ctx, &score, true);
+        assert_eq!(
+            hp,
+            ctx.data
+                .i18n
+                .t_fmt("voyage.ui.objective.hp", &[("hp", "40800".to_string())])
+        );
+        assert_ne!(hp, objective_line(&ctx, &score, false));
+        let ice = Objective::ClearIce { target: 12 };
+        assert_eq!(
+            objective_line(&ctx, &ice, true),
+            objective_line(&ctx, &ice, false)
+        );
     }
 
     #[test]

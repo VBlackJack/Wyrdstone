@@ -914,6 +914,7 @@
   "voyage.ui.reward_replay": "Replay",
   "voyage.ui.objective.ice": "Break {target} ice",
   "voyage.ui.objective.rune": "{rune}: {target}",
+  "voyage.ui.objective.hp": "Hit points: {hp}",
   "voyage.ui.objective.score": "Score {target} points",
   "voyage.ui.objective.relics": "Relics to bring down: {target}",
   "voyage.ui.boss": "Boss: {boss}",
