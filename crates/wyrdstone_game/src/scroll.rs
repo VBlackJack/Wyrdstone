@@ -157,6 +157,11 @@ pub struct PressArm {
 }
 
 impl PressArm {
+    /// True while a press waits for its release to be seen.
+    pub fn is_armed(&self) -> bool {
+        !self.armed.is_empty()
+    }
+
     /// Returns the entities whose press was released as a genuine tap this frame.
     ///
     /// A press arms its entity without firing. The next change of an armed entity away from
