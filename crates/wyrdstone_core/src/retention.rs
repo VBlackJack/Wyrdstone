@@ -1335,7 +1335,7 @@ fn claimable_reward(city: &CityState, data: &GameDataBundle, today: u64) -> Opti
     };
     if quest_ready {
         Some(RewardSource::Quest)
-    } else if city.is_login_tribute_available(today) {
+    } else if city.stats.total_victories > 0 && city.is_login_tribute_available(today) {
         Some(RewardSource::LoginTribute)
     } else if city.claimable_bounties_and_pass_count() > 0 {
         Some(RewardSource::Bounties)
