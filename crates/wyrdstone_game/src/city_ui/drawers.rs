@@ -21,13 +21,13 @@ use super::{
 };
 use crate::audio::SoundBank;
 use crate::fjord_art::FjordTextures;
-use crate::scroll::{spawn_scrollbar_track, ScrollMoreHint, ScrollPanelKind, ScrollablePanel};
+use crate::scroll::{spawn_scrollbar_track, ScrollPanelKind, ScrollablePanel};
 use crate::state::{today_day_index, ActiveModal, GameContext};
 use crate::theme::*;
 use crate::ui_style::display_font;
 use bevy::prelude::*;
 use bevy::ui::RelativeCursorPosition;
-use wyrdstone_core::{format_blessing_desc, weekly_medal_name_key, PlayMode};
+use wyrdstone_core::{format_blessing_desc, format_rank_perk, weekly_medal_name_key, PlayMode};
 
 fn spawn_drawer_shell<F>(
     drawer: &mut ChildBuilder,
@@ -62,7 +62,7 @@ fn spawn_drawer_shell<F>(
             .with_children(|tbox| {
                 tbox.spawn((
                     Text::new(title),
-                    display_font(fjord_art, FONT_TITLE_MD - 5.0),
+                    display_font(fjord_art, FONT_HEADING - 2.0),
                     TextColor(COLOR_ACCENT_GOLD),
                 ));
             });
@@ -109,30 +109,6 @@ fn spawn_drawer_shell<F>(
                 .with_children(body_builder);
             spawn_scrollbar_track(scroll_row, ScrollPanelKind::Inspector);
         });
-
-    drawer
-        .spawn((
-            ScrollMoreHint {
-                kind: ScrollPanelKind::Inspector,
-            },
-            Node {
-                display: Display::None,
-                flex_shrink: 0.0,
-                justify_content: JustifyContent::Center,
-                padding: UiRect::top(Val::Px(2.0)),
-                ..default()
-            },
-        ))
-        .with_children(|hint| {
-            hint.spawn((
-                Text::new(i18n.t("city.panel.scroll_hint")),
-                TextFont {
-                    font_size: FONT_SMALL,
-                    ..default()
-                },
-                TextColor(COLOR_TEXT_MUTED),
-            ));
-        });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -151,6 +127,7 @@ fn spawn_drawer_action_card(
         .spawn((
             Node {
                 flex_direction: FlexDirection::Column,
+                flex_shrink: 0.0,
                 row_gap: Val::Px(6.0),
                 padding: UiRect::all(Val::Px(10.0)),
                 border: UiRect::all(Val::Px(1.5)),
@@ -206,6 +183,8 @@ fn spawn_clan_card(
             Node {
                 flex_direction: FlexDirection::Column,
                 min_height: Val::Px(MIN_TOUCH_TARGET_PX),
+                // The drawer scrolls; a squeezed card would hide its description.
+                flex_shrink: 0.0,
                 row_gap: Val::Px(6.0),
                 padding: UiRect::all(Val::Px(10.0)),
                 border: UiRect::all(Val::Px(1.5)),
@@ -263,7 +242,7 @@ fn spawn_clan_card(
                     pill.spawn((
                         Text::new(badge_lbl),
                         TextFont {
-                            font_size: FONT_SMALL - 1.0,
+                            font_size: FONT_SMALL,
                             ..default()
                         },
                         TextColor(accent_fg),
@@ -659,6 +638,72 @@ pub(super) fn spawn_modes_drawer(
     );
 }
 
+/// Rank with its perk, and the Valhalla flame while a win streak burns.
+fn spawn_standing(body: &mut ChildBuilder, ctx: &GameContext) {
+    let i18n = &ctx.data.i18n;
+    let rank = ctx.city.clan_rank_with_balance(&ctx.data.balance);
+    let line = i18n.t_fmt(
+        "city.header.subtitle_full",
+        &[
+            ("rank", super::rank_label(ctx)),
+            (
+                "mastery",
+                i18n.t_fmt(
+                    "city.header.mastery",
+                    &[("glory", ctx.city.glory.to_string())],
+                ),
+            ),
+            ("perk", format_rank_perk(i18n, rank, &ctx.data.balance)),
+        ],
+    );
+    body.spawn((
+        Text::new(line),
+        TextFont {
+            font_size: FONT_SMALL,
+            ..default()
+        },
+        TextColor(COLOR_TEXT_MUTED),
+    ));
+    if ctx.city.realm_era > 0 {
+        let label = i18n.t_fmt(
+            "city.header.realm_badge",
+            &[
+                (
+                    "realm",
+                    i18n.t(ctx.city.realm_theme().name_key()).to_string(),
+                ),
+                ("era", (ctx.city.realm_era + 1).to_string()),
+            ],
+        );
+        spawn_small_button_colored(
+            body,
+            &label,
+            CityAction::ToggleModal(ActiveModal::Ascension),
+            COLOR_PANEL_CARD,
+            COLOR_ACCENT_TEAL_TEXT,
+            true,
+        );
+    }
+    if ctx.city.stats.win_streak >= 1 {
+        let flame = ctx.city.valhalla_flame_tier();
+        let label = i18n.t_fmt(
+            "city.header.flame",
+            &[
+                ("tier", i18n.t(flame.name_key()).to_string()),
+                ("streak", ctx.city.stats.win_streak.to_string()),
+            ],
+        );
+        spawn_small_button_colored(
+            body,
+            &label,
+            CityAction::ShowFlameInfo,
+            COLOR_PANEL_CARD,
+            COLOR_ACCENT_GOLD,
+            true,
+        );
+    }
+}
+
 pub(super) fn spawn_clan_drawer(
     drawer: &mut ChildBuilder,
     ctx: &GameContext,
@@ -680,6 +725,7 @@ pub(super) fn spawn_clan_drawer(
         i18n.t("city.drawer.clan.title"),
         scroll_offset_y,
         |body| {
+            spawn_standing(body, ctx);
             spawn_clan_card(
                 body,
                 i18n,
@@ -899,6 +945,11 @@ pub(super) fn spawn_menu_drawer(
         i18n.t("city.drawer.menu.title"),
         scroll_offset_y,
         |body| {
+            body.spawn((
+                Text::new(i18n.t("city.header.title")),
+                display_font(fjord_art, FONT_BODY),
+                TextColor(COLOR_ACCENT_GOLD),
+            ));
             #[cfg(target_arch = "wasm32")]
             if crate::platform::is_fullscreen_supported() {
                 if crate::platform::is_orientation_lock_supported() {
@@ -1055,7 +1106,7 @@ pub(super) fn spawn_menu_drawer(
             body.spawn((
                 Text::new(i18n.t("city.drawer.menu.shortcuts")),
                 TextFont {
-                    font_size: FONT_SMALL - 1.0,
+                    font_size: FONT_SMALL,
                     ..default()
                 },
                 TextColor(COLOR_TEXT_MUTED),

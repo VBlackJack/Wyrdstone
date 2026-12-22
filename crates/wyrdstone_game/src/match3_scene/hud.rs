@@ -37,9 +37,13 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::ui::{FocusPolicy, RelativeCursorPosition};
 use wyrdstone_core::{
-    ActiveTool, BlitzMedal, BossState, I18nCatalog, LevelSession, Objective, ObjectiveProgress,
-    RuneType,
+    weekly_medal_for_score, weekly_medal_name_key, ActiveTool, BlitzMedal, BossState, I18nCatalog,
+    LevelSession, Objective, ObjectiveProgress, RuneType, WEEKLY_GOLD_MEDAL,
+    WEEKLY_MEDAL_THRESHOLDS,
 };
+
+/// Keyboard hints are shown on desktop only, where they may sit below body size.
+const KEYCAP_SHRINK_PX: f32 = 2.0;
 
 fn moves_label(i18n: &I18nCatalog, session: &LevelSession) -> String {
     if session.is_blitz {
@@ -86,6 +90,24 @@ fn objective_label_for_session(
             None => i18n.t("match3.blitz.valkyrie_reached").to_string(),
         };
     }
+    if session.is_weekly_challenge() {
+        let medal = weekly_medal_for_score(session.score);
+        // Gold ends the run, so it stays the last target shown.
+        let next = usize::from(medal.min(WEEKLY_GOLD_MEDAL - 1));
+        let key = if is_compact {
+            "match3.weekly.progress_compact"
+        } else {
+            "match3.weekly.progress"
+        };
+        return i18n.t_fmt(
+            key,
+            &[
+                ("score", session.score.to_string()),
+                ("target", WEEKLY_MEDAL_THRESHOLDS[next].to_string()),
+                ("medal", i18n.t(weekly_medal_name_key(medal)).to_string()),
+            ],
+        );
+    }
     let counts = [
         ("done", prog.done.to_string()),
         ("target", prog.target.to_string()),
@@ -110,7 +132,8 @@ fn objective_label_for_session(
 
 fn fury_label(i18n: &I18nCatalog, session: &LevelSession, is_compact: bool) -> String {
     let fury_ready = session.can_trigger_fury();
-    let fury_pct = ((session.fury as f32 / session.fury_max.max(1) as f32) * 100.0).round() as u32;
+    // Rounded down so that the label never shows 100% before the gauge is full.
+    let fury_pct = session.fury.saturating_mul(100) / session.fury_max.max(1);
     let patron_name = i18n.t(session.patron.name_key()).to_string();
     if is_compact {
         if fury_ready {
@@ -225,6 +248,9 @@ pub(super) fn projected_stars(
     session: &LevelSession,
     tuning: &wyrdstone_core::SessionTuning,
 ) -> u8 {
+    if session.is_weekly_challenge() {
+        return weekly_medal_for_score(session.score).clamp(1, WEEKLY_GOLD_MEDAL);
+    }
     let ratio = if session.initial_moves > 0 {
         session.moves_left as f32 / session.initial_moves as f32
     } else {
@@ -505,10 +531,10 @@ fn spawn_moves_score_overdrive(
                 for s_idx in 0..3u8 {
                     let active = s_idx < stars_now;
                     srow.spawn((
-                        ImageNode::new(vfx.icon_star.clone()).with_color(if active {
-                            Color::WHITE
+                        ImageNode::new(if active {
+                            vfx.icon_star.clone()
                         } else {
-                            Color::srgba(0.28, 0.34, 0.44, 0.40)
+                            vfx.icon_star_empty.clone()
                         }),
                         Node {
                             width: Val::Px(13.0),
@@ -1082,7 +1108,7 @@ fn spawn_active_buffs_card(parent: &mut ChildBuilder, i18n: &I18nCatalog, sessio
                 card.spawn((
                     Text::new(line),
                     TextFont {
-                        font_size: FONT_SMALL - 1.0,
+                        font_size: FONT_SMALL,
                         ..default()
                     },
                     TextColor(col),
@@ -1375,7 +1401,7 @@ fn spawn_fury_card(
                 row.spawn((
                     Text::new(i18n.t("match3.hud.keycap_fury")),
                     TextFont {
-                        font_size: FONT_SMALL - 2.0,
+                        font_size: FONT_SMALL - KEYCAP_SHRINK_PX,
                         ..default()
                     },
                     TextColor(if fury_ready {
@@ -1654,11 +1680,7 @@ fn spawn_tooltip_section(
                 Match3TooltipText,
                 Text::new(initial_tip),
                 TextFont {
-                    font_size: if compact_rail {
-                        FONT_SMALL - 1.5
-                    } else {
-                        FONT_SMALL
-                    },
+                    font_size: FONT_SMALL,
                     ..default()
                 },
                 TextColor(COLOR_ACCENT_GOLD),
@@ -1704,11 +1726,7 @@ fn spawn_tooltip_section(
                         btn.spawn((
                             Text::new(i18n.t("match3.tool.cancel")),
                             TextFont {
-                                font_size: if compact_rail {
-                                    FONT_SMALL - 1.0
-                                } else {
-                                    FONT_SMALL
-                                },
+                                font_size: FONT_SMALL,
                                 ..default()
                             },
                             TextColor(COLOR_TEXT_PRIMARY),
@@ -1928,12 +1946,12 @@ pub(super) fn spawn_match3_hud(
                             ..default()
                         })
                         .with_children(|hdr| {
+                            // Two equal columns keep the four actions on one grid.
                             hdr.spawn(Node {
+                                display: Display::Grid,
+                                grid_template_columns: RepeatedGridTrack::flex(2, 1.0),
                                 column_gap: Val::Px(6.0),
                                 row_gap: Val::Px(6.0),
-                                flex_wrap: FlexWrap::Wrap,
-                                justify_content: JustifyContent::SpaceBetween,
-                                align_items: AlignItems::Center,
                                 ..default()
                             })
                             .with_children(|u_row| {
@@ -2040,7 +2058,7 @@ pub(super) fn spawn_match3_hud(
                             foot.spawn((
                                 Text::new(i18n.t("match3.hud.shortcuts_hint")),
                                 TextFont {
-                                    font_size: FONT_SMALL - 2.0,
+                                    font_size: FONT_SMALL - KEYCAP_SHRINK_PX,
                                     ..default()
                                 },
                                 TextColor(COLOR_TEXT_MUTED),
@@ -2689,16 +2707,6 @@ pub(super) fn spawn_match3_hud(
                                     },
                                 ))
                                 .with_children(|body| {
-                                    if session.time_left_secs.is_some() {
-                                        body.spawn((
-                                            Text::new(i18n.t("match3.hud.paused_banner")),
-                                            TextFont {
-                                                font_size: FONT_BODY,
-                                                ..default()
-                                            },
-                                            TextColor(COLOR_ACCENT_TEAL_TEXT),
-                                        ));
-                                    }
                                     let is_daily = session.level.building_id
                                         == wyrdstone_core::level::DAILY_TRIAL_BUILDING_ID;
                                     let is_exp = session.level.building_id
@@ -2707,10 +2715,17 @@ pub(super) fn spawn_match3_hud(
                                         == wyrdstone_core::GAUNTLET_BUILDING_ID;
                                     let has_energy =
                                         ctx.city.energy >= ctx.data.balance.energy_cost_per_level;
-                                    let can_restart = !is_daily
-                                        && !is_exp
-                                        && !is_gauntlet
-                                        && (session.is_trial || has_energy);
+                                    let blocked_key = if is_daily {
+                                        Some("match3.pause.restart_blocked.daily")
+                                    } else if is_exp {
+                                        Some("match3.pause.restart_blocked.expedition")
+                                    } else if is_gauntlet {
+                                        Some("match3.pause.restart_blocked.gauntlet")
+                                    } else if !session.is_trial && !has_energy {
+                                        Some("match3.pause.restart_blocked.energy")
+                                    } else {
+                                        None
+                                    };
                                     body.spawn(Node {
                                         flex_wrap: FlexWrap::Wrap,
                                         column_gap: Val::Px(8.0),
@@ -2749,7 +2764,33 @@ pub(super) fn spawn_match3_hud(
                                                         TextColor(COLOR_TEXT_ON_ACCENT),
                                                     ));
                                                 });
-                                            if can_restart {
+                                            if blocked_key.is_some() {
+                                                // Not a button: the reason is spelled out below.
+                                                act_row
+                                                    .spawn((
+                                                        Node {
+                                                            flex_grow: 1.0,
+                                                            min_height: Val::Px(
+                                                                MIN_TOUCH_TARGET_PX,
+                                                            ),
+                                                            justify_content: JustifyContent::Center,
+                                                            align_items: AlignItems::Center,
+                                                            ..default()
+                                                        },
+                                                        BackgroundColor(COLOR_BUTTON_DISABLED),
+                                                        BorderRadius::all(Val::Px(RADIUS_SM)),
+                                                    ))
+                                                    .with_children(|off| {
+                                                        off.spawn((
+                                                            Text::new(i18n.t("match3.hud.restart")),
+                                                            TextFont {
+                                                                font_size: FONT_SMALL,
+                                                                ..default()
+                                                            },
+                                                            TextColor(COLOR_TEXT_MUTED),
+                                                        ));
+                                                    });
+                                            } else {
                                                 let r_lbl = if confirm_restart {
                                                     i18n.t("match3.hud.restart_confirm").to_string()
                                                 } else if session.is_trial {
@@ -2805,6 +2846,17 @@ pub(super) fn spawn_match3_hud(
                                             }
                                         },
                                     );
+
+                                    if let Some(key) = blocked_key {
+                                        body.spawn((
+                                            Text::new(i18n.t(key)),
+                                            TextFont {
+                                                font_size: FONT_SMALL,
+                                                ..default()
+                                            },
+                                            TextColor(COLOR_TEXT_MUTED),
+                                        ));
+                                    }
 
                                     spawn_active_buffs_card(body, i18n, session);
 
@@ -3147,7 +3199,7 @@ fn spawn_portrait_bottom_dock(
                 bottom.spawn((
                     Text::new(i18n.t(ftue_key)),
                     TextFont {
-                        font_size: FONT_SMALL - 1.5,
+                        font_size: FONT_SMALL,
                         ..default()
                     },
                     TextColor(COLOR_ACCENT_GOLD),
@@ -3474,7 +3526,7 @@ fn spawn_mobile_drawer_overlay(
                                         Node {
                                             flex_grow: 1.0,
                                             min_width: Val::Px(136.0),
-                                            min_height: Val::Px(48.0),
+                                            min_height: Val::Px(MIN_TOUCH_TARGET_PX),
                                             padding: UiRect::axes(Val::Px(8.0), Val::Px(6.0)),
                                             column_gap: Val::Px(8.0),
                                             justify_content: JustifyContent::FlexStart,
@@ -3685,7 +3737,7 @@ fn spawn_mobile_drawer_overlay(
                                         Node {
                                             flex_grow: 1.0,
                                             min_width: Val::Px(134.0),
-                                            min_height: Val::Px(46.0),
+                                            min_height: Val::Px(MIN_TOUCH_TARGET_PX),
                                             padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
                                             justify_content: JustifyContent::Center,
                                             align_items: AlignItems::Center,

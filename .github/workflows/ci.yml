@@ -29,6 +29,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Check the capture build
+        run: cargo check -p wyrdstone_game --features dev-capture --locked
       - name: Run tests
         run: cargo test --workspace --locked
 

@@ -18,12 +18,18 @@
 
 use super::{
     cell_to_world, grid_to_world_f, rebuild_board_now, BlastBeam, BoardAnimPhase, BoardTileVisual,
-    BoosterPulse, BoosterShimmer, BurstParticle, FloatingScore, FloatingScoreShadow, FlyingOrb,
-    FuryReadyPulse, LowMovesPulse, Match3Backdrop, Match3Cleanup, Match3Entity, Match3InputState,
-    Match3TimerText, SanctuaryEmber, SanctuaryTorchGlow, UndoSnapshot, FLOATING_TEXT_LIFETIME_SECS,
-    FLOATING_TEXT_RISE_SPEED_PX, HINT_IDLE_SECS, PARTICLES_PER_CLEARED_TILE, PARTICLE_GRAVITY_PX,
-    PARTICLE_LIFETIME_SECS, PARTICLE_SIZE_PX, PARTICLE_SPEED_PX, SANCTUARY_EMBER_HALF_H_RATIO,
-    SANCTUARY_EMBER_HALF_W_RATIO, SHAKE_AMPLITUDE_PX, SHAKE_DURATION_SECS,
+    BoardToast, BoardToastPanel, BoardToastText, BoosterPulse, BoosterShimmer, BurstParticle,
+    FloatingScore, FloatingScoreShadow, FlyingOrb, FuryReadyPulse, LowMovesPulse, Match3Backdrop,
+    Match3Cleanup, Match3Entity, Match3InputState, Match3TimerText, SanctuaryEmber,
+    SanctuaryTorchGlow, UndoSnapshot, BOARD_TOAST_BORDER_PX, BOARD_TOAST_FADE_START,
+    BOARD_TOAST_FONT_SIZE, BOARD_TOAST_LINE_HEIGHT, BOARD_TOAST_LONG_CHARS,
+    BOARD_TOAST_MAX_LIFETIME_SECS, BOARD_TOAST_MAX_WIDTH_RATIO, BOARD_TOAST_MIN_LIFETIME_SECS,
+    BOARD_TOAST_PADDING_X_PX, BOARD_TOAST_PADDING_Y_PX, BOARD_TOAST_PANEL_ALPHA,
+    BOARD_TOAST_PHONE_MAX_LINES, BOARD_TOAST_RISE_PX, BOARD_TOAST_SHORT_CHARS, BOARD_TOAST_Z,
+    FLOATING_TEXT_LIFETIME_SECS, FLOATING_TEXT_RISE_SPEED_PX, HINT_IDLE_SECS,
+    PARTICLES_PER_CLEARED_TILE, PARTICLE_GRAVITY_PX, PARTICLE_LIFETIME_SECS, PARTICLE_SIZE_PX,
+    PARTICLE_SPEED_PX, SANCTUARY_EMBER_HALF_H_RATIO, SANCTUARY_EMBER_HALF_W_RATIO,
+    SHAKE_AMPLITUDE_PX, SHAKE_DURATION_SECS,
 };
 use crate::audio::{play_sfx, SfxKind, SoundBank};
 use crate::platform::{HapticEvent, HapticKind, HudLayoutMode, SafeAreaInsets};
@@ -31,12 +37,14 @@ use crate::runes_art::RuneTextures;
 use crate::state::{ActiveModal, AppState, GameContext};
 use crate::theme::*;
 use crate::vfx_art::VfxTextures;
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::window::{PrimaryWindow, WindowResized};
 use std::collections::{HashMap, HashSet};
 use wyrdstone_core::{
-    ActiveTool, Booster, CellPos, DailyBountyKind, LevelOutcome, PatronGod, TurnStep,
-    SKALD_XP_BOARD_WIN, SKALD_XP_BOSS_WIN, SKALD_XP_DAILY_WIN, VICTORY_SKIP_MAX_DETONATIONS,
+    weekly_medal_name_key, ActiveTool, Booster, CellPos, DailyBountyKind, LevelOutcome, PatronGod,
+    TurnStep, SKALD_XP_BOARD_WIN, SKALD_XP_BOSS_WIN, SKALD_XP_DAILY_WIN,
+    VICTORY_SKIP_MAX_DETONATIONS,
 };
 
 type BackdropQuery<'w, 's> = Query<
@@ -893,6 +901,203 @@ pub(super) fn spawn_floating_score(
         });
 }
 
+/// Text popup held over the middle of the board.
+pub(super) fn spawn_board_toast(commands: &mut Commands, label: String, layout: &Match3InputState) {
+    let max_width = (layout.window_width * BOARD_TOAST_MAX_WIDTH_RATIO).min(layout.board_width);
+    commands
+        .spawn((
+            Match3Cleanup,
+            BoardToast {
+                elapsed: 0.0,
+                lifetime: board_toast_lifetime(&label),
+                center_y: layout.board_center_y,
+            },
+            // A line of no height through the board centre, which the panel straddles.
+            Node {
+                position_type: PositionType::Absolute,
+                top: Val::Percent(50.0),
+                width: Val::Percent(100.0),
+                height: Val::Px(0.0),
+                margin: UiRect::top(Val::Px(-layout.board_center_y)),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            ZIndex(BOARD_TOAST_Z),
+            // Shown once the layout has measured the text.
+            Visibility::Hidden,
+        ))
+        .with_children(|line| {
+            line.spawn((
+                BoardToastPanel,
+                Node {
+                    max_width: Val::Px(max_width),
+                    flex_shrink: 0.0,
+                    justify_content: JustifyContent::Center,
+                    padding: UiRect::axes(
+                        Val::Px(BOARD_TOAST_PADDING_X_PX),
+                        Val::Px(BOARD_TOAST_PADDING_Y_PX),
+                    ),
+                    border: UiRect::all(Val::Px(BOARD_TOAST_BORDER_PX)),
+                    ..default()
+                },
+                BackgroundColor(COLOR_PANEL_DARK.with_alpha(BOARD_TOAST_PANEL_ALPHA)),
+                BorderColor(COLOR_ACCENT_GOLD),
+                BorderRadius::all(Val::Px(RADIUS_SM)),
+            ))
+            .with_children(|panel| {
+                panel.spawn((
+                    BoardToastText,
+                    Text::new(label),
+                    TextFont {
+                        font_size: BOARD_TOAST_FONT_SIZE,
+                        ..default()
+                    },
+                    TextLayout::new_with_justify(JustifyText::Center),
+                    TextColor(COLOR_ACCENT_GOLD),
+                ));
+            });
+        });
+}
+
+/// Longer messages stay up longer.
+fn board_toast_lifetime(label: &str) -> f32 {
+    let span = (BOARD_TOAST_LONG_CHARS - BOARD_TOAST_SHORT_CHARS) as f32;
+    let extra = label
+        .chars()
+        .count()
+        .saturating_sub(BOARD_TOAST_SHORT_CHARS) as f32;
+    let share = (extra / span).min(1.0);
+    BOARD_TOAST_MIN_LIFETIME_SECS
+        + share * (BOARD_TOAST_MAX_LIFETIME_SECS - BOARD_TOAST_MIN_LIFETIME_SECS)
+}
+
+/// The toast on screen, its panel and its text.
+#[derive(SystemParam)]
+pub struct BoardToasts<'w, 's> {
+    lines: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static mut BoardToast,
+            &'static mut Node,
+            &'static mut Visibility,
+        ),
+    >,
+    panels: Query<
+        'w,
+        's,
+        (&'static mut BackgroundColor, &'static mut BorderColor),
+        With<BoardToastPanel>,
+    >,
+    texts: Query<
+        'w,
+        's,
+        (
+            &'static mut TextColor,
+            &'static mut TextFont,
+            Option<&'static ComputedNode>,
+        ),
+        With<BoardToastText>,
+    >,
+}
+
+/// Rises, fades and removes the board toast. A newer message replaces the one still up.
+/// Leaving the board removes it with the rest of the scene, through `Match3Cleanup`.
+pub fn animate_board_toast(
+    mut commands: Commands,
+    time: Res<Time>,
+    ctx: Res<GameContext>,
+    input_state: Res<Match3InputState>,
+    mut toasts: BoardToasts,
+) {
+    tick_board_toasts(
+        &mut commands,
+        &mut toasts,
+        time.delta_secs(),
+        ctx.active_modal != ActiveModal::None,
+        input_state.hud_mode.is_phone_landscape(),
+    );
+}
+
+fn tick_board_toasts(
+    commands: &mut Commands,
+    toasts: &mut BoardToasts,
+    dt: f32,
+    covered_by_modal: bool,
+    phone_landscape: bool,
+) {
+    let newest = toasts
+        .lines
+        .iter_mut()
+        .filter_map(|(entity, toast, ..)| toast.is_added().then_some(entity))
+        .last();
+    // Height of the text in logical pixels, once it has been laid out.
+    let mut text_height = 0.0;
+    for (_, font, computed) in &toasts.texts {
+        if let Some(node) = computed {
+            text_height = node.size().y * node.inverse_scale_factor();
+            let max_height =
+                font.font_size * BOARD_TOAST_LINE_HEIGHT * (BOARD_TOAST_PHONE_MAX_LINES + 0.5);
+            if phone_landscape && font.font_size > FONT_BODY && text_height > max_height {
+                for (_, mut font, _) in &mut toasts.texts {
+                    font.font_size = FONT_BODY;
+                }
+                break;
+            }
+        }
+    }
+    let measured = text_height > 0.0;
+    for (entity, mut toast, mut node, mut visibility) in &mut toasts.lines {
+        toast.elapsed += dt;
+        if toast.elapsed >= toast.lifetime || newest.is_some_and(|keep| keep != entity) {
+            commands.entity(entity).despawn_recursive();
+            continue;
+        }
+        let progress = toast.elapsed / toast.lifetime;
+        let alpha = ((1.0 - progress) / (1.0 - BOARD_TOAST_FADE_START)).clamp(0.0, 1.0);
+        node.margin.top = Val::Px(-toast.center_y - BOARD_TOAST_RISE_PX * progress);
+        *visibility = if measured && !covered_by_modal {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        // Only one toast is up once the older ones are gone.
+        for (mut background, mut border) in &mut toasts.panels {
+            background.0 = background.0.with_alpha(alpha * BOARD_TOAST_PANEL_ALPHA);
+            border.0 = border.0.with_alpha(alpha);
+        }
+        for (mut color, ..) in &mut toasts.texts {
+            color.0 = color.0.with_alpha(alpha);
+        }
+    }
+}
+
+/// Secures a Weekly medal the moment the score reaches it. The move that earned it can no
+/// longer be undone.
+pub fn secure_weekly_medal(
+    mut commands: Commands,
+    mut ctx: ResMut<GameContext>,
+    mut input_state: ResMut<Match3InputState>,
+) {
+    // Bypassed so that an ordinary frame does not mark the context as changed.
+    let Some(medal) = ctx.bypass_change_detection().secure_weekly_medal() else {
+        return;
+    };
+    ctx.set_changed();
+    input_state.undo_snapshot = None;
+    input_state.dirty_hud = true;
+    let name = ctx.data.i18n.t(weekly_medal_name_key(medal)).to_string();
+    spawn_board_toast(
+        &mut commands,
+        ctx.data
+            .i18n
+            .t_fmt("match3.weekly.secured", &[("medal", name)]),
+        &input_state,
+    );
+}
+
 /// Advances the stepped Match-3 animation state machine (swap -> clear -> fall -> cascade).
 #[allow(clippy::too_many_arguments)]
 pub fn tick_board_animation(
@@ -946,6 +1151,7 @@ pub fn tick_board_animation(
                     play_sfx(&mut commands, &sound_bank, SfxKind::Victory);
                     haptics.send(HapticEvent(HapticKind::Victory));
                     input_state.dirty_hud = true;
+                    input_state.valhalla_bonus_shown = false;
                     input_state.phase = BoardAnimPhase::VictoryCelebration {
                         elapsed: 0.0,
                         duration: ctx.anim_duration(1.6),
@@ -1034,10 +1240,7 @@ pub fn tick_board_animation(
             if input_state.idle_secs >= hint_delay {
                 if !input_state.hint_checked {
                     input_state.hint_checked = true;
-                    input_state.hint_pair = ctx
-                        .active_session
-                        .as_ref()
-                        .and_then(|s| s.board.find_best_hint_move());
+                    input_state.hint_pair = super::suggested_swap(&ctx);
                 }
                 if let Some((ha, hb)) = input_state.hint_pair {
                     if hint_rings.is_empty() {
@@ -1412,7 +1615,7 @@ pub fn tick_board_animation(
                 ctx.city.stats.record_clear(report.stats);
                 {
                     let today = crate::state::today_day_index();
-                    ctx.city.daily_bounties.ensure_for_day(today);
+                    ctx.roll_daily_bounties(today);
                     ctx.city.daily_bounties.record_progress(
                         DailyBountyKind::ClearRunes,
                         report.stats.runes_cleared as u32,
@@ -1834,6 +2037,7 @@ pub fn tick_board_animation(
                                         .min(VICTORY_MAX_SECS),
                                 );
                                 input_state.dirty_hud = true;
+                                input_state.valhalla_bonus_shown = false;
                                 input_state.phase = BoardAnimPhase::VictoryCelebration {
                                     elapsed: 0.0,
                                     duration: victory_secs,
@@ -2045,25 +2249,25 @@ pub fn tick_board_animation(
                                 session,
                                 &input_state,
                             );
-                            let bonus_pts = ctx.data.balance.remaining_move_bonus;
-                            let label = if burst_index == 1 && session.moves_left > 0 {
-                                ctx.data.i18n.t_fmt(
-                                    "match3.valhalla.bonus",
-                                    &[("pts", (session.moves_left * bonus_pts).to_string())],
-                                )
-                            } else {
-                                ctx.data
+                            // The move bonus was scored once: later strikes are decoration.
+                            let bonus = session
+                                .moves_left
+                                .saturating_mul(ctx.data.balance.remaining_move_bonus);
+                            if !input_state.valhalla_bonus_shown && bonus > 0 {
+                                input_state.valhalla_bonus_shown = true;
+                                let label = ctx
+                                    .data
                                     .i18n
-                                    .t_fmt("match3.popup.score", &[("n", bonus_pts.to_string())])
-                            };
-                            spawn_floating_score(
-                                &mut commands,
-                                &[burst_cells[0]],
-                                label,
-                                COLOR_ACCENT_GOLD,
-                                32.0,
-                                &input_state,
-                            );
+                                    .t_fmt("match3.valhalla.bonus", &[("pts", bonus.to_string())]);
+                                spawn_floating_score(
+                                    &mut commands,
+                                    &[burst_cells[0]],
+                                    label,
+                                    COLOR_ACCENT_GOLD,
+                                    32.0,
+                                    &input_state,
+                                );
+                            }
                             play_sfx(&mut commands, &sound_bank, SfxKind::MatchCombo(burst_index));
                         }
                     }
@@ -2218,7 +2422,7 @@ fn enter_defeat_beat(
 }
 
 /// Returns true when the Match-3 scene transitions in-place to a new stage (e.g. Ragnarok Gauntlet).
-fn finalize_level_transition(
+pub(super) fn finalize_level_transition(
     commands: &mut Commands,
     ctx: &mut GameContext,
     sound_bank: &SoundBank,
@@ -2281,6 +2485,9 @@ fn finalize_level_transition(
         ctx.last_mastery_rank_up = None;
         if outcome == LevelOutcome::Victory {
             let before_modes_mask = ctx.city.unlocked_modes_mask();
+            let mut glory_before = ctx.city.glory;
+            // A solved Trial replayed for nothing new earns its consolation and no progression.
+            let mut trial_replay = false;
             if ctx.tutorial_step == 1 {
                 ctx.tutorial_step = 2;
             }
@@ -2354,52 +2561,18 @@ fn finalize_level_transition(
                 }
             } else if building_id == wyrdstone_core::TRIAL_BUILDING_ID {
                 if let Some(trial) = ctx.data.trial_by_id(&level_id).cloned() {
-                    let (first_clear, hit_par, glory, awarded) =
-                        ctx.city.record_trial_victory(&trial, trial_moves_used);
-                    ctx.last_rewards = awarded;
-                    ctx.last_glory_reward = glory;
-                    ctx.last_trial_par = Some(hit_par);
-                    ctx.last_trial_first_clear = first_clear;
-                    ctx.last_stars = if hit_par { 3 } else { 2 };
+                    let s = &mut *ctx;
+                    let victory =
+                        s.city
+                            .record_trial_victory(&trial, trial_moves_used, &s.data.balance);
+                    trial_replay = !victory.first_clear && !victory.first_par;
+                    ctx.last_rewards = victory.resources;
+                    ctx.last_trial_par = Some(victory.hit_par);
+                    ctx.last_trial_first_clear = victory.first_clear;
+                    ctx.last_stars = if victory.hit_par { 3 } else { 2 };
                 }
             } else if building_id == wyrdstone_core::expedition::EXPEDITION_BUILDING_ID {
-                let wave = ctx.active_expedition.as_ref().map(|r| r.wave).unwrap_or(1);
-                ctx.city
-                    .record_expedition_wave(wave, &rewards, &ctx.data.balance);
-                ctx.city.record_endless_decree_progress(
-                    &ctx.data.quests,
-                    wyrdstone_core::EndlessDecreeKind::CompleteExpeditionWaves,
-                    1,
-                );
-                ctx.city.record_endless_decree_progress(
-                    &ctx.data.quests,
-                    wyrdstone_core::EndlessDecreeKind::WinRaids,
-                    1,
-                );
-                if boss_def.is_some() {
-                    ctx.city.glory = ctx.city.glory.saturating_add(25);
-                    ctx.city.record_endless_decree_progress(
-                        &ctx.data.quests,
-                        wyrdstone_core::EndlessDecreeKind::DefeatBosses,
-                        1,
-                    );
-                }
-                let exp_xp = if boss_def.is_some() {
-                    SKALD_XP_BOSS_WIN
-                } else {
-                    SKALD_XP_BOARD_WIN
-                };
-                ctx.city.skald_pass.add_xp(exp_xp);
-                if ctx
-                    .active_expedition
-                    .as_ref()
-                    .is_some_and(|r| r.active_oath == Some(wyrdstone_core::ExpeditionOath::IronVow))
-                {
-                    ctx.city.glory = ctx.city.glory.saturating_add(15);
-                }
-                if let Some(run) = ctx.active_expedition.as_mut() {
-                    run.roll_boon_choices_v2(&ctx.data.balance.expedition, &mut ctx.rng);
-                }
+                ctx.record_expedition_win(&rewards, boss_def.is_some());
                 ctx.last_unlocked_modes = wyrdstone_core::newly_unlocked_modes(
                     before_modes_mask,
                     ctx.city.unlocked_modes_mask(),
@@ -2409,32 +2582,27 @@ fn finalize_level_transition(
                 next_state.set(AppState::FjordCity);
                 return false;
             } else if let Some(ref boss) = boss_def {
-                ctx.last_glory_reward = boss.glory_reward;
                 ctx.city.record_boss_victory_with_rewards(boss, &rewards);
                 ctx.last_rewards = rewards;
             } else if building_id == wyrdstone_core::BLITZ_BUILDING_ID {
-                let (medal, glory, is_new_best) =
+                let (medal, _, is_new_best) =
                     ctx.city
                         .record_blitz_run(score, &rewards, &ctx.data.balance);
                 ctx.last_blitz_medal = Some(medal);
                 ctx.last_blitz_new_best = is_new_best;
-                ctx.last_glory_reward = glory;
             } else if building_id == wyrdstone_core::WEEKLY_CHALLENGE_BUILDING_ID {
-                let week_idx =
-                    wyrdstone_core::weekly_challenge_week_index(crate::state::today_day_index());
-                let (medal, is_new_best, total_res, bonus_glory) = ctx
-                    .city
-                    .record_weekly_challenge_run(week_idx, score, &rewards);
-                ctx.last_weekly_medal = Some(medal);
-                ctx.last_weekly_new_best = is_new_best;
-                ctx.last_rewards = total_res;
-                ctx.last_glory_reward = bonus_glory;
+                let receipt = ctx.record_weekly_run(&level_id, score, &rewards);
+                ctx.last_weekly_medal = Some(receipt.medal);
+                ctx.last_weekly_new_best = receipt.is_new_best;
+                ctx.last_rewards = receipt.rewards;
+                // Count the medal Glory already paid as earned by this board.
+                glory_before = glory_before.saturating_sub(receipt.glory_paid_early);
             } else if building_id == wyrdstone_core::level::DAILY_TRIAL_BUILDING_ID {
-                let streak = ctx.city.record_daily_victory(
-                    crate::state::today_day_index(),
-                    &rewards,
-                    &ctx.data.balance,
-                );
+                let day = wyrdstone_core::daily_day_from_level_id(&level_id)
+                    .unwrap_or_else(crate::state::today_day_index);
+                let streak = ctx
+                    .city
+                    .record_daily_victory(day, &rewards, &ctx.data.balance);
                 ctx.last_rewards = wyrdstone_core::CityState::scale_daily_rewards_with(
                     &rewards,
                     streak,
@@ -2458,40 +2626,25 @@ fn finalize_level_transition(
                     ctx.last_mastery_rank_up = Some((building_id.clone(), new_stars, tool));
                 }
             }
-            ctx.last_discovered_relic_key = ctx
-                .city
-                .discover_next_relic_for_building(&building_id, &ctx.data.collections);
-            ctx.city
-                .daily_bounties
-                .ensure_for_day(crate::state::today_day_index());
-            ctx.city
-                .daily_bounties
-                .record_progress(DailyBountyKind::WinBoards, 1);
-            ctx.city.record_endless_decree_progress(
-                &ctx.data.quests,
-                wyrdstone_core::EndlessDecreeKind::WinRaids,
-                1,
-            );
-            if boss_def.is_some() || building_id == wyrdstone_core::GAUNTLET_BUILDING_ID {
-                ctx.city.record_endless_decree_progress(
-                    &ctx.data.quests,
-                    wyrdstone_core::EndlessDecreeKind::DefeatBosses,
-                    1,
-                );
+            ctx.last_discovered_relic_key = None;
+            ctx.last_skald_xp_gained = 0;
+            if !trial_replay {
+                let beats_boss =
+                    boss_def.is_some() || building_id == wyrdstone_core::GAUNTLET_BUILDING_ID;
+                let skald_xp = if building_id == wyrdstone_core::GAUNTLET_BUILDING_ID
+                    || building_id == wyrdstone_core::BOSS_RAID_BUILDING_ID
+                {
+                    SKALD_XP_BOSS_WIN
+                } else if building_id == wyrdstone_core::level::DAILY_TRIAL_BUILDING_ID
+                    || building_id == wyrdstone_core::WEEKLY_CHALLENGE_BUILDING_ID
+                {
+                    SKALD_XP_DAILY_WIN
+                } else {
+                    SKALD_XP_BOARD_WIN
+                };
+                ctx.record_board_progress(&building_id, beats_boss, skald_xp);
             }
-            let skald_xp = if building_id == wyrdstone_core::GAUNTLET_BUILDING_ID
-                || building_id == wyrdstone_core::BOSS_RAID_BUILDING_ID
-            {
-                SKALD_XP_BOSS_WIN
-            } else if building_id == wyrdstone_core::level::DAILY_TRIAL_BUILDING_ID
-                || building_id == wyrdstone_core::WEEKLY_CHALLENGE_BUILDING_ID
-            {
-                SKALD_XP_DAILY_WIN
-            } else {
-                SKALD_XP_BOARD_WIN
-            };
-            ctx.city.skald_pass.add_xp(skald_xp);
-            ctx.last_skald_xp_gained = skald_xp;
+            ctx.last_glory_reward = ctx.city.glory.saturating_sub(glory_before);
             ctx.last_unlocked_modes = wyrdstone_core::newly_unlocked_modes(
                 before_modes_mask,
                 ctx.city.unlocked_modes_mask(),
@@ -2505,7 +2658,7 @@ fn finalize_level_transition(
                 ctx.city.record_level_defeat(&level_id);
             }
             if building_id == wyrdstone_core::expedition::EXPEDITION_BUILDING_ID {
-                ctx.active_expedition = None;
+                ctx.fail_expedition();
             }
             if building_id == wyrdstone_core::GAUNTLET_BUILDING_ID {
                 if let Some(run) = ctx.active_gauntlet.take() {
@@ -2526,6 +2679,7 @@ fn finalize_level_transition(
             }
             ctx.last_discovered_relic_key = None;
         }
+        ctx.restore_entropy_rng();
         ctx.active_modal = ActiveModal::None;
         ctx.persist();
         next_state.set(AppState::LevelResult);
@@ -2814,6 +2968,7 @@ pub fn animate_particles(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::ecs::system::RunSystemOnce;
 
     fn tick_floating_popups(
         mut commands: Commands,
@@ -2843,6 +2998,52 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn board_toast_lifetime_grows_with_the_message() {
+        assert_eq!(board_toast_lifetime("ok"), BOARD_TOAST_MIN_LIFETIME_SECS);
+        let medium = board_toast_lifetime(&"x".repeat(80));
+        assert!(medium > BOARD_TOAST_MIN_LIFETIME_SECS && medium < BOARD_TOAST_MAX_LIFETIME_SECS);
+        assert_eq!(
+            board_toast_lifetime(&"x".repeat(400)),
+            BOARD_TOAST_MAX_LIFETIME_SECS
+        );
+    }
+
+    #[test]
+    fn leaving_the_board_removes_the_toast() {
+        let mut app = App::new();
+        let layout = Match3InputState::default();
+        spawn_board_toast(&mut app.world_mut().commands(), "up".to_string(), &layout);
+        app.update();
+        app.world_mut()
+            .run_system_once(crate::match3_scene::cleanup_match3_scene)
+            .expect("cleanup runs");
+        let world = app.world_mut();
+        let left = world.query::<&BoardToastText>().iter(world).count();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn a_newer_board_toast_replaces_the_older_one() {
+        fn tick(mut commands: Commands, mut toasts: BoardToasts) {
+            tick_board_toasts(&mut commands, &mut toasts, 0.1, false, false);
+        }
+        let mut app = App::new();
+        app.add_systems(Update, tick);
+        let layout = Match3InputState::default();
+        for label in ["first", "second"] {
+            spawn_board_toast(&mut app.world_mut().commands(), label.to_string(), &layout);
+            app.update();
+        }
+        let world = app.world_mut();
+        let labels: Vec<String> = world
+            .query_filtered::<&Text, With<BoardToastText>>()
+            .iter(world)
+            .map(|text| text.0.clone())
+            .collect();
+        assert_eq!(labels, ["second"]);
     }
 
     #[test]

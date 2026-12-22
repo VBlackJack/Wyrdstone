@@ -44,16 +44,24 @@ use wyrdstone_core::{
     SKALD_PASS_XP_PER_TIER, WONDER_MAX_STAGE,
 };
 
+/// Longest side of the Yggdrasil picture in its window.
+const WONDER_MODAL_TREE_PX: f32 = 96.0;
+
 pub(super) fn format_reward_summary(i18n: &I18nCatalog, res: ResourceBundle, glory: u32) -> String {
+    i18n.t_fmt(
+        "city.panel.reward.prefix",
+        &[("items", format_reward_items(i18n, res, glory))],
+    )
+}
+
+/// The same list without its "Reward" label, for sentences that already say what it is.
+pub(super) fn format_reward_items(i18n: &I18nCatalog, res: ResourceBundle, glory: u32) -> String {
     let mut parts = Vec::new();
     if glory > 0 {
         parts.push(i18n.t_fmt("city.panel.reward.glory", &[("glory", glory.to_string())]));
     }
     parts.extend(reward_item_lines(i18n, res));
-    i18n.t_fmt(
-        "city.panel.reward.prefix",
-        &[("items", parts.join(i18n.t("ui.separator.comma")))],
-    )
+    parts.join(i18n.t("ui.separator.comma"))
 }
 
 /// Resource amounts paired with their locale label keys, in display order.
@@ -1131,7 +1139,9 @@ pub(super) fn spawn_tool_shop_modal(
             for draught in wyrdstone_core::WarDraught::ALL {
                 let cost = draught.cost();
                 let is_active = ctx.city.active_war_draught == Some(draught);
-                let can_afford = !is_active && ctx.city.resources.can_afford(&cost);
+                // Only one draught can wait for the next raid.
+                let is_busy = !is_active && ctx.city.active_war_draught.is_some();
+                let can_afford = !is_active && !is_busy && ctx.city.resources.can_afford(&cost);
                 modal
                     .spawn((
                         Node {
@@ -1182,6 +1192,8 @@ pub(super) fn spawn_tool_shop_modal(
                             row,
                             if is_active {
                                 i18n.t("city.panel.shop.draught_active")
+                            } else if is_busy {
+                                i18n.t("city.panel.shop.draught_busy")
                             } else {
                                 i18n.t("city.panel.shop.brew")
                             },
@@ -1941,7 +1953,7 @@ pub(super) fn spawn_patrons_modal(
                                 info.spawn((
                                     Text::new(i18n.t("patron.devotion.milestones")),
                                     TextFont {
-                                        font_size: FONT_SMALL - 1.0,
+                                        font_size: FONT_SMALL,
                                         ..default()
                                     },
                                     TextColor(COLOR_TEXT_MUTED),
@@ -1954,7 +1966,7 @@ pub(super) fn spawn_patrons_modal(
                                             &[("glory", req_glory.to_string())],
                                         )),
                                         TextFont {
-                                            font_size: FONT_SMALL - 1.0,
+                                            font_size: FONT_SMALL,
                                             ..default()
                                         },
                                         TextColor(if ctx.city.glory >= req_glory {
@@ -3131,7 +3143,7 @@ pub(super) fn spawn_login_calendar_modal(
                                             &[("count", "+1".to_string())],
                                         )),
                                         TextFont {
-                                            font_size: FONT_SMALL - 1.5,
+                                            font_size: FONT_SMALL,
                                             ..default()
                                         },
                                         TextColor(COLOR_ACCENT_TEAL_TEXT),
@@ -3769,11 +3781,12 @@ pub(super) fn spawn_wonder_modal(
                     ..default()
                 })
                 .with_children(|hdr| {
+                    let tree = fjord_art.wonder_tree(stage, WONDER_MAX_STAGE);
                     hdr.spawn((
-                        ImageNode::new(vfx.yggdrasil_wonder.clone()),
+                        ImageNode::new(tree.image.clone()),
                         Node {
-                            width: Val::Px(64.0),
-                            height: Val::Px(64.0),
+                            width: Val::Px(WONDER_MODAL_TREE_PX / tree.aspect.max(1.0)),
+                            height: Val::Px(WONDER_MODAL_TREE_PX * tree.aspect.min(1.0)),
                             flex_shrink: 0.0,
                             ..default()
                         },

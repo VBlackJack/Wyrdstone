@@ -16,30 +16,105 @@
 
 //! Bundled painted Norse fjord map, Match-3 sanctuary backdrop, buildings, and character portraits.
 
-use bevy::image::{CompressedImageFormats, ImageSampler, ImageType};
+use bevy::image::{CompressedImageFormats, ImageSampler, ImageType, TextureError};
 use bevy::prelude::*;
 use bevy::render::render_asset::RenderAssetUsages;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use std::collections::HashMap;
 use wyrdstone_core::{ActiveTool, PatronGod};
 
-const FJORD_MAP_PNG: &[u8] = include_bytes!("../../../assets/sprites/fjord_map.png");
-const MATCH3_BG_PNG: &[u8] = include_bytes!("../../../assets/sprites/match3_bg.png");
+use crate::theme::COLOR_BG_DEEP;
+
+const FJORD_MAP_JPG: &[u8] = include_bytes!("../../../assets/sprites/fjord_map.jpg");
+const MATCH3_BG_JPG: &[u8] = include_bytes!("../../../assets/sprites/match3_bg.jpg");
 const BLDG_GREAT_HALL_PNG: &[u8] = include_bytes!("../../../assets/sprites/bldg_great_hall.png");
 const BLDG_FORGE_PNG: &[u8] = include_bytes!("../../../assets/sprites/bldg_forge.png");
 const BLDG_DOCK_PNG: &[u8] = include_bytes!("../../../assets/sprites/bldg_dock.png");
 const BLDG_SHRINE_PNG: &[u8] = include_bytes!("../../../assets/sprites/bldg_shrine.png");
 const BLDG_MEADERY_PNG: &[u8] = include_bytes!("../../../assets/sprites/bldg_meadery.png");
 const BLDG_WATCHTOWER_PNG: &[u8] = include_bytes!("../../../assets/sprites/bldg_watchtower.png");
-const MAP_BLDG_GREAT_HALL_PNG: &[u8] =
-    include_bytes!("../../../assets/sprites/map_bldg_great_hall.png");
-const MAP_BLDG_FORGE_PNG: &[u8] = include_bytes!("../../../assets/sprites/map_bldg_forge.png");
-const MAP_BLDG_DOCK_PNG: &[u8] =
-    include_bytes!("../../../assets/sprites/map_bldg_longship_dock.png");
-const MAP_BLDG_SHRINE_PNG: &[u8] =
-    include_bytes!("../../../assets/sprites/map_bldg_odin_shrine.png");
-const MAP_BLDG_MEADERY_PNG: &[u8] = include_bytes!("../../../assets/sprites/map_bldg_meadery.png");
-const MAP_BLDG_WATCHTOWER_PNG: &[u8] =
-    include_bytes!("../../../assets/sprites/map_bldg_watchtower.png");
+/// Embedded art of one building on the map. A tier variant that is `None` falls back to `base`.
+struct MapArtSource {
+    id: &'static str,
+    /// Width of the ruin and tier 2 sprites, as a percentage of the map width.
+    width_pct: f32,
+    ruin: &'static [u8],
+    humble: Option<&'static [u8]>,
+    base: &'static [u8],
+    majestic: Option<&'static [u8]>,
+}
+
+macro_rules! sprite_bytes {
+    ($name:literal) => {
+        include_bytes!(concat!("../../../assets/sprites/", $name, ".png"))
+    };
+}
+
+const MAP_ART: [MapArtSource; 6] = [
+    MapArtSource {
+        id: wyrdstone_core::HUB_BUILDING_ID,
+        width_pct: 14.0,
+        ruin: sprite_bytes!("ruin_great_hall"),
+        humble: Some(sprite_bytes!("map_bldg_great_hall_1")),
+        base: sprite_bytes!("map_bldg_great_hall"),
+        majestic: Some(sprite_bytes!("map_bldg_great_hall_3")),
+    },
+    MapArtSource {
+        id: "forge",
+        width_pct: 13.0,
+        ruin: sprite_bytes!("ruin_forge"),
+        humble: Some(sprite_bytes!("map_bldg_forge_1")),
+        base: sprite_bytes!("map_bldg_forge"),
+        majestic: Some(sprite_bytes!("map_bldg_forge_3")),
+    },
+    MapArtSource {
+        id: "longship_dock",
+        width_pct: 13.4,
+        ruin: sprite_bytes!("ruin_longship_dock"),
+        humble: Some(sprite_bytes!("map_bldg_longship_dock_1")),
+        base: sprite_bytes!("map_bldg_longship_dock"),
+        majestic: Some(sprite_bytes!("map_bldg_longship_dock_3")),
+    },
+    MapArtSource {
+        id: "odin_shrine",
+        width_pct: 14.0,
+        ruin: sprite_bytes!("ruin_odin_shrine"),
+        humble: Some(sprite_bytes!("map_bldg_odin_shrine_1")),
+        base: sprite_bytes!("map_bldg_odin_shrine"),
+        majestic: Some(sprite_bytes!("map_bldg_odin_shrine_3")),
+    },
+    MapArtSource {
+        id: "meadery",
+        width_pct: 13.5,
+        ruin: sprite_bytes!("ruin_meadery"),
+        humble: Some(sprite_bytes!("map_bldg_meadery_1")),
+        base: sprite_bytes!("map_bldg_meadery"),
+        majestic: Some(sprite_bytes!("map_bldg_meadery_3")),
+    },
+    MapArtSource {
+        id: "watchtower",
+        width_pct: 7.5,
+        ruin: sprite_bytes!("ruin_watchtower"),
+        humble: Some(sprite_bytes!("map_bldg_watchtower_1")),
+        base: sprite_bytes!("map_bldg_watchtower"),
+        majestic: Some(sprite_bytes!("map_bldg_watchtower_3")),
+    },
+];
+
+/// How much narrower a tier 1 building is than a tier 2 one.
+const HUMBLE_WIDTH_SCALE: f32 = 0.90;
+/// How much wider a tier 3 building is than a tier 2 one.
+const MAJESTIC_WIDTH_SCALE: f32 = 1.08;
+
+/// Yggdrasil from sapling to full glory, one painting and map width per third of the wonder.
+const WONDER_TREES: [(&[u8], f32); 3] = [
+    (sprite_bytes!("wonder_yggdrasil_1"), 6.0),
+    (sprite_bytes!("wonder_yggdrasil_2"), 9.0),
+    (sprite_bytes!("wonder_yggdrasil_3"), 12.5),
+];
+/// Reserved map pin of the campaign: base x, base y and width, in map percentages.
+#[allow(dead_code, reason = "reserved for the campaign pin, not spawned yet")]
+pub const CAMPAIGN_PIN_PCT: (f32, f32, f32) = (66.0, 42.5, 13.0);
 const PORTRAIT_JARL_PNG: &[u8] = include_bytes!("../../../assets/sprites/portrait_jarl.png");
 const PORTRAIT_BROKK_PNG: &[u8] = include_bytes!("../../../assets/sprites/portrait_brokk.png");
 const PORTRAIT_VOLVA_PNG: &[u8] = include_bytes!("../../../assets/sprites/portrait_volva.png");
@@ -73,15 +148,43 @@ const COL_VANAHEIM_PNG: &[u8] = include_bytes!("../../../assets/sprites/col_vana
 const INTER_REGULAR_TTF: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
 const CINZEL_BOLD_TTF: &[u8] = include_bytes!("../../../assets/fonts/CinzelDecorative-Bold.ttf");
 
+/// A decoded map sprite with the size it is drawn at.
+#[derive(Clone)]
+pub struct MapSprite {
+    pub image: Handle<Image>,
+    /// Height over width of the painting.
+    pub aspect: f32,
+    /// Width as a percentage of the map width.
+    pub width_pct: f32,
+}
+
+/// Map sprites of one building: its ruin and one painting per tier.
+pub struct MapBuildingArt {
+    ruin: MapSprite,
+    tiers: [MapSprite; 3],
+}
+
+impl MapBuildingArt {
+    /// Sprite shown for `tier`; 0 is the ruin, higher tiers than painted reuse the last one.
+    pub fn sprite(&self, tier: u32) -> &MapSprite {
+        match tier {
+            0 => &self.ruin,
+            t => &self.tiers[(t as usize - 1).min(self.tiers.len() - 1)],
+        }
+    }
+}
+
 /// Handles to all bundled painted artworks and typography.
 #[derive(Resource)]
 pub struct FjordTextures {
     pub display_font: Handle<Font>,
     pub fjord_map: Handle<Image>,
+    pub fjord_map_aspect: f32,
     pub match3_bg: Handle<Image>,
     pub logo: Handle<Image>,
     pub buildings: HashMap<String, Handle<Image>>,
-    pub map_buildings: HashMap<String, Handle<Image>>,
+    pub map_buildings: HashMap<String, MapBuildingArt>,
+    pub wonder_trees: [MapSprite; 3],
     pub portraits: HashMap<String, Handle<Image>>,
     pub boss_portraits: HashMap<String, Handle<Image>>,
     pub patron_portraits: HashMap<PatronGod, Handle<Image>>,
@@ -93,7 +196,7 @@ pub struct FjordTextures {
 /// Decodes the bundled app icon PNG into raw RGBA8 bytes and dimensions for native window icons.
 #[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
 pub fn app_icon_rgba() -> (Vec<u8>, u32, u32) {
-    let img = decode_png(APP_ICON_PNG);
+    let img = decode_image(APP_ICON_PNG);
     let w = img.width();
     let h = img.height();
     (img.data, w, h)
@@ -128,12 +231,14 @@ impl FjordTextures {
         self.buildings.get(building_id).cloned()
     }
 
-    /// Returns the transparent isometric cutout sprite for a given building on the Fjord map.
-    pub fn map_building_image(&self, building_id: &str) -> Option<Handle<Image>> {
-        self.map_buildings
-            .get(building_id)
-            .or_else(|| self.buildings.get(building_id))
-            .cloned()
+    /// Returns the map art (ruin and tier sprites) of a building.
+    pub fn map_art(&self, building_id: &str) -> Option<&MapBuildingArt> {
+        self.map_buildings.get(building_id)
+    }
+
+    /// Returns the Yggdrasil painting matching the wonder progress, by thirds.
+    pub fn wonder_tree(&self, stage: u8, max_stage: u8) -> &MapSprite {
+        &self.wonder_trees[wonder_tree_index(stage, max_stage)]
     }
 
     /// Returns the painted character portrait for a Saga or chapter speaker.
@@ -170,7 +275,7 @@ impl FjordTextures {
     }
 }
 
-/// PreStartup system decoding all bundled painted PNG textures and the Latin-1 UI font into GPU assets.
+/// PreStartup system decoding all bundled painted textures and the Latin-1 UI font into GPU assets.
 pub fn init_fjord_textures(
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
@@ -193,171 +298,189 @@ pub fn init_fjord_textures(
         }
     };
 
-    let fjord_map = images.add(decode_png(FJORD_MAP_PNG));
-    let match3_bg = images.add(decode_png(MATCH3_BG_PNG));
-    let logo = images.add(decode_logo_png(WYRDSTONE_LOGO_PNG));
+    let fjord_map_image = decode_image(FJORD_MAP_JPG);
+    let fjord_map_aspect = fjord_map_image.width() as f32 / fjord_map_image.height().max(1) as f32;
+    let fjord_map = images.add(fjord_map_image);
+    let match3_bg = images.add(decode_image(MATCH3_BG_JPG));
+    let logo = images.add(decode_logo(WYRDSTONE_LOGO_PNG));
 
     let mut buildings = HashMap::new();
     buildings.insert(
         wyrdstone_core::HUB_BUILDING_ID.to_string(),
-        images.add(decode_png(BLDG_GREAT_HALL_PNG)),
+        images.add(decode_image(BLDG_GREAT_HALL_PNG)),
     );
-    buildings.insert("forge".to_string(), images.add(decode_png(BLDG_FORGE_PNG)));
+    buildings.insert(
+        "forge".to_string(),
+        images.add(decode_image(BLDG_FORGE_PNG)),
+    );
     buildings.insert(
         "longship_dock".to_string(),
-        images.add(decode_png(BLDG_DOCK_PNG)),
+        images.add(decode_image(BLDG_DOCK_PNG)),
     );
     buildings.insert(
         "odin_shrine".to_string(),
-        images.add(decode_png(BLDG_SHRINE_PNG)),
+        images.add(decode_image(BLDG_SHRINE_PNG)),
     );
     buildings.insert(
         "meadery".to_string(),
-        images.add(decode_png(BLDG_MEADERY_PNG)),
+        images.add(decode_image(BLDG_MEADERY_PNG)),
     );
     buildings.insert(
         "watchtower".to_string(),
-        images.add(decode_png(BLDG_WATCHTOWER_PNG)),
+        images.add(decode_image(BLDG_WATCHTOWER_PNG)),
     );
 
+    let mut map_sprite = |bytes: &[u8], width_pct: f32| {
+        let image = decode_image(bytes);
+        let aspect = image.height() as f32 / image.width().max(1) as f32;
+        MapSprite {
+            image: images.add(image),
+            aspect,
+            width_pct,
+        }
+    };
     let mut map_buildings = HashMap::new();
-    map_buildings.insert(
-        wyrdstone_core::HUB_BUILDING_ID.to_string(),
-        images.add(decode_png(MAP_BLDG_GREAT_HALL_PNG)),
-    );
-    map_buildings.insert(
-        "forge".to_string(),
-        images.add(decode_png(MAP_BLDG_FORGE_PNG)),
-    );
-    map_buildings.insert(
-        "longship_dock".to_string(),
-        images.add(decode_png(MAP_BLDG_DOCK_PNG)),
-    );
-    map_buildings.insert(
-        "odin_shrine".to_string(),
-        images.add(decode_png(MAP_BLDG_SHRINE_PNG)),
-    );
-    map_buildings.insert(
-        "meadery".to_string(),
-        images.add(decode_png(MAP_BLDG_MEADERY_PNG)),
-    );
-    map_buildings.insert(
-        "watchtower".to_string(),
-        images.add(decode_png(MAP_BLDG_WATCHTOWER_PNG)),
-    );
+    for source in &MAP_ART {
+        let base = map_sprite(source.base, source.width_pct);
+        let mut variant = |bytes: Option<&[u8]>, scale: f32| {
+            let width_pct = source.width_pct * scale;
+            match bytes {
+                Some(bytes) => map_sprite(bytes, width_pct),
+                None => MapSprite {
+                    width_pct,
+                    ..base.clone()
+                },
+            }
+        };
+        let art = MapBuildingArt {
+            tiers: [
+                variant(source.humble, HUMBLE_WIDTH_SCALE),
+                base.clone(),
+                variant(source.majestic, MAJESTIC_WIDTH_SCALE),
+            ],
+            ruin: map_sprite(source.ruin, source.width_pct),
+        };
+        map_buildings.insert(source.id.to_string(), art);
+    }
+    let wonder_trees = WONDER_TREES.map(|(bytes, width_pct)| map_sprite(bytes, width_pct));
 
     let mut portraits = HashMap::new();
     portraits.insert(
         "jarl".to_string(),
-        images.add(decode_png(PORTRAIT_JARL_PNG)),
+        images.add(decode_image(PORTRAIT_JARL_PNG)),
     );
     portraits.insert(
         "brokk".to_string(),
-        images.add(decode_png(PORTRAIT_BROKK_PNG)),
+        images.add(decode_image(PORTRAIT_BROKK_PNG)),
     );
     portraits.insert(
         "volva".to_string(),
-        images.add(decode_png(PORTRAIT_VOLVA_PNG)),
+        images.add(decode_image(PORTRAIT_VOLVA_PNG)),
     );
 
     let mut tool_icons = HashMap::new();
     tool_icons.insert(
         ActiveTool::Mjolnir,
-        images.add(decode_png(TOOL_MJOLNIR_PNG)),
+        images.add(decode_image(TOOL_MJOLNIR_PNG)),
     );
     tool_icons.insert(
         ActiveTool::SurtrEmber,
-        images.add(decode_png(TOOL_SURTR_PNG)),
+        images.add(decode_image(TOOL_SURTR_PNG)),
     );
     tool_icons.insert(
         ActiveTool::ThorBolt,
-        images.add(decode_png(TOOL_THOR_BOLT_PNG)),
+        images.add(decode_image(TOOL_THOR_BOLT_PNG)),
     );
     tool_icons.insert(
         ActiveTool::BifrostPrism,
-        images.add(decode_png(TOOL_BIFROST_PNG)),
+        images.add(decode_image(TOOL_BIFROST_PNG)),
     );
     tool_icons.insert(
         ActiveTool::DrakkarCharge,
-        images.add(decode_png(TOOL_DRAKKAR_PNG)),
+        images.add(decode_image(TOOL_DRAKKAR_PNG)),
     );
     tool_icons.insert(
         ActiveTool::LokiShuffle,
-        images.add(decode_png(TOOL_LOKI_PNG)),
+        images.add(decode_image(TOOL_LOKI_PNG)),
     );
 
     let mut boss_portraits = HashMap::new();
     boss_portraits.insert(
         "boss_fenrir".to_string(),
-        images.add(decode_png(BOSS_FENRIR_PNG)),
+        images.add(decode_image(BOSS_FENRIR_PNG)),
     );
     boss_portraits.insert(
         "boss_jormungandr".to_string(),
-        images.add(decode_png(BOSS_JORMUNGANDR_PNG)),
+        images.add(decode_image(BOSS_JORMUNGANDR_PNG)),
     );
     boss_portraits.insert(
         "boss_surtr".to_string(),
-        images.add(decode_png(BOSS_SURTR_PNG)),
+        images.add(decode_image(BOSS_SURTR_PNG)),
     );
-    boss_portraits.insert("boss_hel".to_string(), images.add(decode_png(BOSS_HEL_PNG)));
+    boss_portraits.insert(
+        "boss_hel".to_string(),
+        images.add(decode_image(BOSS_HEL_PNG)),
+    );
 
     let mut patron_portraits = HashMap::new();
-    patron_portraits.insert(PatronGod::Thor, images.add(decode_png(PATRON_THOR_PNG)));
-    patron_portraits.insert(PatronGod::Freya, images.add(decode_png(PATRON_FREYA_PNG)));
-    patron_portraits.insert(PatronGod::Loki, images.add(decode_png(PATRON_LOKI_PNG)));
-    patron_portraits.insert(PatronGod::Odin, images.add(decode_png(PATRON_ODIN_PNG)));
+    patron_portraits.insert(PatronGod::Thor, images.add(decode_image(PATRON_THOR_PNG)));
+    patron_portraits.insert(PatronGod::Freya, images.add(decode_image(PATRON_FREYA_PNG)));
+    patron_portraits.insert(PatronGod::Loki, images.add(decode_image(PATRON_LOKI_PNG)));
+    patron_portraits.insert(PatronGod::Odin, images.add(decode_image(PATRON_ODIN_PNG)));
 
     let mut amulet_icons = HashMap::new();
     amulet_icons.insert(
         "amulet_freya".to_string(),
-        images.add(decode_png(AMULET_FREYA_PNG)),
+        images.add(decode_image(AMULET_FREYA_PNG)),
     );
     amulet_icons.insert(
         "amulet_heimdall".to_string(),
-        images.add(decode_png(AMULET_HEIMDALL_PNG)),
+        images.add(decode_image(AMULET_HEIMDALL_PNG)),
     );
     amulet_icons.insert(
         "amulet_thor".to_string(),
-        images.add(decode_png(AMULET_THOR_PNG)),
+        images.add(decode_image(AMULET_THOR_PNG)),
     );
     amulet_icons.insert(
         "amulet_odin".to_string(),
-        images.add(decode_png(AMULET_ODIN_PNG)),
+        images.add(decode_image(AMULET_ODIN_PNG)),
     );
     amulet_icons.insert(
         "amulet_vidar".to_string(),
-        images.add(decode_png(AMULET_VIDAR_PNG)),
+        images.add(decode_image(AMULET_VIDAR_PNG)),
     );
 
     let mut collection_icons = HashMap::new();
     collection_icons.insert(
         "col_midgard".to_string(),
-        images.add(decode_png(COL_MIDGARD_PNG)),
+        images.add(decode_image(COL_MIDGARD_PNG)),
     );
     collection_icons.insert(
         "col_nidavellir".to_string(),
-        images.add(decode_png(COL_NIDAVELLIR_PNG)),
+        images.add(decode_image(COL_NIDAVELLIR_PNG)),
     );
     collection_icons.insert(
         "col_asgard".to_string(),
-        images.add(decode_png(COL_ASGARD_PNG)),
+        images.add(decode_image(COL_ASGARD_PNG)),
     );
     collection_icons.insert(
         "col_jotunheim".to_string(),
-        images.add(decode_png(COL_JOTUNHEIM_PNG)),
+        images.add(decode_image(COL_JOTUNHEIM_PNG)),
     );
     collection_icons.insert(
         "col_vanaheim".to_string(),
-        images.add(decode_png(COL_VANAHEIM_PNG)),
+        images.add(decode_image(COL_VANAHEIM_PNG)),
     );
 
     commands.insert_resource(FjordTextures {
         display_font,
         fjord_map,
+        fjord_map_aspect,
         match3_bg,
         logo,
         buildings,
         map_buildings,
+        wonder_trees,
         portraits,
         boss_portraits,
         patron_portraits,
@@ -369,8 +492,8 @@ pub fn init_fjord_textures(
 
 /// Decodes `wyrdstone_logo.png` and smoothly keys out its dark navy canvas so the sculpted
 /// emblem and aurora glow float cleanly over the animated fjord sky without a box seam.
-fn decode_logo_png(bytes: &[u8]) -> Image {
-    let mut img = decode_png(bytes);
+fn decode_logo(bytes: &[u8]) -> Image {
+    let mut img = decode_image(bytes);
     let w = img.width() as usize;
     let h = img.height() as usize;
     if w == 0 || h == 0 || img.data.len() < w * h * 4 {
@@ -411,16 +534,88 @@ fn decode_logo_png(bytes: &[u8]) -> Image {
     img
 }
 
-fn decode_png(bytes: &[u8]) -> Image {
+/// Start-of-image marker of a JPEG stream; every other embedded picture is a PNG.
+const JPEG_MAGIC: [u8; 2] = [0xFF, 0xD8];
+/// Size of the flat picture standing in for an embedded one that does not decode.
+const FALLBACK_IMAGE_SIZE: u32 = 16;
+
+fn try_decode_image(bytes: &[u8]) -> Result<Image, TextureError> {
+    let extension = if bytes.starts_with(&JPEG_MAGIC) {
+        "jpg"
+    } else {
+        "png"
+    };
     Image::from_buffer(
         bytes,
-        ImageType::Extension("png"),
+        ImageType::Extension(extension),
         CompressedImageFormats::NONE,
         true,
         ImageSampler::linear(),
         RenderAssetUsages::RENDER_WORLD,
     )
-    .expect("Bundled PNG sprite must decode cleanly")
+}
+
+fn decode_image(bytes: &[u8]) -> Image {
+    try_decode_image(bytes).unwrap_or_else(|err| {
+        error!("Failed to decode a bundled picture: {err}");
+        Image::new_fill(
+            Extent3d {
+                width: FALLBACK_IMAGE_SIZE,
+                height: FALLBACK_IMAGE_SIZE,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            &COLOR_BG_DEEP.to_srgba().to_u8_array(),
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::RENDER_WORLD,
+        )
+    })
+}
+
+fn wonder_tree_index(stage: u8, max_stage: u8) -> usize {
+    (usize::from(stage) * 3 / usize::from(max_stage.max(1))).min(2)
+}
+
+#[cfg(test)]
+mod art_tests {
+    use super::*;
+
+    #[test]
+    fn every_bundled_map_picture_decodes() {
+        let mut pictures = vec![FJORD_MAP_JPG, MATCH3_BG_JPG];
+        pictures.extend(WONDER_TREES.map(|(bytes, _)| bytes));
+        for source in &MAP_ART {
+            pictures.extend([Some(source.ruin), Some(source.base)].into_iter().flatten());
+            pictures.extend([source.humble, source.majestic].into_iter().flatten());
+        }
+        for bytes in pictures {
+            let image = try_decode_image(bytes).expect("bundled picture must decode");
+            let pixels = image.width() as usize * image.height() as usize;
+            assert_eq!(image.data.len(), pixels * 4, "expanded to RGBA");
+        }
+    }
+
+    #[test]
+    fn palette_sprites_keep_their_transparency() {
+        let image = decode_image(MAP_ART[0].ruin);
+        assert_eq!(
+            image.texture_descriptor.format,
+            TextureFormat::Rgba8UnormSrgb
+        );
+        assert_eq!(image.data[3], 0, "the top-left corner is transparent");
+    }
+
+    #[test]
+    fn a_broken_picture_falls_back_to_a_flat_image() {
+        let image = decode_image(b"not a picture");
+        assert_eq!(image.width(), FALLBACK_IMAGE_SIZE);
+    }
+
+    #[test]
+    fn yggdrasil_grows_by_thirds() {
+        let picks: Vec<usize> = (0..=10).map(|s| wonder_tree_index(s, 10)).collect();
+        assert_eq!(picks, [0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 2]);
+    }
 }
 
 #[cfg(test)]

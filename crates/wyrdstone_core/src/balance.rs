@@ -50,7 +50,8 @@ const DEFAULT_BLESSING_NJORD_RESOURCE_PCT: u32 = 15;
 const DEFAULT_BLESSING_FENRIR_BOSS_DAMAGE_PCT: u32 = 25;
 const DEFAULT_BLESSING_IDUNN_EXTRA_MOVES: u32 = 1;
 const DEFAULT_FREYA_FURY_RESOURCE_PCT: u32 = 25;
-const DEFAULT_ODIN_FURY_EXTRA_MOVES: u32 = 2;
+const DEFAULT_ODIN_FURY_EXTRA_MOVES: u32 = 1;
+const DEFAULT_FREYA_FURY_MAX_RUNES: usize = 5;
 const DEFAULT_THREE_STAR_MOVES_RATIO: f32 = 0.30;
 const DEFAULT_TWO_STAR_MOVES_RATIO: f32 = 0.12;
 const DEFAULT_THOR_FURY_STRIKE_CELLS: usize = 4;
@@ -194,6 +195,8 @@ pub struct SessionTuning {
     pub blessing_fenrir_boss_damage_pct: u32,
     pub blessing_idunn_extra_moves: u32,
     pub freya_fury_resource_pct: u32,
+    /// Most runes of the most frequent colour that Freya's Fury clears.
+    pub freya_fury_max_runes: usize,
     pub odin_fury_extra_moves: u32,
     pub three_star_moves_ratio: f32,
     pub two_star_moves_ratio: f32,
@@ -217,6 +220,7 @@ impl Default for SessionTuning {
             blessing_fenrir_boss_damage_pct: DEFAULT_BLESSING_FENRIR_BOSS_DAMAGE_PCT,
             blessing_idunn_extra_moves: DEFAULT_BLESSING_IDUNN_EXTRA_MOVES,
             freya_fury_resource_pct: DEFAULT_FREYA_FURY_RESOURCE_PCT,
+            freya_fury_max_runes: DEFAULT_FREYA_FURY_MAX_RUNES,
             odin_fury_extra_moves: DEFAULT_ODIN_FURY_EXTRA_MOVES,
             three_star_moves_ratio: DEFAULT_THREE_STAR_MOVES_RATIO,
             two_star_moves_ratio: DEFAULT_TWO_STAR_MOVES_RATIO,
@@ -545,6 +549,14 @@ fn default_move_reward_bonus_pct_per_move() -> u32 {
 fn default_move_reward_bonus_cap_pct() -> u32 {
     30
 }
+fn default_trial_replay_reward() -> ResourceBundle {
+    ResourceBundle {
+        wood: 5,
+        stone: 5,
+        gold: 10,
+        mead: 0,
+    }
+}
 fn default_victory_glory() -> u32 {
     10
 }
@@ -565,6 +577,9 @@ fn default_harvest_interval_seconds() -> u64 {
 }
 fn default_watchtower_fury_pct_per_tier() -> u32 {
     15
+}
+fn default_puzzle_fury_cost() -> u32 {
+    250
 }
 fn default_clan_rank_huscarl_glory() -> u32 {
     DEFAULT_CLAN_RANK_HUSCARL_GLORY
@@ -674,6 +689,12 @@ pub struct BalanceConfig {
     pub daily_streak_tool_rewards: Vec<StreakToolReward>,
     #[serde(default = "default_expedition_glory_per_wave")]
     pub expedition_glory_per_wave: u32,
+    /// Consolation paid when a solved trial is replayed without earning anything new.
+    #[serde(default = "default_trial_replay_reward")]
+    pub trial_replay_reward: ResourceBundle,
+    /// Fury needed to fill the gauge on village levels; other modes keep `FURY_CHARGE_MAX`.
+    #[serde(default = "default_puzzle_fury_cost")]
+    pub puzzle_fury_cost: u32,
     #[serde(default)]
     pub session: SessionTuning,
     #[serde(default)]

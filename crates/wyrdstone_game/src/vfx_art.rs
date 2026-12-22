@@ -16,8 +16,9 @@
 
 //! High-resolution procedural SDF textures for Match-3 VFX, sanctuary ambience, and Fjord weather.
 
+use crate::art_util::with_mipmaps;
 use crate::theme::{VFX_LARGE_TEX_SIZE, VFX_TEX_SIZE};
-use bevy::image::ImageSampler;
+use bevy::image::{CompressedImageFormats, ImageSampler, ImageType};
 use bevy::prelude::*;
 use bevy::render::render_asset::RenderAssetUsages;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
@@ -26,6 +27,18 @@ const AURORA_TEX_W: usize = 256;
 const AURORA_TEX_H: usize = 64;
 const ICON_TEX_SIZE: usize = 64;
 const SLICE_TEX_SIZE: usize = 128;
+const BOARD_FRAME_TEX_SIZE: usize = 64;
+/// Depths from the outer edge, in texels drawn 1:1 on screen. The whole band stays within half
+/// the smallest board frame pad, so it never slides under the tiles.
+const BOARD_FRAME_RIM_PX: f32 = 2.0;
+const BOARD_FRAME_GOLD_PX: f32 = 6.0;
+const BOARD_FRAME_BEVEL_PX: f32 = 8.0;
+const BOARD_FRAME_CORNER_PX: f32 = 10.0;
+/// Fixed border of the board frame 9-slice; covers the corner radius.
+pub const BOARD_FRAME_SLICE_PX: f32 = 12.0;
+
+const ICON_STAR_PNG: &[u8] = include_bytes!("../../../assets/sprites/icon_star.png");
+const ICON_STAR_EMPTY_PNG: &[u8] = include_bytes!("../../../assets/sprites/icon_star_empty.png");
 
 /// Handles to all procedural VFX, ambient sprite, 9-slice UI frame, and resource icon textures.
 #[derive(Resource)]
@@ -47,8 +60,7 @@ pub struct VfxTextures {
     pub icon_mead: Handle<Image>,
     pub icon_energy: Handle<Image>,
     pub icon_star: Handle<Image>,
-    pub ruin_cairn: Handle<Image>,
-    pub yggdrasil_wonder: Handle<Image>,
+    pub icon_star_empty: Handle<Image>,
 }
 
 /// PreStartup system generating all smooth SDF VFX, 9-slice UI, and icon textures once at boot.
@@ -60,7 +72,7 @@ pub fn init_vfx_textures(mut commands: Commands, mut images: ResMut<Assets<Image
         lightning_beam: images.add(build_lightning_beam_image(VFX_TEX_SIZE, VFX_LARGE_TEX_SIZE)),
         runic_vortex: images.add(build_runic_vortex_image(VFX_LARGE_TEX_SIZE)),
         aurora_ribbon: images.add(build_aurora_ribbon_image(AURORA_TEX_W, AURORA_TEX_H)),
-        board_frame: images.add(build_board_frame_image(VFX_LARGE_TEX_SIZE)),
+        board_frame: images.add(build_board_frame_image(BOARD_FRAME_TEX_SIZE)),
         shimmer_band: images.add(build_shimmer_band_image(VFX_TEX_SIZE)),
         water_glint: images.add(build_water_glint_image(AURORA_TEX_W, AURORA_TEX_H)),
         panel_frame_9slice: images.add(build_panel_9slice_image(SLICE_TEX_SIZE)),
@@ -70,9 +82,8 @@ pub fn init_vfx_textures(mut commands: Commands, mut images: ResMut<Assets<Image
         icon_gold: images.add(build_gold_icon_image(ICON_TEX_SIZE)),
         icon_mead: images.add(build_mead_icon_image(ICON_TEX_SIZE)),
         icon_energy: images.add(build_energy_icon_image(ICON_TEX_SIZE)),
-        icon_star: images.add(build_star_icon_image(ICON_TEX_SIZE)),
-        ruin_cairn: images.add(build_ruin_cairn_image(128, 84)),
-        yggdrasil_wonder: images.add(build_yggdrasil_wonder_image(128, 128)),
+        icon_star: images.add(decode_icon(ICON_STAR_PNG)),
+        icon_star_empty: images.add(decode_icon(ICON_STAR_EMPTY_PNG)),
     };
     commands.insert_resource(textures);
 }
@@ -258,10 +269,10 @@ fn build_aurora_ribbon_image(width: usize, height: usize) -> Image {
 fn build_board_frame_image(size: usize) -> Image {
     let mut px = vec![0u8; size * size * 4];
     let s = size as f32;
-    let border_outer = 6.0;
-    let border_gold = 10.0;
-    let border_inner = 15.0;
-    let corner_r = 16.0;
+    let border_outer = BOARD_FRAME_RIM_PX;
+    let border_gold = BOARD_FRAME_GOLD_PX;
+    let border_inner = BOARD_FRAME_BEVEL_PX;
+    let corner_r = BOARD_FRAME_CORNER_PX;
 
     for y in 0..size {
         for x in 0..size {
@@ -325,7 +336,10 @@ fn build_board_frame_image(size: usize) -> Image {
             ]);
         }
     }
-    finish_linear_image(size, size, px)
+    let mut frame = finish_linear_image(size, size, px);
+    // Sprite 9-slicing is computed on the CPU, so this image must stay in the main world.
+    frame.asset_usage = RenderAssetUsages::default();
+    frame
 }
 
 /// Tilted diagonal specular sheen band that sweeps smoothly across boosters and special runes.
@@ -680,206 +694,16 @@ fn build_energy_icon_image(size: usize) -> Image {
     finish_linear_image(size, size, px)
 }
 
-/// Five-pointed sculpted golden Norse mastery star for Victory/Defeat celebrations.
-fn build_star_icon_image(size: usize) -> Image {
-    let mut px = vec![0u8; size * size * 4];
-    let s = size as f32;
-    let c = s * 0.5;
-    for y in 0..size {
-        for x in 0..size {
-            let nx = (x as f32 + 0.5 - c) / (s * 0.44);
-            let ny = (y as f32 + 0.5 - c) / (s * 0.44);
-            let r = nx.hypot(ny);
-            // Polar 5-pointed star boundary oriented with top point straight up (-PI/2).
-            let theta = ny.atan2(nx) + std::f32::consts::FRAC_PI_2;
-            let sector = std::f32::consts::TAU / 5.0;
-            let local = ((theta.rem_euclid(sector)) - sector * 0.5).abs();
-            let k = (local / (sector * 0.5)).clamp(0.0, 1.0);
-            let boundary = 0.42 + (1.0 - k) * 0.54;
-            let d = r - boundary;
-            if d < 0.08 {
-                let aa = ((0.08 - d) / 0.10).clamp(0.0, 1.0);
-                let ridge = (1.0 - (local / (sector * 0.5))).clamp(0.0, 1.0);
-                let top_lit = (1.0 - ny * 0.45).clamp(0.5, 1.35);
-                let cr = (232.0 * top_lit + ridge * 24.0).clamp(0.0, 255.0) as u8;
-                let cg = (180.0 * top_lit + ridge * 52.0).clamp(0.0, 255.0) as u8;
-                let cb = (42.0 + ridge * 78.0).clamp(0.0, 255.0) as u8;
-                blend_icon_px(&mut px, size, x, y, [cr, cg, cb, (255.0 * aa) as u8]);
-            }
-        }
-    }
-    finish_linear_image(size, size, px)
-}
-
-/// Low mossy Viking stone foundation / ruined cairn shown on unbuilt (Tier 0) Fjord plots
-/// so constructing Tier 1 visibly transforms the landscape.
-fn build_ruin_cairn_image(width: usize, height: usize) -> Image {
-    let mut px = vec![0u8; width * height * 4];
-    let stones: &[(f32, f32, f32, f32, f32)] = &[
-        (0.28, 0.72, 0.16, 0.12, 0.92),
-        (0.46, 0.76, 0.20, 0.13, 1.05),
-        (0.68, 0.72, 0.17, 0.12, 0.88),
-        (0.36, 0.58, 0.15, 0.11, 1.08),
-        (0.56, 0.60, 0.16, 0.12, 0.96),
-        (0.47, 0.44, 0.11, 0.14, 1.12),
-    ];
-
-    for y in 0..height {
-        let ny = y as f32 / height as f32;
-        for x in 0..width {
-            let nx = x as f32 / width as f32;
-            // Soft elliptical dirt/shadow patch under the ruined stones.
-            let gx = (nx - 0.5) / 0.44;
-            let gy = (ny - 0.76) / 0.20;
-            let gd = gx.hypot(gy);
-            if gd < 1.0 {
-                let ga = (1.0 - gd * gd).powf(1.5) * 145.0;
-                let idx = (y * width + x) * 4;
-                px[idx..idx + 4].copy_from_slice(&[20, 28, 36, ga as u8]);
-            }
-
-            for &(cx, cy, rx, ry, shade) in stones {
-                let dx = (nx - cx) / rx;
-                let dy = (ny - cy) / ry;
-                let d = dx.hypot(dy);
-                if d < 1.05 {
-                    let aa = ((1.05 - d) / 0.14).clamp(0.0, 1.0);
-                    let top_lit = (1.0 - dy * 0.45).clamp(0.55, 1.35);
-                    let snow_cap = dy < -0.35 && d < 0.92;
-                    let (r, g, b) = if snow_cap {
-                        (188.0, 212.0, 232.0)
-                    } else {
-                        (
-                            92.0 * shade * top_lit,
-                            104.0 * shade * top_lit,
-                            120.0 * shade * top_lit,
-                        )
-                    };
-                    let idx = (y * width + x) * 4;
-                    let sa = aa;
-                    let da = px[idx + 3] as f32 / 255.0;
-                    let oa = sa + da * (1.0 - sa);
-                    if oa > 0.001 {
-                        px[idx] = ((r * sa + px[idx] as f32 * da * (1.0 - sa)) / oa)
-                            .clamp(0.0, 255.0) as u8;
-                        px[idx + 1] = ((g * sa + px[idx + 1] as f32 * da * (1.0 - sa)) / oa)
-                            .clamp(0.0, 255.0) as u8;
-                        px[idx + 2] = ((b * sa + px[idx + 2] as f32 * da * (1.0 - sa)) / oa)
-                            .clamp(0.0, 255.0) as u8;
-                        px[idx + 3] = (oa * 255.0).clamp(0.0, 255.0) as u8;
-                    }
-                }
-            }
-        }
-    }
-    finish_linear_image(width, height, px)
-}
-
-/// Luminous Yggdrasil World-Tree emblem with runic golden-emerald canopy and gnarled roots.
-fn build_yggdrasil_wonder_image(width: usize, height: usize) -> Image {
-    let mut px = vec![0u8; width * height * 4];
-    let canopies: &[(f32, f32, f32, f32, f32)] = &[
-        (0.50, 0.25, 0.26, 0.16, 1.05),
-        (0.32, 0.34, 0.20, 0.14, 0.94),
-        (0.68, 0.34, 0.20, 0.14, 0.96),
-        (0.42, 0.42, 0.18, 0.12, 0.90),
-        (0.58, 0.42, 0.18, 0.12, 0.92),
-    ];
-
-    for y in 0..height {
-        let ny = y as f32 / height as f32;
-        for x in 0..width {
-            let nx = x as f32 / width as f32;
-            let idx = (y * width + x) * 4;
-
-            // Soft golden-emerald halo behind the tree crown.
-            let hx = (nx - 0.50) / 0.44;
-            let hy = (ny - 0.38) / 0.36;
-            let hd = hx.hypot(hy);
-            if hd < 1.0 {
-                let ha = ((1.0 - hd * hd).powf(2.0) * 110.0).clamp(0.0, 255.0);
-                px[idx..idx + 4].copy_from_slice(&[72, 210, 148, ha as u8]);
-            }
-
-            // Ground altar shadow & roots.
-            let gx = (nx - 0.50) / 0.36;
-            let gy = (ny - 0.84) / 0.12;
-            let gd = gx.hypot(gy);
-            if gd < 1.0 {
-                let ga = (1.0 - gd * gd).powf(1.4) * 165.0;
-                if ga > px[idx + 3] as f32 {
-                    px[idx..idx + 4].copy_from_slice(&[24, 38, 34, ga as u8]);
-                }
-            }
-
-            // Trunk & curving root flare (from ny=0.40 down to ny=0.84).
-            if (0.38..=0.86).contains(&ny) {
-                let t = ((ny - 0.38) / 0.48).clamp(0.0, 1.0);
-                let half_trunk = 0.065 + (t * t) * 0.13;
-                let bark_d = (nx - 0.50).abs() / half_trunk;
-                if bark_d < 1.1 {
-                    let aa = ((1.1 - bark_d) / 0.18).clamp(0.0, 1.0);
-                    let highlight = (1.0 - ((nx - 0.48) / half_trunk).abs()).clamp(0.4, 1.2);
-                    let r = (150.0 * highlight).clamp(0.0, 255.0) as u8;
-                    let g = (110.0 * highlight).clamp(0.0, 255.0) as u8;
-                    let b = (58.0 * highlight).clamp(0.0, 255.0) as u8;
-                    let sa = aa;
-                    let da = px[idx + 3] as f32 / 255.0;
-                    let oa = sa + da * (1.0 - sa);
-                    if oa > 0.001 {
-                        px[idx] = ((r as f32 * sa + px[idx] as f32 * da * (1.0 - sa)) / oa) as u8;
-                        px[idx + 1] =
-                            ((g as f32 * sa + px[idx + 1] as f32 * da * (1.0 - sa)) / oa) as u8;
-                        px[idx + 2] =
-                            ((b as f32 * sa + px[idx + 2] as f32 * da * (1.0 - sa)) / oa) as u8;
-                        px[idx + 3] = (oa * 255.0).clamp(0.0, 255.0) as u8;
-                    }
-                }
-            }
-
-            // Canopy foliage spheres with sunlit golden highlights.
-            for &(cx, cy, rx, ry, shade) in canopies {
-                let dx = (nx - cx) / rx;
-                let dy = (ny - cy) / ry;
-                let d = dx.hypot(dy);
-                if d < 1.06 {
-                    let aa = ((1.06 - d) / 0.14).clamp(0.0, 1.0);
-                    let lit = (1.0 - dy * 0.45).clamp(0.6, 1.35);
-                    let rim = (1.0 - d).clamp(0.0, 1.0);
-                    let r = (74.0 * shade * lit + rim * 120.0).clamp(0.0, 255.0);
-                    let g = (182.0 * shade * lit + rim * 55.0).clamp(0.0, 255.0);
-                    let b = (118.0 * shade * lit + rim * 20.0).clamp(0.0, 255.0);
-                    let sa = aa;
-                    let da = px[idx + 3] as f32 / 255.0;
-                    let oa = sa + da * (1.0 - sa);
-                    if oa > 0.001 {
-                        px[idx] = ((r * sa + px[idx] as f32 * da * (1.0 - sa)) / oa) as u8;
-                        px[idx + 1] = ((g * sa + px[idx + 1] as f32 * da * (1.0 - sa)) / oa) as u8;
-                        px[idx + 2] = ((b * sa + px[idx + 2] as f32 * da * (1.0 - sa)) / oa) as u8;
-                        px[idx + 3] = (oa * 255.0).clamp(0.0, 255.0) as u8;
-                    }
-                }
-            }
-
-            // Glowing golden World-Tree fruit / runic blossom nodes.
-            let blossoms = [(0.50, 0.22), (0.35, 0.34), (0.65, 0.34), (0.50, 0.38)];
-            for (bx, by) in blossoms {
-                let bd = (nx - bx).hypot(ny - by) / 0.045;
-                if bd < 1.0 {
-                    let ba = (1.0 - bd * bd).clamp(0.0, 1.0);
-                    let da = px[idx + 3] as f32 / 255.0;
-                    let oa = ba + da * (1.0 - ba);
-                    if oa > 0.001 {
-                        px[idx] = ((255.0 * ba + px[idx] as f32 * da * (1.0 - ba)) / oa) as u8;
-                        px[idx + 1] =
-                            ((226.0 * ba + px[idx + 1] as f32 * da * (1.0 - ba)) / oa) as u8;
-                        px[idx + 2] =
-                            ((96.0 * ba + px[idx + 2] as f32 * da * (1.0 - ba)) / oa) as u8;
-                        px[idx + 3] = (oa * 255.0).clamp(0.0, 255.0) as u8;
-                    }
-                }
-            }
-        }
-    }
-    finish_linear_image(width, height, px)
+/// Decodes a bundled painted icon; mipmapped because map pins draw it a few pixels wide.
+fn decode_icon(bytes: &[u8]) -> Image {
+    let image = Image::from_buffer(
+        bytes,
+        ImageType::Extension("png"),
+        CompressedImageFormats::NONE,
+        true,
+        ImageSampler::linear(),
+        RenderAssetUsages::RENDER_WORLD,
+    )
+    .expect("Bundled PNG icon must decode cleanly");
+    with_mipmaps(image)
 }

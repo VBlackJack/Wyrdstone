@@ -17,8 +17,12 @@
 //! Interactive painted Fjord village map, building inspector drawer, passive harvests, and modals.
 
 mod drawers;
+mod goal_card;
 mod inspector;
+mod map;
 pub(crate) mod modals;
+
+pub use map::{animate_map_pins, MapBuildingPin, MapBuildingStage};
 
 use crate::audio::{
     cycle_bgm_volume, cycle_sfx_volume, play_sfx, toggle_mute, BgmTrack, SfxKind, SoundBank,
@@ -31,8 +35,8 @@ use crate::state::{
 };
 use crate::theme::*;
 use crate::ui_style::{
-    button_shadow, display_font, gold_glow_shadow, modal_shadow, panel_shadow, sliced_panel_image,
-    spawn_notice_toast, NoButtonScale, NOTICE_TOAST_DURATION_SECS,
+    display_font, modal_shadow, panel_shadow, sliced_panel_image, spawn_notice_toast,
+    NoButtonScale, NOTICE_TOAST_DURATION_SECS,
 };
 use crate::vfx_art::VfxTextures;
 use bevy::prelude::*;
@@ -42,8 +46,8 @@ use bevy::window::{MonitorSelection, PrimaryWindow, WindowMode, WindowResized};
 #[cfg(any(target_os = "android", target_arch = "wasm32"))]
 use bevy::window::{PrimaryWindow, WindowResized};
 use wyrdstone_core::{
-    format_building_bonus, format_rank_perk, ActiveTool, BuildingDef, EndlessDecreeKind,
-    I18nCatalog, PatronGod, PlayMode, QuestCondition, RealmTheme,
+    ActiveTool, BalanceConfig, EndlessDecreeKind, I18nCatalog, PatronGod, PlayMode, QuestCondition,
+    RealmTheme,
 };
 
 const CELEBRATION_DURATION_SECS: f32 = 3.2;
@@ -54,16 +58,60 @@ const CITY_TOP_EDGE_LANDSCAPE_PX: f32 = 10.0;
 const CITY_TOP_EDGE_PORTRAIT_PX: f32 = 6.0;
 const CITY_DRAWER_TOP_GAP_PX: f32 = 8.0;
 const MIN_CITY_TOP_BAR_HEIGHT_PX: f32 = 24.0;
-/// Native aspect ratio of `assets/sprites/fjord_map.png` (1280x720 = 16:9).
+/// Native aspect ratio of `assets/sprites/fjord_map.jpg` (1280x720 = 16:9).
 /// Keeping the interactive Fjord map locked to this exact ratio guarantees identical
 /// normalized building positions across every landscape resolution.
 const FJORD_MAP_ASPECT: f32 = 1280.0 / 720.0;
 const PORTRAIT_MAP_HUD_RESERVE_PX: f32 = 156.0;
+/// Window height that is not available to the lowest map pins in portrait, with Android
+/// insets: top bar 90 + 34 above the map, then plate 19, goal card 100, gap 10, bottom
+/// bar 60 and gesture bar 20.
+const PORTRAIT_CARD_CLEARANCE_PX: f32 = 333.0;
+/// Base of the lowest pins (shrine, meadery) as a share of the map height.
+const PORTRAIT_LOWEST_BASE: f32 = 0.88;
 const PORTRAIT_MAP_MIN_HEIGHT_PX: f32 = 420.0;
 const PORTRAIT_MAP_MAX_HEIGHT_PX: f32 = 560.0;
+/// Height of the two-row portrait top bar, used until the first layout measures it.
+const PORTRAIT_TOP_BAR_ESTIMATE_PX: f32 = 90.0;
 const MAP_PAN_DEADZONE_PX: f32 = 6.0;
-const WONDER_MAP_X_PCT: f32 = 35.0;
-const WONDER_MAP_Y_PCT: f32 = 36.0;
+/// Width of the phone landscape action column, sized for the letterbox beside the map.
+const PHONE_DOCK_WIDTH_PX: f32 = 70.0;
+const PHONE_DOCK_EDGE_PX: f32 = 4.0;
+const PHONE_DOCK_PAD_PX: f32 = 2.0;
+const DOCK_ROW_GAP_PX: f32 = 4.0;
+const DOCK_BORDER_PX: f32 = 1.0;
+/// Height the desktop action dock keeps free below the drawer.
+const DESKTOP_DOCK_RESERVE_PX: f32 = 60.0;
+/// In landscape the quest card sits in the empty bay between the shrine and the meadery,
+/// whose painted edges are these percentages of the map width.
+const QUEST_CARD_LEFT_PCT: f32 = 31.0;
+const QUEST_CARD_RIGHT_PCT: f32 = 73.5;
+const QUEST_CARD_MAX_WIDTH_PX: f32 = 400.0;
+const QUEST_CARD_MIN_WIDTH_PX: f32 = 180.0;
+/// Right edge of Odin's Shrine at its largest, as a share of the map width.
+const QUEST_CARD_MIN_LEFT_PCT: f32 = 28.5;
+/// Narrowest the desktop card stays readable at; the action dock wraps its labels to keep it.
+const QUEST_CARD_READABLE_WIDTH_PX: f32 = 300.0;
+const QUEST_CARD_BOTTOM_PX: f32 = 14.0;
+const PHONE_QUEST_CARD_BOTTOM_PX: f32 = 6.0;
+/// Desktop action dock: margins, chrome and the widest a glyph of its labels gets, in em.
+const DESKTOP_DOCK_EDGE_PX: f32 = 14.0;
+const DESKTOP_DOCK_BOTTOM_PX: f32 = 6.0;
+const DESKTOP_DOCK_PAD_PX: f32 = 2.0;
+const DESKTOP_DOCK_GAP_PX: f32 = 6.0;
+/// A wrapped label makes a button two lines tall.
+const DESKTOP_DOCK_HEIGHT_PX: f32 = 56.0;
+const DESKTOP_DOCK_GLYPH_EM: f32 = 0.52;
+const HUB_BUTTON_CHROME_PX: f32 = 24.0;
+/// Narrowest five buttons with two-line labels can get.
+const DESKTOP_DOCK_MIN_WIDTH_PX: f32 = 424.0;
+/// Free space kept between the goal card and the action dock.
+const CARD_DOCK_GAP_PX: f32 = 8.0;
+/// Widest the village banner gets, as a share of the window width.
+const CITY_BANNER_MAX_WIDTH_VW: f32 = 86.0;
+const THOUSAND: u32 = 1_000;
+const COMPACT_FROM: u32 = 10_000;
+const MILLION: u32 = 1_000_000;
 
 #[derive(Component)]
 pub struct CityRoot;
@@ -82,18 +130,21 @@ pub struct FjordHarvestOrb {
     pub duration: f32,
 }
 
-/// Full-viewport dimmed cover copy of `fjord_map.png` behind the 16:9 interactive canvas
+/// Full-viewport dimmed cover copy of `fjord_map.jpg` behind the 16:9 interactive canvas
 /// so ultrawide or tall windows never display harsh flat letterbox bars.
 #[derive(Component)]
 pub struct FjordMapBackdrop;
 
 /// Computes exact `(width, height)` for the interactive `FjordMapContainer`.
-/// Both landscape and portrait lock `fjord_map.png` to its native 16:9 ratio so every
+/// Both landscape and portrait lock `fjord_map.jpg` to its native 16:9 ratio so every
 /// building pin stays anchored directly on its painted terrain spot without distortion.
 /// In portrait mode the 16:9 map expands horizontally past `win_w` and pans via touch drag.
 pub(crate) fn compute_fjord_canvas_size(win_w: f32, win_h: f32, is_portrait: bool) -> (f32, f32) {
     if is_portrait {
+        // The lowest name plates have to end above the goal card.
+        let above_card = (win_h - PORTRAIT_CARD_CLEARANCE_PX) / PORTRAIT_LOWEST_BASE;
         let target_h = (win_h - PORTRAIT_MAP_HUD_RESERVE_PX)
+            .min(above_card)
             .clamp(PORTRAIT_MAP_MIN_HEIGHT_PX, PORTRAIT_MAP_MAX_HEIGHT_PX)
             .min(win_h.max(1.0));
         let w = (target_h * FJORD_MAP_ASPECT).max(win_w.max(1.0));
@@ -105,8 +156,153 @@ pub(crate) fn compute_fjord_canvas_size(win_w: f32, win_h: f32, is_portrait: boo
     (w, h)
 }
 
-fn compute_portrait_map_top_px(win_h: f32, canvas_h: f32) -> f32 {
-    ((win_h - canvas_h) * 0.5).max(0.0)
+/// How far a phone held sideways moves its map left, so that a side inset wider than the
+/// letterbox does not push the action column onto the plates of the right-hand pins.
+fn phone_map_shift_px(win_w: f32, map_w: f32, safe_right: f32) -> f32 {
+    (safe_right - (win_w - map_w) * 0.5).max(0.0)
+}
+
+/// Width of the desktop dock with all five buttons on one line, two-digit badges included.
+/// It errs on the wide side: the dock is capped to what is returned here.
+fn desktop_dock_natural_px(i18n: &I18nCatalog, balance: &BalanceConfig) -> f32 {
+    let labels = [
+        i18n.t_fmt("city.harvest.collect_all", &[("count", "99".to_string())]),
+        i18n.t_fmt(
+            "city.button.drink_mead",
+            &[
+                ("energy", balance.mead_refill_energy.to_string()),
+                ("cost", balance.mead_refill_cost.to_string()),
+            ],
+        ),
+        badged_label(i18n, "city.drawer.modes.button", 9),
+        badged_label(i18n, "city.drawer.clan.button", 99),
+        badged_label(i18n, "city.button.menu", 9),
+    ];
+    let buttons: f32 = labels
+        .iter()
+        .map(|label| {
+            let text = label.chars().count() as f32 * FONT_SMALL * DESKTOP_DOCK_GLYPH_EM;
+            (text + HUB_BUTTON_CHROME_PX).max(MIN_TOUCH_TARGET_PX)
+        })
+        .sum();
+    buttons + (labels.len() - 1) as f32 * DESKTOP_DOCK_GAP_PX + 2.0 * DESKTOP_DOCK_PAD_PX + 2.0
+}
+
+/// Leftmost the landscape quest card may start: past Odin's Shrine.
+fn quest_card_min_left(win_w: f32, win_h: f32) -> f32 {
+    let (canvas_w, _) = compute_fjord_canvas_size(win_w, win_h, false);
+    (win_w - canvas_w) * 0.5 + canvas_w * QUEST_CARD_MIN_LEFT_PCT / 100.0
+}
+
+/// Whether the card fits between Odin's Shrine and the dock; if not it goes to the left edge.
+fn quest_card_fits_bay(win_w: f32, win_h: f32) -> bool {
+    let beside = win_w
+        - DESKTOP_DOCK_EDGE_PX
+        - CARD_DOCK_GAP_PX
+        - quest_card_min_left(win_w, win_h)
+        - DESKTOP_DOCK_MIN_WIDTH_PX;
+    beside >= QUEST_CARD_READABLE_WIDTH_PX
+}
+
+/// Widest the desktop dock may be: narrower windows wrap its labels to make room for the card.
+fn desktop_dock_max_px(win_w: f32, win_h: f32, i18n: &I18nCatalog, balance: &BalanceConfig) -> f32 {
+    let card_left = if quest_card_fits_bay(win_w, win_h) {
+        quest_card_min_left(win_w, win_h)
+    } else {
+        DESKTOP_DOCK_EDGE_PX
+    };
+    let room =
+        win_w - DESKTOP_DOCK_EDGE_PX - CARD_DOCK_GAP_PX - card_left - QUEST_CARD_READABLE_WIDTH_PX;
+    desktop_dock_natural_px(i18n, balance)
+        .min(room)
+        .max(DESKTOP_DOCK_MIN_WIDTH_PX)
+}
+
+/// Where the landscape quest card goes, before the safe area.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CardSpot {
+    pub left: f32,
+    pub width: f32,
+    pub bottom: f32,
+}
+
+/// `dock_w` is the desktop dock's widest; a phone has its dock in a column and ignores it.
+fn landscape_quest_card_spot(win_w: f32, win_h: f32, is_phone: bool, dock_w: f32) -> CardSpot {
+    let (canvas_w, _) = compute_fjord_canvas_size(win_w, win_h, false);
+    let preferred = (win_w - canvas_w) * 0.5 + canvas_w * QUEST_CARD_LEFT_PCT / 100.0;
+    let bay = (canvas_w * (QUEST_CARD_RIGHT_PCT - QUEST_CARD_LEFT_PCT) / 100.0)
+        .min(QUEST_CARD_MAX_WIDTH_PX);
+    if is_phone {
+        return CardSpot {
+            left: preferred,
+            width: bay.max(QUEST_CARD_MIN_WIDTH_PX),
+            bottom: PHONE_QUEST_CARD_BOTTOM_PX,
+        };
+    }
+    let right = win_w - DESKTOP_DOCK_EDGE_PX - dock_w - CARD_DOCK_GAP_PX;
+    if !quest_card_fits_bay(win_w, win_h) {
+        return CardSpot {
+            left: DESKTOP_DOCK_EDGE_PX,
+            width: (right - DESKTOP_DOCK_EDGE_PX).min(QUEST_CARD_MAX_WIDTH_PX),
+            bottom: DESKTOP_DOCK_BOTTOM_PX,
+        };
+    }
+    let min_left = quest_card_min_left(win_w, win_h);
+    let width = (right - min_left).min(QUEST_CARD_MAX_WIDTH_PX);
+    CardSpot {
+        left: preferred.min(right - width).max(min_left),
+        width,
+        bottom: QUEST_CARD_BOTTOM_PX,
+    }
+}
+
+/// Marks the desktop action dock so a window resize can cap it again.
+#[derive(Component)]
+pub struct DesktopActionDock;
+
+type CardFaceQuery<'w, 's> = Query<
+    'w,
+    's,
+    &'static mut Node,
+    (
+        With<goal_card::GoalCardFace>,
+        Without<goal_card::GoalCard>,
+        Without<DesktopActionDock>,
+    ),
+>;
+
+/// Keeps the goal card and the dock apart while the window is resized.
+pub fn sync_card_and_dock(
+    ctx: Res<GameContext>,
+    layout_mode: Res<CityLayoutMode>,
+    mut last_size: Local<Vec2>,
+    mut cards: Query<&mut Node, (With<goal_card::GoalCard>, Without<DesktopActionDock>)>,
+    mut docks: Query<&mut Node, (With<DesktopActionDock>, Without<goal_card::GoalCard>)>,
+    mut faces: CardFaceQuery,
+) {
+    let size = layout_mode.window_size;
+    if *last_size == size || layout_mode.hud_mode.is_mobile() {
+        return;
+    }
+    *last_size = size;
+    let dock_w = desktop_dock_max_px(size.x, size.y, &ctx.data.i18n, &ctx.data.balance);
+    for mut dock in &mut docks {
+        dock.max_width = Val::Px(dock_w);
+    }
+    let spot = landscape_quest_card_spot(size.x, size.y, false, dock_w);
+    for mut card in &mut cards {
+        card.left = Val::Px(spot.left);
+        card.width = Val::Px(spot.width);
+        card.bottom = Val::Px(spot.bottom);
+    }
+    for mut face in &mut faces {
+        face.display = goal_card::face_display(spot.width);
+    }
+}
+
+/// The portrait map starts right under the top bar.
+fn compute_portrait_map_top_px(safe_top: f32, bar_h: f32) -> f32 {
+    CITY_TOP_EDGE_PORTRAIT_PX + safe_top + bar_h
 }
 
 fn compute_portrait_pan_for_x_pct(canvas_w: f32, win_w: f32, focus_x_pct: f32) -> f32 {
@@ -127,20 +323,6 @@ pub struct FjordMapContainer;
 /// Horizontal scroll thumb displayed along the bottom of the Portrait 16:9 Fjord map.
 #[derive(Component)]
 pub struct PortraitPanThumb;
-
-/// Stores normalized terrain anchor coordinates (`0..=100%`) and tier scale for resolution-independent placement.
-#[derive(Component)]
-pub struct MapBuildingPin {
-    pub map_x_pct: f32,
-    pub map_y_pct: f32,
-    pub tier_scale: f32,
-}
-
-/// Marker on the building sprite stage inside a `MapBuildingPin` so its size scales proportionally with the map.
-#[derive(Component)]
-pub struct MapBuildingStage {
-    pub tier_scale: f32,
-}
 
 /// Marker on the building pin targeted by the active Saga quest so its border pulses gold.
 #[derive(Component)]
@@ -165,9 +347,17 @@ pub struct FjordSnowflake {
     pub phase: f32,
 }
 
+/// How far a spark and a smoke puff rise, in percent of their building's height.
+pub(super) const EMBER_RISE_PCT: f32 = 26.0;
+pub(super) const SMOKE_RISE_PCT: f32 = 42.0;
+const EMBER_SPEED_PCT: f32 = 14.0;
+const EMBER_SWAY_PCT: f32 = 2.5;
+
 /// Rising warm ember spark glowing on rebuilt (`tier > 0`) Fjord buildings.
 #[derive(Component)]
 pub struct FjordEmber {
+    /// Height of the fire the spark rises from.
+    pub source_y_pct: f32,
     pub base_x_pct: f32,
     pub base_y_pct: f32,
     pub y_pct: f32,
@@ -185,6 +375,8 @@ pub struct FjordWaterShimmer {
 /// Soft chimney smoke puff drifting above rebuilt Forge, Meadery, and Great Hall roofs.
 #[derive(Component)]
 pub struct FjordSmokePuff {
+    /// Height of the chimney mouth.
+    pub source_y_pct: f32,
     pub base_y_pct: f32,
     pub y_pct: f32,
     pub phase: f32,
@@ -276,6 +468,8 @@ pub struct CityLayoutMode {
     pub last_map_size: Vec2,
     pub last_canvas_window_size: Vec2,
     pub last_top_bar_height: f32,
+    /// Last measured portrait top bar height; unlike the field above it survives rebuilds.
+    pub portrait_bar_height: f32,
     pub window_size: Vec2,
     pub pan_touch_id: Option<u64>,
     pub pan_last_x: f32,
@@ -292,11 +486,14 @@ pub(crate) struct CityRightDrawerPanel;
 #[derive(Component, Clone)]
 pub enum CityAction {
     SelectBuilding(String),
+    /// Opens a building on its Upgrade tab.
+    InspectUpgrade(String),
     CloseInspector,
     SelectInspectorTab(InspectorTab),
     SelectDifficulty(u8),
     CyclePatron,
     CycleAmulet,
+    ShowWonderHint,
     ClaimLoginTribute,
     CollectHarvest(String),
     CollectAllHarvests,
@@ -386,7 +583,7 @@ pub fn setup_city_ui(
     let hud_mode = HudLayoutMode::from_viewport(win_w, win_h);
     let is_portrait = hud_mode.is_portrait();
     let today = today_day_index();
-    ctx.city.daily_bounties.ensure_for_day(today);
+    ctx.roll_daily_bounties(today);
     ctx.city
         .weekly_challenge
         .ensure_for_week(wyrdstone_core::weekly_challenge_week_index(today));
@@ -434,6 +631,7 @@ pub fn setup_city_ui(
         last_map_size: Vec2::ZERO,
         last_canvas_window_size: Vec2::new(win_w, win_h),
         last_top_bar_height: 0.0,
+        portrait_bar_height: PORTRAIT_TOP_BAR_ESTIMATE_PX,
         window_size: Vec2::new(win_w, win_h),
         pan_touch_id: None,
         pan_last_x: 0.0,
@@ -453,6 +651,7 @@ pub fn setup_city_ui(
         win_w,
         win_h,
         *safe_area,
+        PORTRAIT_TOP_BAR_ESTIMATE_PX,
         CityDrawer::None,
         inspector_open,
         inspector_tab,
@@ -528,6 +727,25 @@ fn resource_pill_text(i18n: &I18nCatalog, label_key: &str, amount: u32) -> Strin
             ("amount", amount.to_string()),
         ],
     )
+}
+
+/// Shortens large amounts ("12.4k"), truncating so that an amount is never overstated.
+pub(super) fn compact_number(i18n: &I18nCatalog, amount: u32) -> String {
+    let (unit, key) = if amount >= MILLION {
+        (MILLION, "ui.number.millions")
+    } else if amount >= COMPACT_FROM {
+        (THOUSAND, "ui.number.thousands")
+    } else {
+        return amount.to_string();
+    };
+    let tenths = amount / (unit / 10);
+    let value = format!(
+        "{}{}{}",
+        tenths / 10,
+        i18n.t("ui.number.decimal_separator"),
+        tenths % 10
+    );
+    i18n.t_fmt(key, &[("value", value)])
 }
 
 fn format_energy_label(ctx: &GameContext, compact: bool) -> String {
@@ -606,6 +824,7 @@ fn spawn_city_tree(
     win_w: f32,
     win_h: f32,
     safe: SafeAreaInsets,
+    portrait_bar_px: f32,
     active_drawer: CityDrawer,
     inspector_open: bool,
     inspector_tab: InspectorTab,
@@ -615,7 +834,6 @@ fn spawn_city_tree(
     let is_phone_landscape = hud_mode.is_phone_landscape();
     let is_mobile = hud_mode.is_mobile();
     let i18n = &ctx.data.i18n;
-    let res = ctx.city.resources;
     let max_energy = ctx.city.max_energy(&ctx.data.balance);
     let now = now_unix_secs();
     let (cover_w, cover_h) = compute_backdrop_cover_size(win_w, win_h);
@@ -706,7 +924,7 @@ fn spawn_city_tree(
                 .portrait_map_pan_x
                 .unwrap_or_else(|| compute_portrait_pan_for_x_pct(canvas_w, win_w, selected_x_pct))
                 .clamp(0.0, max_pan_x);
-            let portrait_map_top = compute_portrait_map_top_px(win_h, canvas_h);
+            let portrait_map_top = compute_portrait_map_top_px(safe.top, portrait_bar_px);
 
             // 1. Exact 16:9 Interactive Fjord Map Canvas (pins stay terrain-locked across every resolution).
             viewport
@@ -740,6 +958,11 @@ fn spawn_city_tree(
                         }
                     } else {
                         Node {
+                            left: Val::Px(if hud_mode.is_phone_landscape() {
+                                -phone_map_shift_px(win_w, canvas_w, safe.right)
+                            } else {
+                                0.0
+                            }),
                             width: Val::Px(canvas_w),
                             height: Val::Px(canvas_h),
                             flex_shrink: 0.0,
@@ -901,35 +1124,19 @@ fn spawn_city_tree(
                                     | QuestCondition::ReachExpeditionWave { .. } => None,
                                 }
                             });
-                        for b in &ctx.data.buildings {
-                            let is_quest_target = quest_target_bldg == Some(b.id.as_str());
-                            let is_just_built = just_built_id == Some(b.id.as_str());
-                            spawn_map_building_pin(
-                                map,
-                                b,
+                        map::spawn_map_pins(
+                            map,
+                            &map::MapView {
                                 ctx,
-                                fjord_art,
+                                art: fjord_art,
                                 vfx,
-                                is_quest_target,
-                                is_just_built,
-                                is_portrait,
-                                is_mobile,
-                                canvas_w,
-                                canvas_h,
-                                now,
-                            );
-                        }
-                        if ctx.city.is_wonder_unlocked(&ctx.data.buildings) {
-                            spawn_wonder_map_pin(
-                                map,
-                                ctx,
-                                vfx,
-                                is_portrait,
-                                is_mobile,
-                                canvas_w,
-                                canvas_h,
-                            );
-                        }
+                                map_w: canvas_w,
+                                map_h: canvas_h,
+                                now_secs: now,
+                                quest_building: quest_target_bldg,
+                                just_built: just_built_id,
+                            },
+                        );
                     });
                     if is_portrait && max_pan_x > 1.0 {
                         let thumb_w_pct = ((win_w / canvas_w) * 100.0).clamp(18.0, 92.0);
@@ -1001,7 +1208,11 @@ fn spawn_city_tree(
                             sliced_panel_image(vfx),
                             Node {
                                 width: Val::Percent(100.0),
-                                flex_wrap: FlexWrap::Wrap,
+                                flex_wrap: if is_portrait {
+                                    FlexWrap::Wrap
+                                } else {
+                                    FlexWrap::NoWrap
+                                },
                                 justify_content: JustifyContent::SpaceBetween,
                                 align_items: AlignItems::Center,
                                 padding: if is_phone_landscape {
@@ -1018,476 +1229,33 @@ fn spawn_city_tree(
                             panel_shadow(),
                         ))
                         .with_children(|bar| {
-                            // Left: Clan Identity & Rank (hidden on very narrow PhoneLandscape so pills + nav fit cleanly on one row)
-                            let hide_landscape_title =
+                            let narrow_phone =
                                 is_phone_landscape && win_w < PHONE_LANDSCAPE_COMPACT_BAR_WIDTH_PX;
-                            if !hide_landscape_title {
-                                bar.spawn(Node {
-                                    flex_direction: FlexDirection::Column,
-                                    align_items: AlignItems::FlexStart,
-                                    row_gap: Val::Px(2.0),
-                                    flex_shrink: 1.0,
-                                    ..default()
-                                })
-                                .with_children(|col| {
-                                    col.spawn((
-                                        Text::new(i18n.t("city.header.title")),
-                                        display_font(
-                                            fjord_art,
-                                            if is_phone_landscape {
-                                                FONT_SMALL + 1.5
-                                            } else if is_portrait {
-                                                FONT_BODY
-                                            } else {
-                                                FONT_HEADING - 2.0
-                                            },
-                                        ),
-                                        TextColor(COLOR_ACCENT_GOLD),
-                                    ));
-                                    if !is_phone_landscape {
-                                        let rank =
-                                            ctx.city.clan_rank_with_balance(&ctx.data.balance);
-                                        let legend = ctx.city.legend_level(&ctx.data.balance);
-                                        let rank_label = if legend > 0 {
-                                            i18n.t_fmt(
-                                                "city.header.legend_rank",
-                                                &[
-                                                    ("rank", i18n.t(rank.i18n_key()).to_string()),
-                                                    ("level", legend.to_string()),
-                                                ],
-                                            )
-                                        } else {
-                                            i18n.t(rank.i18n_key()).to_string()
-                                        };
-                                        let mastery_label = i18n.t_fmt(
-                                            "city.header.mastery",
-                                            &[("glory", ctx.city.glory.to_string())],
-                                        );
-                                        let subtitle_line = if is_portrait {
-                                            i18n.t_fmt(
-                                                "city.header.subtitle_compact",
-                                                &[("rank", rank_label), ("mastery", mastery_label)],
-                                            )
-                                        } else {
-                                            let perk_label =
-                                                format_rank_perk(i18n, rank, &ctx.data.balance);
-                                            i18n.t_fmt(
-                                                "city.header.subtitle_full",
-                                                &[
-                                                    ("rank", rank_label),
-                                                    ("mastery", mastery_label),
-                                                    ("perk", perk_label),
-                                                ],
-                                            )
-                                        };
-                                        col.spawn((
-                                            Text::new(subtitle_line),
-                                            TextFont {
-                                                font_size: FONT_SMALL,
-                                                ..default()
-                                            },
-                                            TextColor(COLOR_TEXT_MUTED),
-                                        ));
-                                    }
-                                    if ctx.city.realm_era > 0 && !is_phone_landscape {
-                                        let realm_lbl = i18n.t_fmt(
-                                            "city.header.realm_badge",
-                                            &[
-                                                (
-                                                    "realm",
-                                                    i18n.t(ctx.city.realm_theme().name_key())
-                                                        .to_string(),
-                                                ),
-                                                ("era", (ctx.city.realm_era + 1).to_string()),
-                                            ],
-                                        );
-                                        spawn_small_button_colored(
-                                            col,
-                                            &realm_lbl,
-                                            CityAction::ToggleModal(ActiveModal::Ascension),
-                                            COLOR_PANEL_CARD,
-                                            COLOR_ACCENT_TEAL_TEXT,
-                                            true,
-                                        );
-                                    }
-                                });
+                            if !narrow_phone {
+                                spawn_rank_block(bar, ctx, fjord_art, is_phone_landscape);
                             }
-                            let compact_pill_h = if is_portrait { 36.0 } else { 32.0 };
-                            let compact_btn_h = if is_phone_landscape {
-                                36.0
-                            } else {
-                                MIN_TOUCH_TARGET_PX
-                            };
-
-                            // Center: Resource & Energy Pills
-                            bar.spawn(Node {
-                                flex_wrap: FlexWrap::Wrap,
-                                column_gap: Val::Px(if is_mobile { 4.0 } else { 6.0 }),
-                                row_gap: Val::Px(3.0),
-                                align_items: AlignItems::Center,
-                                ..default()
-                            })
-                            .with_children(|pills| {
-                                let res_lbl = |key: &str, amount: u32| {
-                                    if is_mobile {
-                                        amount.to_string()
+                            let settings = |bar: &mut ChildBuilder| {
+                                spawn_compact_top_button(
+                                    bar,
+                                    i18n.t("city.panel.settings.button"),
+                                    CityAction::ToggleModal(ActiveModal::Settings),
+                                    COLOR_PANEL_CARD,
+                                    COLOR_TEXT_PRIMARY,
+                                    true,
+                                    if is_phone_landscape {
+                                        36.0
                                     } else {
-                                        resource_pill_text(i18n, key, amount)
-                                    }
-                                };
-                                spawn_resource_pill_with_icon_tip(
-                                    pills,
-                                    vfx.icon_wood.clone(),
-                                    &res_lbl("resources.label.wood", res.wood),
-                                    COLOR_RES_WOOD,
-                                    Some(i18n.t("city.tooltip.wood").to_string()),
-                                    Some(CityAction::FocusResourceSource(
-                                        wyrdstone_core::ResourceKind::Wood,
-                                    )),
-                                    is_mobile,
-                                    compact_pill_h,
-                                );
-                                spawn_resource_pill_with_icon_tip(
-                                    pills,
-                                    vfx.icon_stone.clone(),
-                                    &res_lbl("resources.label.stone", res.stone),
-                                    COLOR_RES_STONE,
-                                    Some(i18n.t("city.tooltip.stone").to_string()),
-                                    Some(CityAction::FocusResourceSource(
-                                        wyrdstone_core::ResourceKind::Stone,
-                                    )),
-                                    is_mobile,
-                                    compact_pill_h,
-                                );
-                                spawn_resource_pill_with_icon_tip(
-                                    pills,
-                                    vfx.icon_gold.clone(),
-                                    &res_lbl("resources.label.gold", res.gold),
-                                    COLOR_ACCENT_GOLD,
-                                    Some(i18n.t("city.tooltip.gold").to_string()),
-                                    Some(CityAction::FocusResourceSource(
-                                        wyrdstone_core::ResourceKind::Gold,
-                                    )),
-                                    is_mobile,
-                                    compact_pill_h,
-                                );
-                                spawn_resource_pill_with_icon_tip(
-                                    pills,
-                                    vfx.icon_mead.clone(),
-                                    &res_lbl("resources.label.mead", res.mead),
-                                    COLOR_RES_MEAD,
-                                    Some(i18n.t("city.tooltip.mead").to_string()),
-                                    Some(CityAction::FocusResourceSource(
-                                        wyrdstone_core::ResourceKind::Mead,
-                                    )),
-                                    is_mobile,
-                                    compact_pill_h,
-                                );
-                                pills
-                                    .spawn((
-                                        Interaction::None,
-                                        CityTooltipTarget(
-                                            i18n.t("city.tooltip.energy").to_string(),
-                                        ),
-                                        Node {
-                                            padding: if is_mobile {
-                                                UiRect::axes(Val::Px(6.0), Val::Px(2.0))
-                                            } else {
-                                                UiRect::axes(Val::Px(8.0), Val::Px(4.0))
-                                            },
-                                            column_gap: Val::Px(4.0),
-                                            align_items: AlignItems::Center,
-                                            border: UiRect::all(Val::Px(1.0)),
-                                            ..default()
-                                        },
-                                        BackgroundColor(COLOR_PANEL_CARD),
-                                        BorderColor(COLOR_PANEL_BORDER),
-                                        BorderRadius::all(Val::Px(RADIUS_SM)),
-                                    ))
-                                    .with_children(|pill| {
-                                        pill.spawn((
-                                            ImageNode::new(vfx.icon_energy.clone()),
-                                            Node {
-                                                width: Val::Px(14.0),
-                                                height: Val::Px(14.0),
-                                                ..default()
-                                            },
-                                        ));
-                                        pill.spawn((
-                                            CityEnergyText,
-                                            Text::new(format_energy_label(ctx, is_mobile)),
-                                            TextFont {
-                                                font_size: if is_mobile {
-                                                    FONT_SMALL - 1.0
-                                                } else {
-                                                    FONT_SMALL
-                                                },
-                                                ..default()
-                                            },
-                                            TextColor(COLOR_RES_ENERGY),
-                                        ));
-                                    });
-                                if ctx.city.stats.win_streak >= 1 && !is_phone_landscape {
-                                    let flame = ctx.city.valhalla_flame_tier();
-                                    let flame_lbl = i18n.t_fmt(
-                                        "city.header.flame",
-                                        &[
-                                            ("tier", i18n.t(flame.name_key()).to_string()),
-                                            ("streak", ctx.city.stats.win_streak.to_string()),
-                                        ],
-                                    );
-                                    pills
-                                        .spawn((
-                                            Button,
-                                            CityAction::ShowFlameInfo,
-                                            CityTooltipTarget(i18n.t(flame.desc_key()).to_string()),
-                                            Node {
-                                                min_height: Val::Px(if is_mobile {
-                                                    compact_pill_h
-                                                } else {
-                                                    MIN_TOUCH_TARGET_PX
-                                                }),
-                                                padding: UiRect::axes(
-                                                    Val::Px(if is_mobile { 7.0 } else { 10.0 }),
-                                                    Val::Px(if is_mobile { 2.0 } else { 4.0 }),
-                                                ),
-                                                justify_content: JustifyContent::Center,
-                                                align_items: AlignItems::Center,
-                                                border: UiRect::all(Val::Px(1.0)),
-                                                ..default()
-                                            },
-                                            BackgroundColor(COLOR_PANEL_CARD),
-                                            BorderColor(COLOR_ACCENT_GOLD),
-                                            BorderRadius::all(Val::Px(6.0)),
-                                        ))
-                                        .with_children(|pill| {
-                                            pill.spawn((
-                                                Text::new(flame_lbl),
-                                                TextFont {
-                                                    font_size: if is_mobile {
-                                                        FONT_SMALL - 1.0
-                                                    } else {
-                                                        FONT_SMALL
-                                                    },
-                                                    ..default()
-                                                },
-                                                TextColor(COLOR_ACCENT_GOLD),
-                                            ));
-                                        });
-                                }
-                                if ctx.city.energy < max_energy && !is_phone_landscape {
-                                    let can_drink = res.mead >= ctx.data.balance.mead_refill_cost;
-                                    let lbl = i18n.t_fmt(
-                                        "city.button.drink_mead",
-                                        &[
-                                            (
-                                                "energy",
-                                                ctx.data.balance.mead_refill_energy.to_string(),
-                                            ),
-                                            ("cost", ctx.data.balance.mead_refill_cost.to_string()),
-                                        ],
-                                    );
-                                    if is_mobile {
-                                        spawn_compact_top_button(
-                                            pills,
-                                            &lbl,
-                                            CityAction::DrinkMead,
-                                            if can_drink {
-                                                COLOR_ACCENT_GREEN
-                                            } else {
-                                                COLOR_BUTTON_DISABLED
-                                            },
-                                            COLOR_TEXT_PRIMARY,
-                                            can_drink,
-                                            compact_btn_h,
-                                        );
-                                    } else {
-                                        spawn_small_button(
-                                            pills,
-                                            &lbl,
-                                            CityAction::DrinkMead,
-                                            if can_drink {
-                                                COLOR_ACCENT_GREEN
-                                            } else {
-                                                COLOR_BUTTON_DISABLED
-                                            },
-                                            can_drink,
-                                        );
-                                    }
-                                }
-                            });
-
-                            // Right: Clean Burger/Drawer Controls (Portrait moves Modes/Clan/Menu to bottom nav bar)
-                            if !is_portrait || ready_harvests >= 2 {
-                                bar.spawn((
-                                    Node {
-                                        column_gap: Val::Px(if is_phone_landscape {
-                                            4.0
-                                        } else {
-                                            6.0
-                                        }),
-                                        row_gap: Val::Px(4.0),
-                                        flex_wrap: FlexWrap::Wrap,
-                                        align_items: AlignItems::Center,
-                                        padding: UiRect::axes(
-                                            Val::Px(if is_phone_landscape { 4.0 } else { 6.0 }),
-                                            Val::Px(if is_phone_landscape { 1.0 } else { 3.0 }),
-                                        ),
-                                        border: UiRect::all(Val::Px(1.0)),
-                                        ..default()
+                                        MIN_TOUCH_TARGET_PX
                                     },
-                                    BackgroundColor(COLOR_HUD_GROUP_BG),
-                                    BorderColor(Color::srgba(0.93, 0.74, 0.29, 0.28)),
-                                    BorderRadius::all(Val::Px(RADIUS_MD)),
-                                ))
-                                .with_children(|actions| {
-                                    if ready_harvests >= 2 {
-                                        let harvest_lbl = i18n.t_fmt(
-                                            "city.harvest.collect_all",
-                                            &[("count", ready_harvests.to_string())],
-                                        );
-                                        if is_mobile {
-                                            spawn_compact_top_button(
-                                                actions,
-                                                &harvest_lbl,
-                                                CityAction::CollectAllHarvests,
-                                                COLOR_ACCENT_GOLD,
-                                                COLOR_TEXT_DARK,
-                                                true,
-                                                compact_btn_h,
-                                            );
-                                        } else {
-                                            spawn_small_button_colored(
-                                                actions,
-                                                &harvest_lbl,
-                                                CityAction::CollectAllHarvests,
-                                                COLOR_ACCENT_GOLD,
-                                                COLOR_TEXT_DARK,
-                                                true,
-                                            );
-                                        }
-                                    }
-                                    if !is_portrait {
-                                        if has_unlocked_modes {
-                                            let modes_open = active_drawer == CityDrawer::Modes;
-                                            let modes_badge = usize::from(daily_ready);
-                                            let modes_lbl = badged_label(
-                                                i18n,
-                                                "city.drawer.modes.button",
-                                                modes_badge,
-                                            );
-                                            let bg = if modes_open {
-                                                COLOR_ACCENT_TEAL
-                                            } else if daily_ready {
-                                                COLOR_ACCENT_GOLD
-                                            } else {
-                                                COLOR_PANEL_CARD
-                                            };
-                                            let fg = if !modes_open && daily_ready {
-                                                COLOR_TEXT_DARK
-                                            } else {
-                                                COLOR_TEXT_PRIMARY
-                                            };
-                                            if is_phone_landscape {
-                                                spawn_compact_top_button(
-                                                    actions,
-                                                    &modes_lbl,
-                                                    CityAction::ToggleDrawer(CityDrawer::Modes),
-                                                    bg,
-                                                    fg,
-                                                    true,
-                                                    compact_btn_h,
-                                                );
-                                            } else {
-                                                spawn_small_button_with_opts(
-                                                    actions,
-                                                    &modes_lbl,
-                                                    CityAction::ToggleDrawer(CityDrawer::Modes),
-                                                    bg,
-                                                    fg,
-                                                    true,
-                                                    Some(i18n.t("city.tooltip.modes").to_string()),
-                                                    0.0,
-                                                );
-                                            }
-                                        }
-
-                                        let clan_open = active_drawer == CityDrawer::Clan;
-                                        let clan_lbl = badged_label(
-                                            i18n,
-                                            "city.drawer.clan.button",
-                                            clan_badge,
-                                        );
-                                        let clan_bg = if clan_open {
-                                            COLOR_ACCENT_TEAL
-                                        } else if clan_badge > 0 {
-                                            COLOR_ACCENT_GREEN
-                                        } else {
-                                            COLOR_PANEL_CARD
-                                        };
-                                        if is_phone_landscape {
-                                            spawn_compact_top_button(
-                                                actions,
-                                                &clan_lbl,
-                                                CityAction::ToggleDrawer(CityDrawer::Clan),
-                                                clan_bg,
-                                                COLOR_TEXT_PRIMARY,
-                                                true,
-                                                compact_btn_h,
-                                            );
-                                        } else {
-                                            spawn_small_button_with_opts(
-                                                actions,
-                                                &clan_lbl,
-                                                CityAction::ToggleDrawer(CityDrawer::Clan),
-                                                clan_bg,
-                                                COLOR_TEXT_PRIMARY,
-                                                true,
-                                                Some(i18n.t("city.tooltip.clan").to_string()),
-                                                0.0,
-                                            );
-                                        }
-
-                                        let menu_open = active_drawer == CityDrawer::Menu;
-                                        let menu_badge = usize::from(tribute_ready);
-                                        let menu_lbl =
-                                            badged_label(i18n, "city.button.menu", menu_badge);
-                                        let menu_bg = if menu_open {
-                                            COLOR_ACCENT_TEAL
-                                        } else if tribute_ready {
-                                            COLOR_ACCENT_GOLD
-                                        } else {
-                                            COLOR_PANEL_CARD
-                                        };
-                                        let menu_fg = if !menu_open && tribute_ready {
-                                            COLOR_TEXT_DARK
-                                        } else {
-                                            COLOR_TEXT_PRIMARY
-                                        };
-                                        if is_phone_landscape {
-                                            spawn_compact_top_button(
-                                                actions,
-                                                &menu_lbl,
-                                                CityAction::ToggleDrawer(CityDrawer::Menu),
-                                                menu_bg,
-                                                menu_fg,
-                                                true,
-                                                compact_btn_h,
-                                            );
-                                        } else {
-                                            spawn_small_button_with_opts(
-                                                actions,
-                                                &menu_lbl,
-                                                CityAction::ToggleDrawer(CityDrawer::Menu),
-                                                menu_bg,
-                                                menu_fg,
-                                                true,
-                                                Some(i18n.t("city.tooltip.menu").to_string()),
-                                                0.0,
-                                            );
-                                        }
-                                    }
-                                });
+                                );
+                            };
+                            // Portrait wraps the resources onto a second row below the rank.
+                            if is_portrait {
+                                settings(bar);
+                                spawn_top_resources(bar, ctx, vfx, hud_mode);
+                            } else {
+                                spawn_top_resources(bar, ctx, vfx, hud_mode);
+                                settings(bar);
                             }
                         });
 
@@ -1557,6 +1325,7 @@ fn spawn_city_tree(
                                     Node {
                                         align_self: AlignSelf::Center,
                                         justify_content: JustifyContent::Center,
+                                        max_width: Val::Vw(CITY_BANNER_MAX_WIDTH_VW),
                                         padding: UiRect::axes(Val::Px(14.0), Val::Px(6.0)),
                                         border: UiRect::all(Val::Px(1.5)),
                                         ..default()
@@ -1573,457 +1342,71 @@ fn spawn_city_tree(
                                             ..default()
                                         },
                                         TextColor(COLOR_TEXT_PRIMARY),
+                                        TextLayout::new_with_justify(JustifyText::Center),
+                                        Node {
+                                            flex_shrink: 1.0,
+                                            min_width: Val::Px(0.0),
+                                            ..default()
+                                        },
                                     ));
                                 });
                         }
                     }
 
-                    // 2b. Compact Left-Aligned Quick-Claim Strip (only when hub is clean)
-                    if ctx.active_modal == ActiveModal::None
+                    // 2b. Left strip: supplies, and the realm ascension when the hub is clean
+                    let ascend_ready = ctx.active_modal == ActiveModal::None
                         && !right_panel_open
                         && ctx.celebration_message.is_none()
                         && !(ctx.tutorial_step < 3 && !q1_active)
-                    {
-                        let mut quick_items: Vec<(String, Color, Color, CityAction)> = Vec::new();
-                        if tribute_ready && ctx.city.stats.total_victories >= 1 {
-                            quick_items.push((
-                                i18n.t("city.quick.tribute").to_string(),
-                                COLOR_ACCENT_GOLD,
-                                COLOR_TEXT_DARK,
-                                CityAction::ToggleModal(ActiveModal::LoginCalendar),
-                            ));
-                        }
-                        if claimable_cols > 0 {
-                            quick_items.push((
-                                i18n.t_fmt(
-                                    "city.quick.collections",
-                                    &[("count", claimable_cols.to_string())],
-                                ),
-                                COLOR_ACCENT_GREEN,
-                                COLOR_TEXT_ON_ACCENT,
-                                CityAction::ToggleModal(ActiveModal::Collections),
-                            ));
-                        }
-                        if claimable_bounties > 0 {
-                            quick_items.push((
-                                i18n.t_fmt(
-                                    "city.quick.bounties",
-                                    &[("count", claimable_bounties.to_string())],
-                                ),
-                                COLOR_ACCENT_GOLD,
-                                COLOR_TEXT_DARK,
-                                CityAction::ToggleModal(ActiveModal::Bounties),
-                            ));
-                        }
-                        if claimable_feats > 0 {
-                            quick_items.push((
-                                i18n.t_fmt(
-                                    "city.quick.feats",
-                                    &[("count", claimable_feats.to_string())],
-                                ),
-                                COLOR_ACCENT_TEAL,
-                                COLOR_TEXT_ON_ACCENT,
-                                CityAction::ToggleModal(ActiveModal::Achievements),
-                            ));
-                        }
-                        if ctx.city.is_wonder_unlocked(&ctx.data.buildings)
-                            && ctx
-                                .city
-                                .next_wonder_cost()
-                                .is_some_and(|c| ctx.city.resources.can_afford(&c))
-                        {
-                            quick_items.push((
-                                i18n.t("city.quick.wonder").to_string(),
-                                COLOR_ACCENT_GREEN,
-                                COLOR_TEXT_ON_ACCENT,
-                                CityAction::ToggleModal(ActiveModal::Wonder),
-                            ));
-                        }
-                        if ctx.city.can_ascend_realm(&ctx.data.buildings) {
-                            quick_items.push((
-                                i18n.t("city.quick.ascend").to_string(),
-                                COLOR_ACCENT_GOLD,
-                                COLOR_TEXT_DARK,
-                                CityAction::ToggleModal(ActiveModal::Ascension),
-                            ));
-                        }
-                        if !quick_items.is_empty() {
-                            top_col
-                                .spawn((
-                                    FocusPolicy::Block,
-                                    Interaction::default(),
-                                    Node {
-                                        align_self: AlignSelf::FlexStart,
-                                        flex_wrap: FlexWrap::Wrap,
-                                        column_gap: Val::Px(6.0),
-                                        row_gap: Val::Px(4.0),
-                                        max_width: if is_mobile {
-                                            Val::Percent(94.0)
-                                        } else {
-                                            Val::Percent(100.0)
-                                        },
-                                        ..default()
-                                    },
-                                ))
-                                .with_children(|qrow| {
-                                    if is_mobile && quick_items.len() > 1 {
-                                        let has_clan_ready =
-                                            claimable_cols + claimable_bounties + claimable_feats
-                                                > 0;
-                                        let summary_act = if has_clan_ready {
-                                            CityAction::ToggleDrawer(CityDrawer::Clan)
-                                        } else {
-                                            quick_items[0].3.clone()
-                                        };
-                                        let summary_lbl = i18n.t_fmt(
-                                            "city.quick.rewards_summary",
-                                            &[("count", quick_items.len().to_string())],
-                                        );
-                                        spawn_small_button_colored(
-                                            qrow,
-                                            &summary_lbl,
-                                            summary_act,
-                                            COLOR_ACCENT_GOLD,
-                                            COLOR_TEXT_DARK,
-                                            true,
-                                        );
+                        && ctx.city.can_ascend_realm(&ctx.data.buildings);
+                    let supplies =
+                        is_portrait && (ready_harvests >= 2 || ctx.city.energy < max_energy);
+                    if supplies || ascend_ready {
+                        top_col
+                            .spawn((
+                                FocusPolicy::Block,
+                                Interaction::default(),
+                                Node {
+                                    align_self: AlignSelf::FlexStart,
+                                    flex_wrap: FlexWrap::Wrap,
+                                    column_gap: Val::Px(6.0),
+                                    row_gap: Val::Px(4.0),
+                                    max_width: if is_mobile && !is_portrait {
+                                        Val::Percent(94.0)
                                     } else {
-                                        for (lbl, bg, fg, act) in quick_items {
-                                            spawn_small_button_colored(
-                                                qrow, &lbl, act, bg, fg, true,
-                                            );
-                                        }
-                                    }
-                                });
-                        }
+                                        Val::Percent(100.0)
+                                    },
+                                    ..default()
+                                },
+                            ))
+                            .with_children(|qrow| {
+                                if supplies {
+                                    spawn_supply_buttons(qrow, ctx, ready_harvests, hud_mode);
+                                }
+                                if ascend_ready {
+                                    spawn_small_button_colored(
+                                        qrow,
+                                        i18n.t("city.quick.ascend"),
+                                        CityAction::ToggleModal(ActiveModal::Ascension),
+                                        COLOR_ACCENT_GOLD,
+                                        COLOR_TEXT_DARK,
+                                        true,
+                                    );
+                                }
+                            });
                     }
                 });
 
-            // 3. Compact Floating Bottom-Left Saga Quest Card
+            // 3. Next goal card
             if !(is_mobile && right_panel_open) {
-                let quest_node = if is_portrait {
-                    Node {
-                        position_type: PositionType::Absolute,
-                        left: Val::Px(6.0 + safe.left),
-                        right: Val::Px(6.0 + safe.right),
-                        bottom: Val::Px(PORTRAIT_BOTTOM_NAV_HEIGHT_PX + 10.0 + safe.bottom),
-                        justify_content: JustifyContent::SpaceBetween,
-                        align_items: AlignItems::Center,
-                        padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
-                        column_gap: Val::Px(8.0),
-                        border: UiRect::all(Val::Px(1.5)),
-                        ..default()
-                    }
-                } else if is_phone_landscape {
-                    Node {
-                        position_type: PositionType::Absolute,
-                        left: Val::Px(6.0 + safe.left),
-                        bottom: Val::Px(6.0 + safe.bottom),
-                        max_width: Val::Px(340.0),
-                        justify_content: JustifyContent::SpaceBetween,
-                        align_items: AlignItems::Center,
-                        padding: UiRect::axes(Val::Px(7.0), Val::Px(4.0)),
-                        column_gap: Val::Px(6.0),
-                        border: UiRect::all(Val::Px(1.5)),
-                        ..default()
-                    }
-                } else {
-                    Node {
-                        position_type: PositionType::Absolute,
-                        left: Val::Px(14.0 + safe.left),
-                        bottom: Val::Px(14.0 + safe.bottom),
-                        max_width: Val::Px(460.0),
-                        justify_content: JustifyContent::SpaceBetween,
-                        align_items: AlignItems::Center,
-                        padding: UiRect::axes(Val::Px(10.0), Val::Px(7.0)),
-                        column_gap: Val::Px(10.0),
-                        border: UiRect::all(Val::Px(1.5)),
-                        ..default()
-                    }
-                };
-                viewport
-                    .spawn((
-                        FocusPolicy::Block,
-                        Interaction::default(),
-                        quest_node,
-                        BackgroundColor(Color::srgba(0.06, 0.09, 0.14, 0.90)),
-                        BorderColor(COLOR_ACCENT_GOLD),
-                        BorderRadius::all(Val::Px(10.0)),
-                        panel_shadow(),
-                        ZIndex(28),
-                    ))
-                    .with_children(|qbar| {
-                        if let Some(quest) = ctx.city.active_quest(&ctx.data.quests) {
-                            let ready = ctx.city.is_quest_ready(quest);
-                            qbar.spawn(Node {
-                                align_items: AlignItems::Center,
-                                column_gap: Val::Px(8.0),
-                                flex_shrink: 1.0,
-                                ..default()
-                            })
-                            .with_children(|left| {
-                                if !is_mobile {
-                                    if let Some(portrait) = fjord_art.portrait(&quest.speaker) {
-                                        left.spawn((
-                                            ImageNode::new(portrait),
-                                            Node {
-                                                width: Val::Px(38.0),
-                                                height: Val::Px(38.0),
-                                                flex_shrink: 0.0,
-                                                border: UiRect::all(Val::Px(1.5)),
-                                                ..default()
-                                            },
-                                            BorderColor(COLOR_ACCENT_GOLD),
-                                            BorderRadius::all(Val::Px(6.0)),
-                                        ));
-                                    }
-                                }
-                                left.spawn(Node {
-                                    flex_direction: FlexDirection::Column,
-                                    row_gap: Val::Px(1.0),
-                                    flex_shrink: 1.0,
-                                    ..default()
-                                })
-                                .with_children(|info| {
-                                    info.spawn((
-                                        Text::new(i18n.t_fmt(
-                                            "city.panel.quests.banner",
-                                            &[
-                                                (
-                                                    "title",
-                                                    i18n.t("city.panel.quests.title").to_string(),
-                                                ),
-                                                ("quest", i18n.t(&quest.title_key).to_string()),
-                                            ],
-                                        )),
-                                        TextFont {
-                                            font_size: FONT_SMALL,
-                                            ..default()
-                                        },
-                                        TextColor(COLOR_ACCENT_GOLD),
-                                    ));
-                                    info.spawn((
-                                        Text::new(i18n.t(&quest.desc_key)),
-                                        TextFont {
-                                            font_size: FONT_SMALL - 1.0,
-                                            ..default()
-                                        },
-                                        TextColor(COLOR_TEXT_PRIMARY),
-                                    ));
-                                    let (q_cur, q_target) = ctx.city.quest_progress(quest);
-                                    let q_pct = ((q_cur as f32 / q_target.max(1) as f32) * 100.0)
-                                        .clamp(0.0, 100.0);
-                                    info.spawn(Node {
-                                        flex_direction: FlexDirection::Row,
-                                        align_items: AlignItems::Center,
-                                        column_gap: Val::Px(6.0),
-                                        margin: UiRect::top(Val::Px(2.0)),
-                                        width: Val::Percent(100.0),
-                                        ..default()
-                                    })
-                                    .with_children(|prow| {
-                                        prow.spawn((
-                                            Node {
-                                                flex_grow: 1.0,
-                                                min_width: Val::Px(110.0),
-                                                height: Val::Px(5.0),
-                                                overflow: Overflow::clip(),
-                                                ..default()
-                                            },
-                                            BackgroundColor(COLOR_PANEL_DARK),
-                                            BorderRadius::all(Val::Px(3.0)),
-                                        ))
-                                        .with_children(
-                                            |track| {
-                                                track.spawn((
-                                                    Node {
-                                                        width: Val::Percent(q_pct),
-                                                        height: Val::Percent(100.0),
-                                                        ..default()
-                                                    },
-                                                    BackgroundColor(if ready {
-                                                        COLOR_ACCENT_GREEN
-                                                    } else {
-                                                        COLOR_ACCENT_TEAL
-                                                    }),
-                                                ));
-                                            },
-                                        );
-                                        prow.spawn((
-                                            Text::new(i18n.t_fmt(
-                                                "city.panel.quests.progress",
-                                                &[
-                                                    ("cur", q_cur.to_string()),
-                                                    ("target", q_target.to_string()),
-                                                ],
-                                            )),
-                                            TextFont {
-                                                font_size: FONT_SMALL - 1.5,
-                                                ..default()
-                                            },
-                                            TextColor(if ready {
-                                                COLOR_ACCENT_GOLD
-                                            } else {
-                                                COLOR_TEXT_MUTED
-                                            }),
-                                        ));
-                                    });
-                                });
-                            });
-
-                            if ready {
-                                spawn_small_button(
-                                    qbar,
-                                    i18n.t("city.panel.quests.complete"),
-                                    CityAction::ClaimQuest(quest.id.clone()),
-                                    COLOR_ACCENT_GREEN,
-                                    true,
-                                );
-                            } else {
-                                spawn_small_button(
-                                    qbar,
-                                    i18n.t("city.panel.quests.go"),
-                                    CityAction::FocusActiveQuest,
-                                    COLOR_ACCENT_TEAL,
-                                    true,
-                                );
-                            }
-                        } else {
-                            let decree = &ctx.city.endless_decree;
-                            let d_target = decree.target();
-                            let d_cur = decree.progress.min(d_target);
-                            let d_ready = decree.is_ready();
-                            let d_pct =
-                                ((d_cur as f32 / d_target.max(1) as f32) * 100.0).clamp(0.0, 100.0);
-                            qbar.spawn(Node {
-                                align_items: AlignItems::Center,
-                                column_gap: Val::Px(8.0),
-                                flex_shrink: 1.0,
-                                ..default()
-                            })
-                            .with_children(|left| {
-                                if !is_mobile {
-                                    if let Some(portrait) = fjord_art.portrait("odin") {
-                                        left.spawn((
-                                            ImageNode::new(portrait),
-                                            Node {
-                                                width: Val::Px(38.0),
-                                                height: Val::Px(38.0),
-                                                flex_shrink: 0.0,
-                                                border: UiRect::all(Val::Px(1.5)),
-                                                ..default()
-                                            },
-                                            BorderColor(COLOR_ACCENT_GOLD),
-                                            BorderRadius::all(Val::Px(6.0)),
-                                        ));
-                                    }
-                                }
-                                left.spawn(Node {
-                                    flex_direction: FlexDirection::Column,
-                                    row_gap: Val::Px(1.0),
-                                    flex_shrink: 1.0,
-                                    ..default()
-                                })
-                                .with_children(|info| {
-                                    info.spawn((
-                                        Text::new(i18n.t_fmt(
-                                            "city.decree.banner",
-                                            &[("num", decree.decree_number().to_string())],
-                                        )),
-                                        TextFont {
-                                            font_size: FONT_SMALL,
-                                            ..default()
-                                        },
-                                        TextColor(COLOR_ACCENT_GOLD),
-                                    ));
-                                    info.spawn((
-                                        Text::new(i18n.t_fmt(
-                                            decree.kind().desc_key(),
-                                            &[("target", d_target.to_string())],
-                                        )),
-                                        TextFont {
-                                            font_size: FONT_SMALL - 1.0,
-                                            ..default()
-                                        },
-                                        TextColor(COLOR_TEXT_PRIMARY),
-                                    ));
-                                    info.spawn(Node {
-                                        flex_direction: FlexDirection::Row,
-                                        align_items: AlignItems::Center,
-                                        column_gap: Val::Px(6.0),
-                                        margin: UiRect::top(Val::Px(2.0)),
-                                        width: Val::Percent(100.0),
-                                        ..default()
-                                    })
-                                    .with_children(|prow| {
-                                        prow.spawn((
-                                            Node {
-                                                flex_grow: 1.0,
-                                                min_width: Val::Px(110.0),
-                                                height: Val::Px(5.0),
-                                                overflow: Overflow::clip(),
-                                                ..default()
-                                            },
-                                            BackgroundColor(COLOR_PANEL_DARK),
-                                            BorderRadius::all(Val::Px(3.0)),
-                                        ))
-                                        .with_children(
-                                            |track| {
-                                                track.spawn((
-                                                    Node {
-                                                        width: Val::Percent(d_pct),
-                                                        height: Val::Percent(100.0),
-                                                        ..default()
-                                                    },
-                                                    BackgroundColor(if d_ready {
-                                                        COLOR_ACCENT_GREEN
-                                                    } else {
-                                                        COLOR_ACCENT_TEAL
-                                                    }),
-                                                ));
-                                            },
-                                        );
-                                        prow.spawn((
-                                            Text::new(i18n.t_fmt(
-                                                "city.panel.quests.progress",
-                                                &[
-                                                    ("cur", d_cur.to_string()),
-                                                    ("target", d_target.to_string()),
-                                                ],
-                                            )),
-                                            TextFont {
-                                                font_size: FONT_SMALL - 1.5,
-                                                ..default()
-                                            },
-                                            TextColor(if d_ready {
-                                                COLOR_ACCENT_GOLD
-                                            } else {
-                                                COLOR_TEXT_MUTED
-                                            }),
-                                        ));
-                                    });
-                                });
-                            });
-
-                            if d_ready {
-                                spawn_small_button(
-                                    qbar,
-                                    i18n.t("city.panel.quests.complete"),
-                                    CityAction::ClaimEndlessDecree,
-                                    COLOR_ACCENT_GREEN,
-                                    true,
-                                );
-                            } else {
-                                spawn_small_button(
-                                    qbar,
-                                    i18n.t("city.panel.quests.go"),
-                                    CityAction::FocusActiveQuest,
-                                    COLOR_ACCENT_TEAL,
-                                    true,
-                                );
-                            }
-                        }
-                    });
+                goal_card::spawn_goal_card(
+                    viewport,
+                    ctx,
+                    fjord_art,
+                    hud_mode,
+                    safe,
+                    (win_w, win_h),
+                );
             }
 
             // 4. Unified Slide-Out Drawer (Modes / Clan / Burger Menu / Building Inspector)
@@ -2067,7 +1450,7 @@ fn spawn_city_tree(
                         position_type: PositionType::Absolute,
                         top: Val::Px(48.0 + safe.top),
                         bottom: Val::Px(6.0 + safe.bottom),
-                        right: Val::Px(6.0 + safe.right),
+                        right: Val::Px(PHONE_DOCK_WIDTH_PX + 12.0 + safe.right),
                         width: Val::Px(340.0),
                         max_width: Val::Percent(62.0),
                         min_height: Val::Px(0.0),
@@ -2082,7 +1465,7 @@ fn spawn_city_tree(
                     Node {
                         position_type: PositionType::Absolute,
                         top: Val::Px(82.0 + safe.top),
-                        bottom: Val::Px(14.0 + safe.bottom),
+                        bottom: Val::Px(14.0 + DESKTOP_DOCK_RESERVE_PX + safe.bottom),
                         right: Val::Px(14.0 + safe.right),
                         width: Val::Px(390.0),
                         max_width: Val::Percent(92.0),
@@ -2149,6 +1532,19 @@ fn spawn_city_tree(
                             }
                         }
                     });
+            }
+
+            // 4a. Landscape action dock (portrait has its bottom navigation instead).
+            if !is_portrait {
+                spawn_action_dock(
+                    viewport,
+                    ctx,
+                    hud_mode,
+                    safe,
+                    active_drawer,
+                    ready_harvests,
+                    (win_w, win_h),
+                );
             }
 
             // 4b. Portrait Thumb-Zone Bottom Navigation Bar OR Desktop Hover Tooltip Bar
@@ -2391,643 +1787,402 @@ fn spawn_city_tree(
         });
 }
 
-fn spawn_wonder_map_pin(
-    map: &mut ChildBuilder,
+/// Player rank and Clan Glory, the left end of the top bar.
+fn spawn_rank_block(
+    bar: &mut ChildBuilder,
     ctx: &GameContext,
-    vfx: &VfxTextures,
-    is_portrait: bool,
-    is_mobile: bool,
-    canvas_w: f32,
-    canvas_h: f32,
+    fjord_art: &FjordTextures,
+    one_line: bool,
 ) {
     let i18n = &ctx.data.i18n;
-    let stage = ctx.city.wonder_stage;
-    let affordable = ctx
-        .city
-        .next_wonder_cost()
-        .is_some_and(|c| ctx.city.resources.can_afford(&c));
-    let tier_scale = 1.0 + (f32::from(stage) / f32::from(wyrdstone_core::WONDER_MAX_STAGE)) * 0.20;
-    let pin_data = MapBuildingPin {
-        map_x_pct: WONDER_MAP_X_PCT,
-        map_y_pct: WONDER_MAP_Y_PCT,
-        tier_scale,
-    };
-    let (init_left, init_top, pin_w, sprite_w, sprite_h) =
-        compute_pin_layout(&pin_data, canvas_w, canvas_h, is_portrait);
+    bar.spawn(Node {
+        flex_direction: FlexDirection::Column,
+        align_items: AlignItems::FlexStart,
+        flex_shrink: 1.0,
+        min_width: Val::Px(0.0),
+        overflow: Overflow::clip(),
+        ..default()
+    })
+    .with_children(|col| {
+        col.spawn((
+            Text::new(rank_label(ctx)),
+            display_font(fjord_art, if one_line { FONT_SMALL } else { FONT_BODY }),
+            TextColor(COLOR_ACCENT_GOLD),
+        ));
+        if !one_line {
+            col.spawn((
+                Text::new(i18n.t_fmt(
+                    "city.header.mastery",
+                    &[("glory", ctx.city.glory.to_string())],
+                )),
+                TextFont {
+                    font_size: FONT_SMALL,
+                    ..default()
+                },
+                TextColor(COLOR_TEXT_MUTED),
+            ));
+        }
+    });
+}
 
-    let border_col = if affordable {
-        COLOR_ACCENT_GREEN
-    } else if stage >= wyrdstone_core::WONDER_MAX_STAGE {
-        COLOR_ACCENT_GOLD
-    } else {
-        COLOR_ACCENT_TEAL
-    };
-    let aura_alpha = (0.18 + f32::from(stage) * 0.032).clamp(0.18, 0.50);
-    let stage_lbl = if stage >= wyrdstone_core::WONDER_MAX_STAGE {
+/// Clan rank name, with the legend level once earned.
+pub(super) fn rank_label(ctx: &GameContext) -> String {
+    let i18n = &ctx.data.i18n;
+    let rank = ctx.city.clan_rank_with_balance(&ctx.data.balance);
+    let legend = ctx.city.legend_level(&ctx.data.balance);
+    if legend > 0 {
         i18n.t_fmt(
-            "city.wonder.maxed_badge",
-            &[("max", wyrdstone_core::WONDER_MAX_STAGE.to_string())],
-        )
-    } else {
-        i18n.t_fmt(
-            "city.wonder.stage_badge",
+            "city.header.legend_rank",
             &[
-                ("stage", stage.to_string()),
-                ("max", wyrdstone_core::WONDER_MAX_STAGE.to_string()),
+                ("rank", i18n.t(rank.i18n_key()).to_string()),
+                ("level", legend.to_string()),
             ],
         )
+    } else {
+        i18n.t(rank.i18n_key()).to_string()
+    }
+}
+
+/// Resource and Endurance pills: icons with compact amounts, full wording in the tooltips.
+fn spawn_top_resources(
+    bar: &mut ChildBuilder,
+    ctx: &GameContext,
+    vfx: &VfxTextures,
+    hud_mode: HudLayoutMode,
+) {
+    let i18n = &ctx.data.i18n;
+    let res = ctx.city.resources;
+    let is_mobile = hud_mode.is_mobile();
+    let pill_h = if hud_mode.is_portrait() {
+        36.0
+    } else if is_mobile {
+        32.0
+    } else {
+        MIN_TOUCH_TARGET_PX
     };
-    let tip = i18n.t_fmt(
-        "city.wonder.tooltip",
-        &[
-            ("stage", stage.to_string()),
-            ("max", wyrdstone_core::WONDER_MAX_STAGE.to_string()),
-        ],
-    );
-
-    map.spawn((
-        pin_data,
-        Button,
-        CityAction::ToggleModal(ActiveModal::Wonder),
-        CityTooltipTarget(tip),
-        Node {
-            position_type: PositionType::Absolute,
-            left: Val::Px(init_left),
-            top: Val::Px(init_top),
-            width: Val::Px(pin_w),
-            flex_direction: FlexDirection::Column,
-            align_items: AlignItems::Center,
-            row_gap: Val::Px(2.0),
-            ..default()
+    bar.spawn(Node {
+        column_gap: Val::Px(if is_mobile { 4.0 } else { 6.0 }),
+        align_items: AlignItems::Center,
+        justify_content: JustifyContent::Center,
+        width: if hud_mode.is_portrait() {
+            Val::Percent(100.0)
+        } else {
+            Val::Auto
         },
-        BackgroundColor(Color::NONE),
-    ))
-    .with_children(|pin| {
-        pin.spawn((
-            MapBuildingStage { tier_scale },
-            Node {
-                width: Val::Px(sprite_w),
-                height: Val::Px(sprite_h),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                ..default()
-            },
-        ))
-        .with_children(|stage_box| {
-            stage_box.spawn((
-                ImageNode::new(vfx.soft_orb.clone())
-                    .with_color(Color::srgba(0.28, 0.90, 0.62, aura_alpha)),
-                Node {
-                    position_type: PositionType::Absolute,
-                    width: Val::Percent(122.0),
-                    height: Val::Percent(122.0),
-                    ..default()
-                },
-                PickingBehavior::IGNORE,
-            ));
-            stage_box.spawn((
-                ImageNode::new(vfx.yggdrasil_wonder.clone()),
-                Node {
-                    width: Val::Percent(100.0),
-                    height: Val::Percent(100.0),
-                    ..default()
-                },
-            ));
-        });
-
-        let mut plate_cmd = pin.spawn((
-            Node {
-                width: Val::Percent(100.0),
-                flex_direction: FlexDirection::Column,
-                align_items: AlignItems::Center,
-                padding: UiRect::axes(Val::Px(6.0), Val::Px(3.0)),
-                row_gap: Val::Px(2.0),
-                border: UiRect::all(Val::Px(if affordable { 2.0 } else { 1.5 })),
-                ..default()
-            },
-            BackgroundColor(Color::srgba(0.05, 0.11, 0.10, 0.94)),
-            BorderColor(border_col),
-            BorderRadius::all(Val::Px(8.0)),
-            gold_glow_shadow(),
-        ));
-        if affordable {
-            plate_cmd.insert(QuestBeaconPin);
+        ..default()
+    })
+    .with_children(|pills| {
+        use wyrdstone_core::ResourceKind;
+        for (icon, amount, color, label, tooltip, kind) in [
+            (
+                &vfx.icon_wood,
+                res.wood,
+                COLOR_RES_WOOD,
+                "resources.label.wood",
+                "city.tooltip.wood",
+                ResourceKind::Wood,
+            ),
+            (
+                &vfx.icon_stone,
+                res.stone,
+                COLOR_RES_STONE,
+                "resources.label.stone",
+                "city.tooltip.stone",
+                ResourceKind::Stone,
+            ),
+            (
+                &vfx.icon_gold,
+                res.gold,
+                COLOR_ACCENT_GOLD,
+                "resources.label.gold",
+                "city.tooltip.gold",
+                ResourceKind::Gold,
+            ),
+            (
+                &vfx.icon_mead,
+                res.mead,
+                COLOR_RES_MEAD,
+                "resources.label.mead",
+                "city.tooltip.mead",
+                ResourceKind::Mead,
+            ),
+        ] {
+            let tip = format!(
+                "{}{}{}",
+                resource_pill_text(i18n, label, amount),
+                i18n.t("ui.separator.pipe"),
+                i18n.t(tooltip)
+            );
+            spawn_resource_pill_with_icon_tip(
+                pills,
+                icon.clone(),
+                &compact_number(i18n, amount),
+                color,
+                Some(tip),
+                Some(CityAction::FocusResourceSource(kind)),
+                is_mobile,
+                pill_h,
+            );
         }
-        plate_cmd.with_children(|plate| {
-            let plate_font = if is_mobile {
-                FONT_SMALL - 1.5
-            } else {
-                FONT_SMALL
-            };
-            plate.spawn((
-                Text::new(i18n.t("city.wonder.name")),
-                TextFont {
-                    font_size: plate_font,
+        let energy_tip = format!(
+            "{}{}{}",
+            format_energy_label(ctx, false),
+            i18n.t("ui.separator.pipe"),
+            i18n.t("city.tooltip.energy")
+        );
+        pills
+            .spawn((
+                Interaction::None,
+                CityTooltipTarget(energy_tip),
+                Node {
+                    min_height: Val::Px(pill_h),
+                    padding: UiRect::axes(Val::Px(6.0), Val::Px(2.0)),
+                    column_gap: Val::Px(4.0),
+                    align_items: AlignItems::Center,
+                    border: UiRect::all(Val::Px(1.0)),
                     ..default()
                 },
-                TextColor(COLOR_ACCENT_GOLD),
-                TextLayout::new_with_justify(JustifyText::Center),
-            ));
-            plate.spawn((
-                Text::new(stage_lbl),
-                TextFont {
-                    font_size: (plate_font - 1.5).max(10.0),
-                    ..default()
-                },
-                TextColor(if affordable {
-                    COLOR_ACCENT_GREEN_TEXT
-                } else {
-                    COLOR_TEXT_PRIMARY
-                }),
-                TextLayout::new_with_justify(JustifyText::Center),
-            ));
-        });
+                BackgroundColor(COLOR_PANEL_CARD),
+                BorderColor(COLOR_PANEL_BORDER),
+                BorderRadius::all(Val::Px(RADIUS_SM)),
+            ))
+            .with_children(|pill| {
+                pill.spawn((
+                    ImageNode::new(vfx.icon_energy.clone()),
+                    Node {
+                        width: Val::Px(14.0),
+                        height: Val::Px(14.0),
+                        ..default()
+                    },
+                ));
+                pill.spawn((
+                    CityEnergyText,
+                    Text::new(format_energy_label(ctx, true)),
+                    TextFont {
+                        font_size: if is_mobile {
+                            FONT_SMALL - 1.0
+                        } else {
+                            FONT_SMALL
+                        },
+                        ..default()
+                    },
+                    TextColor(COLOR_RES_ENERGY),
+                ));
+            });
     });
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_map_building_pin(
-    map: &mut ChildBuilder,
-    b: &BuildingDef,
+fn spawn_hub_button(
+    parent: &mut ChildBuilder,
+    hud_mode: HudLayoutMode,
+    label: &str,
+    action: CityAction,
+    bg: Color,
+    fg: Color,
+    enabled: bool,
+    tooltip: Option<&str>,
+) {
+    if hud_mode.is_mobile() {
+        spawn_compact_top_button(parent, label, action, bg, fg, enabled, MIN_TOUCH_TARGET_PX);
+    } else {
+        spawn_small_button_with_opts(
+            parent,
+            label,
+            action,
+            bg,
+            fg,
+            enabled,
+            tooltip.map(str::to_string),
+            0.0,
+        );
+    }
+}
+
+/// "Harvest all" and the mead refill, shown only while they have something to do.
+fn spawn_supply_buttons(
+    parent: &mut ChildBuilder,
     ctx: &GameContext,
-    fjord_art: &FjordTextures,
-    vfx: &VfxTextures,
-    is_quest_target: bool,
-    is_just_built: bool,
-    is_portrait: bool,
-    is_mobile: bool,
-    canvas_w: f32,
-    canvas_h: f32,
-    now_secs: u64,
+    ready_harvests: usize,
+    hud_mode: HudLayoutMode,
 ) {
     let i18n = &ctx.data.i18n;
-    let tier = ctx.city.building_tier(&b.id);
-    let unlocked = ctx.city.is_building_unlocked(b);
-    let selected = ctx.selected_building_id == b.id;
-    let harvest_ready = ctx
-        .city
-        .is_harvest_ready(&b.id, now_secs, &ctx.data.balance);
-    let can_upgrade = unlocked
-        && ctx
-            .city
-            .next_upgrade_cost(b)
-            .map(|c| ctx.city.resources.can_afford(&c))
-            .unwrap_or(false);
-
-    let border_col = if selected {
-        COLOR_ACCENT_GOLD
-    } else if harvest_ready {
-        COLOR_ACCENT_GOLD_HOVER
-    } else if can_upgrade {
-        COLOR_ACCENT_GREEN
-    } else if !unlocked {
-        COLOR_BUTTON_DISABLED
-    } else {
-        COLOR_PANEL_BORDER
-    };
-
-    let img_tint = if !unlocked {
-        Color::srgba(0.38, 0.42, 0.50, 0.85)
-    } else if tier == 0 {
-        Color::srgba(0.62, 0.70, 0.80, 0.95)
-    } else {
-        Color::WHITE
-    };
-
-    let tier_scale = match tier {
-        0 => 0.56,
-        1 => 0.88,
-        2 => 1.04,
-        _ => 1.20,
-    };
-    let pin_data = MapBuildingPin {
-        map_x_pct: b.map_x_pct,
-        map_y_pct: b.map_y_pct,
-        tier_scale,
-    };
-    let (init_left, init_top, pin_w, sprite_w, sprite_h) =
-        compute_pin_layout(&pin_data, canvas_w, canvas_h, is_portrait);
-
-    let nameplate_shadow = if selected || harvest_ready || is_quest_target || tier >= 3 {
-        gold_glow_shadow()
-    } else {
-        button_shadow()
-    };
-    let ground_glow_color = if selected || harvest_ready || is_quest_target || is_just_built {
-        Color::srgba(0.98, 0.82, 0.30, 0.68)
-    } else if tier >= 3 {
-        Color::srgba(0.98, 0.78, 0.28, 0.48)
-    } else if tier >= 2 {
-        Color::srgba(0.95, 0.70, 0.26, 0.32)
-    } else if tier == 1 {
-        Color::srgba(0.95, 0.68, 0.24, 0.18)
-    } else {
-        Color::srgba(0.02, 0.04, 0.08, 0.72)
-    };
-
-    let bname = i18n.t(&b.name_key).to_string();
-    let pin_tooltip = if !unlocked {
-        i18n.t_fmt("city.tooltip.building_locked", &[("name", bname)])
-    } else if tier == 0 {
-        i18n.t_fmt("city.tooltip.building_ruined", &[("name", bname)])
-    } else {
-        i18n.t_fmt(
-            "city.tooltip.building",
+    if ready_harvests >= 2 {
+        let label = i18n.t_fmt(
+            "city.harvest.collect_all",
+            &[("count", ready_harvests.to_string())],
+        );
+        spawn_hub_button(
+            parent,
+            hud_mode,
+            &label,
+            CityAction::CollectAllHarvests,
+            COLOR_ACCENT_GOLD,
+            COLOR_TEXT_DARK,
+            true,
+            None,
+        );
+    }
+    if ctx.city.energy < ctx.city.max_energy(&ctx.data.balance) {
+        let can_drink = ctx.city.resources.mead >= ctx.data.balance.mead_refill_cost;
+        let label = i18n.t_fmt(
+            "city.button.drink_mead",
             &[
-                ("name", bname),
-                ("tier", tier.to_string()),
-                ("bonus", format_building_bonus(i18n, b, &ctx.data.balance)),
+                ("energy", ctx.data.balance.mead_refill_energy.to_string()),
+                ("cost", ctx.data.balance.mead_refill_cost.to_string()),
             ],
-        )
+        );
+        spawn_hub_button(
+            parent,
+            hud_mode,
+            &label,
+            CityAction::DrinkMead,
+            if can_drink {
+                COLOR_ACCENT_GREEN
+            } else {
+                COLOR_BUTTON_DISABLED
+            },
+            COLOR_TEXT_PRIMARY,
+            can_drink,
+            None,
+        );
+    }
+}
+
+/// Bottom-right tray in landscape; a column beside the map on phones.
+fn spawn_action_dock(
+    viewport: &mut ChildBuilder,
+    ctx: &GameContext,
+    hud_mode: HudLayoutMode,
+    safe: SafeAreaInsets,
+    active_drawer: CityDrawer,
+    ready_harvests: usize,
+    window: (f32, f32),
+) {
+    let i18n = &ctx.data.i18n;
+    let phone = hud_mode.is_phone_landscape();
+    let (edge, edge_bottom) = if phone {
+        (PHONE_DOCK_EDGE_PX, PHONE_DOCK_EDGE_PX)
+    } else {
+        (DESKTOP_DOCK_EDGE_PX, DESKTOP_DOCK_BOTTOM_PX)
     };
-
-    map.spawn((
-        pin_data,
-        Button,
-        CityAction::SelectBuilding(b.id.clone()),
-        CityTooltipTarget(pin_tooltip),
-        Node {
-            position_type: PositionType::Absolute,
-            left: Val::Px(init_left),
-            top: Val::Px(init_top),
-            width: Val::Px(pin_w),
-            flex_direction: FlexDirection::Column,
-            align_items: AlignItems::Center,
-            row_gap: Val::Px(2.0),
-            ..default()
-        },
-        BackgroundColor(Color::NONE),
-    ))
-    .with_children(|pin| {
-        // Cutout isometric building (or mossy stone ruin at Tier 0) standing directly on the Fjord terrain.
-        pin.spawn((
-            MapBuildingStage { tier_scale },
-            Node {
-                width: Val::Px(sprite_w),
-                height: Val::Px(sprite_h),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::FlexEnd,
-                ..default()
-            },
+    let max_width = if phone {
+        Val::Auto
+    } else {
+        Val::Px(desktop_dock_max_px(
+            window.0,
+            window.1,
+            i18n,
+            &ctx.data.balance,
         ))
-        .with_children(|stage| {
-            // Soft elliptical ground contact shadow or golden selection/tier halo at the building base.
-            stage.spawn((
-                ImageNode::new(vfx.soft_orb.clone()).with_color(ground_glow_color),
-                Node {
-                    position_type: PositionType::Absolute,
-                    bottom: Val::Px(-4.0),
-                    width: Val::Percent(106.0),
-                    height: Val::Percent(42.0),
-                    ..default()
-                },
-                PickingBehavior::IGNORE,
-            ));
+    };
+    let daily_ready = ctx.city.is_mode_unlocked(PlayMode::DailyTrial)
+        && ctx.city.is_daily_available(today_day_index());
+    let clan_badge = ctx.city.claimable_achievement_count(
+        &ctx.data.achievements,
+        &ctx.data.buildings,
+        ctx.data.bosses.len(),
+    ) + ctx.city.claimable_collection_count(&ctx.data.collections)
+        + ctx.city.claimable_bounties_and_pass_count();
+    let tribute_ready = ctx.city.is_login_tribute_available(today_day_index());
 
-            // Warm radiant sanctuary aura behind Tier 2-3 rebuilt buildings so upgrades stand out.
-            if tier >= 2 {
-                let aura_alpha = if tier >= 3 { 0.34 } else { 0.18 };
-                stage.spawn((
-                    ImageNode::new(vfx.soft_orb.clone())
-                        .with_color(Color::srgba(1.0, 0.80, 0.30, aura_alpha)),
-                    Node {
-                        position_type: PositionType::Absolute,
-                        width: Val::Percent(118.0),
-                        height: Val::Percent(105.0),
-                        ..default()
-                    },
-                    PickingBehavior::IGNORE,
-                ));
-            }
-
-            if is_just_built {
-                stage.spawn((
-                    BuildingBuildRing {
-                        elapsed: 0.0,
-                        duration: 1.05,
-                    },
-                    ImageNode::new(vfx.shockwave_ring.clone())
-                        .with_color(Color::srgba(1.0, 0.86, 0.34, 0.98)),
-                    Node {
-                        position_type: PositionType::Absolute,
-                        width: Val::Percent(155.0),
-                        height: Val::Percent(155.0),
-                        ..default()
-                    },
-                    Transform::from_scale(Vec3::splat(0.30)),
-                    PickingBehavior::IGNORE,
-                ));
-                stage.spawn((
-                    BuildingBuildRing {
-                        elapsed: 0.0,
-                        duration: 0.72,
-                    },
-                    ImageNode::new(vfx.shockwave_ring.clone())
-                        .with_color(Color::srgba(0.45, 0.94, 0.82, 0.85)),
-                    Node {
-                        position_type: PositionType::Absolute,
-                        width: Val::Percent(125.0),
-                        height: Val::Percent(125.0),
-                        ..default()
-                    },
-                    Transform::from_scale(Vec3::splat(0.20)),
-                    PickingBehavior::IGNORE,
-                ));
-            }
-
-            let building_tex = if tier == 0 {
-                Some(vfx.ruin_cairn.clone())
-            } else {
-                fjord_art.map_building_image(&b.id)
-            };
-            if let Some(img) = building_tex {
-                let mut img_cmd = stage.spawn((
-                    ImageNode {
-                        image: img,
-                        color: if tier == 0 {
-                            if unlocked {
-                                Color::srgba(0.92, 0.95, 1.0, 0.96)
-                            } else {
-                                Color::srgba(0.55, 0.60, 0.68, 0.80)
-                            }
-                        } else {
-                            img_tint
-                        },
-                        ..default()
-                    },
-                    Node {
-                        width: Val::Percent(100.0),
-                        height: Val::Percent(100.0),
-                        ..default()
-                    },
-                ));
-                if is_just_built {
-                    img_cmd.insert((
-                        BuildingBuildAnim {
-                            elapsed: 0.0,
-                            duration: 0.95,
-                        },
-                        Transform::from_scale(Vec3::splat(0.20)),
-                    ));
-                }
-                img_cmd.with_children(|img_box| {
-                    if tier > 0 {
-                        for k in 0..3usize {
-                            let base_x = 24.0 + k as f32 * 24.0;
-                            let start_y = 66.0 - (k as f32 * 16.0);
-                            img_box.spawn((
-                                FjordEmber {
-                                    base_x_pct: base_x,
-                                    base_y_pct: start_y,
-                                    y_pct: start_y,
-                                    phase: k as f32 * 2.1 + b.map_x_pct * 0.1,
-                                },
-                                ImageNode::new(vfx.soft_orb.clone())
-                                    .with_color(Color::srgba(1.0, 0.78, 0.28, 0.85)),
-                                Node {
-                                    position_type: PositionType::Absolute,
-                                    left: Val::Percent(base_x),
-                                    top: Val::Percent(start_y),
-                                    width: Val::Px(7.0),
-                                    height: Val::Px(7.0),
-                                    ..default()
-                                },
-                                PickingBehavior::IGNORE,
-                            ));
-                        }
-                        if matches!(
-                            b.id.as_str(),
-                            "forge" | "meadery" | wyrdstone_core::HUB_BUILDING_ID
-                        ) {
-                            for s in 0..3usize {
-                                let sx = 46.0 + (s as f32 - 1.0) * 6.0;
-                                let sy = 14.0 - s as f32 * 10.0;
-                                img_box.spawn((
-                                    FjordSmokePuff {
-                                        base_y_pct: sy,
-                                        y_pct: sy,
-                                        phase: s as f32 * 2.1 + b.map_x_pct * 0.08,
-                                    },
-                                    ImageNode::new(vfx.soft_orb.clone())
-                                        .with_color(Color::srgba(0.84, 0.88, 0.94, 0.24)),
-                                    Node {
-                                        position_type: PositionType::Absolute,
-                                        left: Val::Percent(sx),
-                                        top: Val::Percent(sy),
-                                        width: Val::Px(16.0),
-                                        height: Val::Px(16.0),
-                                        ..default()
-                                    },
-                                    PickingBehavior::IGNORE,
-                                ));
-                            }
-                        }
-                        if b.id == "watchtower" {
-                            img_box.spawn((
-                                FjordBeaconGlow {
-                                    phase: b.map_y_pct * 0.1,
-                                },
-                                ImageNode::new(vfx.soft_orb.clone())
-                                    .with_color(Color::srgba(1.0, 0.66, 0.20, 0.58)),
-                                Node {
-                                    position_type: PositionType::Absolute,
-                                    left: Val::Percent(22.0),
-                                    top: Val::Percent(6.0),
-                                    width: Val::Px(42.0),
-                                    height: Val::Px(42.0),
-                                    ..default()
-                                },
-                                PickingBehavior::IGNORE,
-                            ));
-                        }
-                    }
-                });
-            }
-        });
-
-        // Compact Nordic nameplate ribbon below the building base.
-        let mut plate_cmd = pin.spawn((
+    viewport
+        .spawn((
+            DesktopActionDock,
+            FocusPolicy::Block,
+            Interaction::default(),
             Node {
-                width: Val::Percent(100.0),
-                flex_direction: FlexDirection::Column,
-                align_items: AlignItems::Center,
-                padding: UiRect::axes(Val::Px(6.0), Val::Px(3.0)),
-                row_gap: Val::Px(2.0),
-                border: UiRect::all(Val::Px(if selected || is_quest_target || harvest_ready {
-                    2.0
+                position_type: PositionType::Absolute,
+                right: Val::Px(edge + safe.right),
+                bottom: Val::Px(edge_bottom + safe.bottom),
+                max_width,
+                min_height: if phone {
+                    Val::Auto
                 } else {
-                    1.5
+                    Val::Px(DESKTOP_DOCK_HEIGHT_PX)
+                },
+                width: if phone {
+                    Val::Px(PHONE_DOCK_WIDTH_PX)
+                } else {
+                    Val::Auto
+                },
+                flex_direction: if phone {
+                    FlexDirection::Column
+                } else {
+                    FlexDirection::Row
+                },
+                align_items: if phone {
+                    AlignItems::Stretch
+                } else {
+                    AlignItems::Center
+                },
+                column_gap: Val::Px(DESKTOP_DOCK_GAP_PX),
+                row_gap: Val::Px(DOCK_ROW_GAP_PX),
+                padding: UiRect::all(Val::Px(if phone {
+                    PHONE_DOCK_PAD_PX
+                } else {
+                    DESKTOP_DOCK_PAD_PX
                 })),
+                border: UiRect::all(Val::Px(DOCK_BORDER_PX)),
                 ..default()
             },
-            BackgroundColor(Color::srgba(0.05, 0.09, 0.14, 0.94)),
-            BorderColor(border_col),
-            BorderRadius::all(Val::Px(8.0)),
-            nameplate_shadow,
-        ));
-        if is_quest_target || harvest_ready {
-            plate_cmd.insert(QuestBeaconPin);
-        }
-        plate_cmd.with_children(|plate| {
-            let plate_font = if is_mobile {
-                FONT_SMALL - 1.5
-            } else {
-                FONT_SMALL
-            };
-            plate
-                .spawn(Node {
-                    align_items: AlignItems::Center,
-                    justify_content: JustifyContent::Center,
-                    column_gap: Val::Px(3.0),
-                    flex_wrap: FlexWrap::Wrap,
-                    ..default()
-                })
-                .with_children(|title_row| {
-                    if is_quest_target {
-                        title_row.spawn((
-                            Text::new(i18n.t("city.panel.quests.tag")),
-                            TextFont {
-                                font_size: (plate_font - 1.5).max(10.0),
-                                ..default()
-                            },
-                            TextColor(COLOR_ACCENT_TEAL_TEXT),
-                        ));
-                    }
-                    title_row.spawn((
-                        Text::new(i18n.t(&b.name_key)),
-                        TextFont {
-                            font_size: plate_font,
-                            ..default()
-                        },
-                        TextColor(if selected {
-                            COLOR_ACCENT_GOLD
-                        } else {
-                            COLOR_TEXT_PRIMARY
-                        }),
-                        TextLayout::new_with_justify(JustifyText::Center),
-                    ));
-                    if ctx.city.building_mastery_stars(&b.id) >= wyrdstone_core::MAX_MASTERY_STARS {
-                        title_row.spawn((
-                            Text::new(i18n.t("city.pin.mastered_tag")),
-                            TextFont {
-                                font_size: (plate_font - 1.5).max(10.0),
-                                ..default()
-                            },
-                            TextColor(COLOR_ACCENT_GOLD),
-                        ));
-                    }
-                });
-            if tier > 0 {
-                plate
-                    .spawn(Node {
-                        column_gap: Val::Px(3.0),
-                        align_items: AlignItems::Center,
-                        ..default()
-                    })
-                    .with_children(|srow| {
-                        for idx in 0..b.max_tier {
-                            let filled = idx < tier;
-                            srow.spawn((
-                                ImageNode::new(vfx.icon_star.clone()).with_color(if filled {
-                                    Color::WHITE
-                                } else {
-                                    Color::srgba(0.30, 0.36, 0.46, 0.45)
-                                }),
-                                Node {
-                                    width: Val::Px(if is_mobile { 11.0 } else { 13.0 }),
-                                    height: Val::Px(if is_mobile { 11.0 } else { 13.0 }),
-                                    ..default()
-                                },
-                            ));
-                        }
-                    });
-            }
-
-            if harvest_ready {
-                plate
-                    .spawn((
-                        Button,
-                        NoButtonScale,
-                        CityAction::CollectHarvest(b.id.clone()),
-                        Node {
-                            width: Val::Percent(100.0),
-                            min_height: Val::Px(if is_portrait {
-                                36.0
-                            } else if is_mobile {
-                                32.0
-                            } else {
-                                MIN_TOUCH_TARGET_PX
-                            }),
-                            padding: UiRect::axes(Val::Px(4.0), Val::Px(2.0)),
-                            justify_content: JustifyContent::Center,
-                            align_items: AlignItems::Center,
-                            ..default()
-                        },
-                        BackgroundColor(COLOR_ACCENT_GOLD),
-                        BorderRadius::all(Val::Px(5.0)),
-                    ))
-                    .with_children(|hbtn| {
-                        hbtn.spawn((
-                            Text::new(i18n.t("city.harvest.ready")),
-                            TextFont {
-                                font_size: plate_font,
-                                ..default()
-                            },
-                            TextColor(COLOR_TEXT_DARK),
-                            TextLayout::new_with_justify(JustifyText::Center),
-                        ));
-                    });
-                if can_upgrade {
-                    plate.spawn((
-                        Text::new(i18n.t("city.panel.building.status.ready")),
-                        TextFont {
-                            font_size: (plate_font - 1.5).max(10.0),
-                            ..default()
-                        },
-                        TextColor(COLOR_ACCENT_GREEN_TEXT),
-                    ));
-                }
-            } else {
-                let badge = if !unlocked {
-                    i18n.t("city.panel.building.badge.locked").to_string()
-                } else if can_upgrade {
-                    i18n.t_fmt(
-                        "city.panel.building.badge.ready",
-                        &[
-                            (
-                                "status",
-                                i18n.t("city.panel.building.status.ready").to_string(),
-                            ),
-                            ("tier", tier.to_string()),
-                            ("max", b.max_tier.to_string()),
-                        ],
-                    )
-                } else if tier == 0 {
-                    i18n.t("city.panel.building.status.ruined").to_string()
-                } else {
-                    i18n.t_fmt(
-                        "city.panel.building.badge.tier",
-                        &[("tier", tier.to_string()), ("max", b.max_tier.to_string())],
-                    )
-                };
-                plate.spawn((
-                    Text::new(badge),
-                    TextFont {
-                        font_size: plate_font,
-                        ..default()
-                    },
-                    TextColor(if can_upgrade {
-                        COLOR_ACCENT_GREEN_TEXT
-                    } else if tier > 0 {
-                        COLOR_ACCENT_GOLD
+            BackgroundColor(COLOR_HUD_GROUP_BG),
+            BorderColor(Color::srgba(0.93, 0.74, 0.29, 0.28)),
+            BorderRadius::all(Val::Px(RADIUS_MD)),
+            ZIndex(39),
+        ))
+        .with_children(|dock| {
+            spawn_supply_buttons(dock, ctx, ready_harvests, hud_mode);
+            let mut drawer_button =
+                |drawer: CityDrawer, key: &str, badge: usize, ready_bg: Color, tip: &str| {
+                    let open = active_drawer == drawer;
+                    let bg = if open {
+                        COLOR_ACCENT_TEAL
+                    } else if badge > 0 {
+                        ready_bg
                     } else {
-                        COLOR_TEXT_MUTED
-                    }),
-                    TextLayout::new_with_justify(JustifyText::Center),
-                ));
+                        COLOR_PANEL_CARD
+                    };
+                    let fg = if !open && badge > 0 && ready_bg == COLOR_ACCENT_GOLD {
+                        COLOR_TEXT_DARK
+                    } else {
+                        COLOR_TEXT_PRIMARY
+                    };
+                    spawn_hub_button(
+                        dock,
+                        hud_mode,
+                        &badged_label(i18n, key, badge),
+                        CityAction::ToggleDrawer(drawer),
+                        bg,
+                        fg,
+                        true,
+                        Some(i18n.t(tip)),
+                    );
+                };
+            if ctx.city.unlocked_mode_count() > 0 {
+                drawer_button(
+                    CityDrawer::Modes,
+                    "city.drawer.modes.button",
+                    usize::from(daily_ready),
+                    COLOR_ACCENT_GOLD,
+                    "city.tooltip.modes",
+                );
             }
+            drawer_button(
+                CityDrawer::Clan,
+                "city.drawer.clan.button",
+                clan_badge,
+                COLOR_ACCENT_GREEN,
+                "city.tooltip.clan",
+            );
+            drawer_button(
+                CityDrawer::Menu,
+                "city.button.menu",
+                usize::from(tribute_ready),
+                COLOR_ACCENT_GOLD,
+                "city.tooltip.menu",
+            );
         });
-    });
 }
 
 pub(super) fn spawn_resource_pill_with_icon(
@@ -3631,6 +2786,9 @@ pub fn handle_city_buttons(
             if ctx.active_modal == ActiveModal::ChapterDialogue {
                 ctx.pending_dialogue = None;
             }
+            if ctx.active_modal == ActiveModal::WelcomeBack {
+                ctx.pending_offline_vault = None;
+            }
             ctx.active_modal = ActiveModal::None;
             ctx.confirm_import_backup = false;
             ctx.confirm_end_expedition = false;
@@ -3928,6 +3086,22 @@ pub fn handle_city_buttons(
         rebuild = true;
     }
 
+    // Checked first so that an idle frame does not mark the context as changed.
+    if !ctx.pending_bounty_payout.is_zero()
+        && ctx.active_modal == ActiveModal::None
+        && ctx.celebration_message.is_none()
+        && announce_bounty_payout(&mut ctx)
+    {
+        rebuild = true;
+    }
+
+    // The vault can be credited while the hub is up, when the app wakes from sleep.
+    if ctx.pending_offline_vault.is_some() && ctx.active_modal == ActiveModal::None {
+        ctx.active_modal = ActiveModal::WelcomeBack;
+        scroll_mem.modal_offset_y = 0.0;
+        rebuild = true;
+    }
+
     // Open queued Chapter Dialogue once the building rise animation finishes and no other modal is open.
     if ctx.pending_dialogue.is_some() && ctx.active_modal == ActiveModal::None {
         if layout_mode.pending_chapter_delay_secs > 0.0 {
@@ -3948,7 +3122,7 @@ pub fn handle_city_buttons(
         if prev_below != curr_below {
             rebuild = true;
         } else {
-            let formatted = format_energy_label(&ctx, layout_mode.hud_mode.is_mobile());
+            let formatted = format_energy_label(&ctx, true);
             for mut text in &mut energy_texts {
                 text.0 = formatted.clone();
             }
@@ -3963,7 +3137,7 @@ pub fn handle_city_buttons(
     {
         let max_energy = ctx.city.max_energy(&ctx.data.balance);
         if ctx.city.energy < max_energy {
-            let formatted = format_energy_label(&ctx, layout_mode.hud_mode.is_mobile());
+            let formatted = format_energy_label(&ctx, true);
             for mut text in &mut energy_texts {
                 text.0 = formatted.clone();
             }
@@ -4045,14 +3219,16 @@ pub fn handle_city_buttons(
     let has_pin_press = tapped_actions.iter().any(|a| {
         matches!(
             a,
-            CityAction::SelectBuilding(_) | CityAction::CollectHarvest(_)
+            CityAction::SelectBuilding(_)
+                | CityAction::InspectUpgrade(_)
+                | CityAction::CollectHarvest(_)
         )
     });
 
     let before_modes_mask = ctx.city.unlocked_modes_mask();
     for action in tapped_actions {
         match action {
-            CityAction::SelectBuilding(id) => {
+            CityAction::SelectBuilding(id) | CityAction::InspectUpgrade(id) => {
                 if has_harvest_press {
                     continue;
                 }
@@ -4062,7 +3238,11 @@ pub fn handle_city_buttons(
                 ctx.shortage_guidance = None;
                 layout_mode.active_drawer = CityDrawer::None;
                 layout_mode.inspector_open = true;
-                layout_mode.inspector_tab = InspectorTab::Raid;
+                layout_mode.inspector_tab = if matches!(action, CityAction::InspectUpgrade(_)) {
+                    InspectorTab::Upgrade
+                } else {
+                    InspectorTab::Raid
+                };
                 scroll_mem.inspector_offset_y = 0.0;
                 sync_portrait_pan_for_building(&ctx, &layout_mode, &mut scroll_mem, id);
                 play_sfx(&mut commands, &sound_bank, SfxKind::Swap);
@@ -4117,25 +3297,17 @@ pub fn handle_city_buttons(
                 rebuild = true;
             }
             CityAction::CycleAmulet => {
-                let crafted: Vec<String> = ctx
+                if ctx
                     .data
                     .amulets
                     .iter()
-                    .filter(|a| ctx.city.amulet_tier(&a.id) > 0)
-                    .map(|a| a.id.clone())
-                    .collect();
-                if crafted.is_empty() {
+                    .all(|a| ctx.city.amulet_tier(&a.id) == 0)
+                {
                     ctx.active_modal = ActiveModal::Amulets;
                     scroll_mem.modal_offset_y = 0.0;
                 } else {
-                    let next_idx = ctx
-                        .city
-                        .equipped_amulet
-                        .as_deref()
-                        .and_then(|cur| crafted.iter().position(|id| id == cur))
-                        .map(|i| (i + 1) % crafted.len())
-                        .unwrap_or(0);
-                    ctx.city.equipped_amulet = Some(crafted[next_idx].clone());
+                    let s = &mut *ctx;
+                    s.city.cycle_primary_amulet(&s.data.amulets);
                     ctx.persist();
                 }
                 play_sfx(&mut commands, &sound_bank, SfxKind::Swap);
@@ -4183,8 +3355,8 @@ pub fn handle_city_buttons(
                                 (
                                     -pan_x,
                                     compute_portrait_map_top_px(
-                                        layout_mode.window_size.y,
-                                        canvas_h,
+                                        safe_area.top,
+                                        layout_mode.portrait_bar_height,
                                     ),
                                 )
                             } else {
@@ -4843,6 +4015,9 @@ pub fn handle_city_buttons(
                     if ctx.active_modal == ActiveModal::ChapterDialogue {
                         ctx.pending_dialogue = None;
                     }
+                    if ctx.active_modal == ActiveModal::WelcomeBack {
+                        ctx.pending_offline_vault = None;
+                    }
                     ctx.active_modal = ActiveModal::None;
                     ctx.confirm_import_backup = false;
                     ctx.confirm_end_expedition = false;
@@ -4945,18 +4120,12 @@ pub fn handle_city_buttons(
                     continue;
                 }
                 if let Some(amulet) = ctx.data.amulet_by_id(amulet_id).cloned() {
-                    let prev_primary = ctx.city.equipped_amulet.clone();
-                    let was_secondary =
-                        ctx.city.equipped_amulet_secondary.as_deref() == Some(amulet_id.as_str());
                     let res = {
                         let s = &mut *ctx;
                         s.city.try_craft_amulet(&amulet, &s.data.balance)
                     };
                     match res {
                         Ok(()) => {
-                            if was_secondary {
-                                ctx.city.equipped_amulet_secondary = prev_primary;
-                            }
                             ctx.status_notice_key = None;
                             ctx.persist();
                             play_sfx(&mut commands, &sound_bank, SfxKind::Upgrade);
@@ -5283,6 +4452,11 @@ pub fn handle_city_buttons(
                     rebuild = true;
                 }
             }
+            CityAction::ShowWonderHint => {
+                ctx.status_notice_key = Some("city.wonder.locked".to_string());
+                play_sfx(&mut commands, &sound_bank, SfxKind::Invalid);
+                rebuild = true;
+            }
             CityAction::ShowFlameInfo => {
                 let flame = ctx.city.valhalla_flame_tier();
                 if flame != wyrdstone_core::ValhallaFlameTier::None {
@@ -5352,6 +4526,7 @@ pub fn handle_city_buttons(
             layout_mode.window_size.x,
             layout_mode.window_size.y,
             *safe_area,
+            layout_mode.portrait_bar_height,
             layout_mode.active_drawer,
             layout_mode.inspector_open,
             layout_mode.inspector_tab,
@@ -5364,6 +4539,22 @@ enum FocusQuestResult {
     NoQuest,
     UpdatedHub(bool),
     LaunchedMatch3,
+}
+
+/// Tells the player about bounties paid automatically at the last day change.
+fn announce_bounty_payout(ctx: &mut GameContext) -> bool {
+    if ctx.pending_bounty_payout.is_zero() || ctx.active_modal != ActiveModal::None {
+        return false;
+    }
+    let paid = std::mem::take(&mut ctx.pending_bounty_payout);
+    let summary = modals::format_reward_items(&ctx.data.i18n, paid, 0);
+    let xp = std::mem::take(&mut ctx.pending_bounty_xp).to_string();
+    ctx.celebration_message = Some(ctx.data.i18n.t_fmt(
+        "city.bounties.auto_paid_toast",
+        &[("reward", summary), ("xp", xp)],
+    ));
+    ctx.celebration_timer_secs = CELEBRATION_DURATION_SECS;
+    true
 }
 
 fn claim_quest_by_id(
@@ -5380,7 +4571,11 @@ fn claim_quest_by_id(
         s.city.try_claim_quest(&quest, &s.data.balance)
     };
     if claimed {
-        let summary = modals::format_reward_summary(&ctx.data.i18n, quest.reward, 0);
+        let summary = modals::format_reward_summary(
+            &ctx.data.i18n,
+            quest.reward,
+            ctx.data.balance.quest_glory,
+        );
         ctx.celebration_message = Some(celebration_claim_line(
             &ctx.data.i18n,
             ctx.data.i18n.t(&quest.title_key).to_string(),
@@ -5734,12 +4929,8 @@ fn claim_offline_vault_action(
     ctx: &mut GameContext,
     sound_bank: &SoundBank,
 ) -> Option<wyrdstone_core::ResourceBundle> {
+    // Already credited when it was computed: this only closes the receipt.
     let summary = ctx.pending_offline_vault.take()?;
-    let now = now_unix_secs();
-    {
-        let s = &mut *ctx;
-        s.city.claim_offline_vault(&summary, &s.data.buildings, now);
-    }
     let reward_str = modals::format_reward_summary(&ctx.data.i18n, summary.rewards, 0);
     ctx.celebration_message = Some(
         ctx.data
@@ -5749,7 +4940,6 @@ fn claim_offline_vault_action(
     ctx.celebration_timer_secs = CELEBRATION_DURATION_SECS;
     ctx.active_modal = ActiveModal::None;
     ctx.status_notice_key = None;
-    ctx.persist();
     play_sfx(commands, sound_bank, SfxKind::Victory);
     Some(summary.rewards)
 }
@@ -5960,13 +5150,14 @@ pub fn animate_city_ambience(
         }
 
         for (mut ember, parent, mut tf, mut img) in &mut ember_q {
-            ember.y_pct -= 22.0 * dt;
-            if ember.y_pct < 6.0 {
-                ember.y_pct = 86.0;
+            ember.y_pct -= EMBER_SPEED_PCT * dt;
+            let top = ember.source_y_pct - EMBER_RISE_PCT;
+            if ember.y_pct < top {
+                ember.y_pct = ember.source_y_pct;
             }
-            let sway = (t * 2.4 + ember.phase).sin() * 4.0;
-            let alpha = ((ember.y_pct - 6.0) / 80.0).clamp(0.1, 0.9);
-            let target_x = (ember.base_x_pct + sway).clamp(4.0, 94.0);
+            let sway = (t * 2.4 + ember.phase).sin() * EMBER_SWAY_PCT;
+            let alpha = ((ember.y_pct - top) / EMBER_RISE_PCT).clamp(0.1, 0.9);
+            let target_x = ember.base_x_pct + sway;
             let psize = parent_nodes
                 .get(parent.get())
                 .map(|n| n.size())
@@ -5978,10 +5169,10 @@ pub fn animate_city_ambience(
 
         for (mut smoke, parent, mut tf, mut img) in &mut smoke_q {
             smoke.y_pct -= 12.0 * dt;
-            if smoke.y_pct < -24.0 {
-                smoke.y_pct = 18.0;
+            if smoke.y_pct < smoke.source_y_pct - SMOKE_RISE_PCT {
+                smoke.y_pct = smoke.source_y_pct;
             }
-            let life = ((18.0 - smoke.y_pct) / 42.0).clamp(0.0, 1.0);
+            let life = ((smoke.source_y_pct - smoke.y_pct) / SMOKE_RISE_PCT).clamp(0.0, 1.0);
             let sway = (t * 1.4 + smoke.phase).sin() * (4.0 + life * 8.0);
             let size = 12.0 + life * 16.0;
             let psize = parent_nodes
@@ -6048,54 +5239,6 @@ pub fn animate_city_ambience(
     }
 }
 
-fn compute_pin_unit(map_w: f32, map_h: f32, _is_portrait: bool) -> f32 {
-    if map_h < 500.0 {
-        (map_w * 0.095).min(map_h * 0.165).clamp(36.0, 62.0)
-    } else {
-        (map_w * 0.115).min(map_h * 0.205).max(44.0)
-    }
-}
-
-/// Computes responsive `(left, top, pin_w, sprite_w, sprite_h)` in 16:9 map pixels for a `MapBuildingPin`.
-pub(crate) fn compute_pin_layout(
-    pin: &MapBuildingPin,
-    map_w: f32,
-    map_h: f32,
-    is_portrait: bool,
-) -> (f32, f32, f32, f32, f32) {
-    let unit = compute_pin_unit(map_w, map_h, is_portrait);
-    let compact_16_9 = map_h < 500.0;
-    let pin_w = if compact_16_9 {
-        (unit * 1.40).clamp(86.0, 104.0)
-    } else {
-        (unit * 1.06).clamp(108.0, 210.0)
-    };
-    let sprite_w = unit * pin.tier_scale;
-    let sprite_h = sprite_w * 0.88;
-    let anchor_x = (pin.map_x_pct / 100.0) * map_w;
-    let anchor_y = (pin.map_y_pct / 100.0) * map_h;
-    let nameplate_reserve = if compact_16_9 {
-        46.0
-    } else {
-        (map_h * 0.11).clamp(52.0, 96.0)
-    };
-    // Portrait places its top HUD outside the 16:9 canvas; PhoneLandscape overlaps the top 48px band.
-    let min_top = if !is_portrait && compact_16_9 {
-        48.0
-    } else {
-        4.0
-    };
-    let max_left = (map_w - pin_w - 4.0).max(4.0);
-    let max_top = (map_h - sprite_h - nameplate_reserve).max(min_top);
-    (
-        (anchor_x - pin_w * 0.5).clamp(4.0, max_left),
-        (anchor_y - sprite_h).clamp(min_top, max_top),
-        pin_w,
-        sprite_w,
-        sprite_h,
-    )
-}
-
 #[allow(clippy::type_complexity)]
 type CityBackdropNodeQuery<'w, 's> = Query<
     'w,
@@ -6149,24 +5292,7 @@ pub fn sync_map_building_layout(
     mut map_q: CityMapContainerQuery,
     top_bar_q: Query<&ComputedNode, With<CityTopBarPanel>>,
     mut drawer_q: CityRightDrawerQuery,
-    mut pins: Query<
-        (&MapBuildingPin, &mut Node),
-        (
-            Without<MapBuildingStage>,
-            Without<FjordMapContainer>,
-            Without<FjordMapBackdrop>,
-            Without<CityRightDrawerPanel>,
-        ),
-    >,
-    mut stages: Query<
-        (&MapBuildingStage, &mut Node),
-        (
-            Without<MapBuildingPin>,
-            Without<FjordMapContainer>,
-            Without<FjordMapBackdrop>,
-            Without<CityRightDrawerPanel>,
-        ),
-    >,
+    mut pin_nodes: map::PinNodes,
 ) {
     if let Ok(top_computed) = top_bar_q.get_single() {
         let top_inv = top_computed.inverse_scale_factor();
@@ -6179,6 +5305,11 @@ pub fn sync_map_building_layout(
             {
                 layout_mode.last_top_bar_height = bar_h;
                 if layout_mode.is_portrait {
+                    layout_mode.portrait_bar_height = bar_h;
+                    let map_top = compute_portrait_map_top_px(safe_area.top, bar_h);
+                    for (_, mut map_node) in &mut map_q {
+                        map_node.top = Val::Px(map_top);
+                    }
                     let top_edge =
                         CITY_TOP_EDGE_PORTRAIT_PX + safe_area.top + bar_h + CITY_DRAWER_TOP_GAP_PX;
                     let bottom_edge = PORTRAIT_BOTTOM_NAV_HEIGHT_PX + 10.0 + safe_area.bottom;
@@ -6220,6 +5351,9 @@ pub fn sync_map_building_layout(
             for (_, mut map_node) in &mut map_q {
                 map_node.width = Val::Px(canvas_w);
                 map_node.height = Val::Px(canvas_h);
+                if layout_mode.hud_mode.is_phone_landscape() {
+                    map_node.left = Val::Px(-phone_map_shift_px(win_w, canvas_w, safe_area.right));
+                }
                 if layout_mode.is_portrait {
                     let max_pan = (canvas_w - win_w).max(0.0);
                     let pan_x = scroll_mem
@@ -6228,7 +5362,10 @@ pub fn sync_map_building_layout(
                         .clamp(0.0, max_pan);
                     scroll_mem.portrait_map_pan_x = Some(pan_x);
                     map_node.left = Val::Px(-pan_x);
-                    map_node.top = Val::Px(compute_portrait_map_top_px(win_h, canvas_h));
+                    map_node.top = Val::Px(compute_portrait_map_top_px(
+                        safe_area.top,
+                        layout_mode.portrait_bar_height,
+                    ));
                 }
             }
         }
@@ -6252,25 +5389,7 @@ pub fn sync_map_building_layout(
     }
     layout_mode.last_map_size = Vec2::new(map_w, map_h);
 
-    for (pin, mut node) in &mut pins {
-        let (target_left, target_top, pin_w, _, _) =
-            compute_pin_layout(pin, map_w, map_h, layout_mode.is_portrait);
-        if target_left.is_finite() && target_top.is_finite() && pin_w.is_finite() {
-            node.left = Val::Px(target_left);
-            node.top = Val::Px(target_top);
-            node.width = Val::Px(pin_w);
-        }
-    }
-
-    let unit = compute_pin_unit(map_w, map_h, layout_mode.is_portrait);
-    for (stage, mut node) in &mut stages {
-        let target_w = unit * stage.tier_scale;
-        let target_h = target_w * 0.88;
-        if target_w.is_finite() && target_h.is_finite() {
-            node.width = Val::Px(target_w);
-            node.height = Val::Px(target_h);
-        }
-    }
+    pin_nodes.relayout(map_w, map_h);
 }
 
 #[cfg(test)]
@@ -6278,145 +5397,8 @@ mod tests {
     use super::*;
     use wyrdstone_core::{GameDataBundle, Language};
 
-    const MIN_LANDSCAPE_MAP_WIDTH_PX: f32 = 1336.0;
-    const MIN_LANDSCAPE_MAP_HEIGHT_PX: f32 = 500.0;
-    const NAMEPLATE_HEIGHT_PX: f32 = 44.0;
-
     #[test]
-    fn portrait_pins_never_overlap() {
-        let data = GameDataBundle::load_bundled(Language::En).expect("bundled data must parse");
-        for &(win_w, win_h) in &[
-            (360.0_f32, 560.0_f32),
-            (360.0, 640.0),
-            (390.0, 844.0),
-            (412.0, 915.0),
-            (700.0, 900.0),
-        ] {
-            let (map_w, map_h) = compute_fjord_canvas_size(win_w, win_h, true);
-            assert!(
-                ((map_w / map_h) - FJORD_MAP_ASPECT).abs() < 0.02,
-                "portrait canvas at {win_w}x{win_h} must keep 16:9 ratio, got {map_w}x{map_h}"
-            );
-            let boxes: Vec<(&str, f32, f32, f32, f32)> = data
-                .buildings
-                .iter()
-                .map(|b| {
-                    let pin = MapBuildingPin {
-                        map_x_pct: b.map_x_pct,
-                        map_y_pct: b.map_y_pct,
-                        tier_scale: 1.20,
-                    };
-                    let (left, top, pin_w, _, sprite_h) =
-                        compute_pin_layout(&pin, map_w, map_h, true);
-                    let anchor_x = (b.map_x_pct / 100.0) * map_w;
-                    let anchor_y = (b.map_y_pct / 100.0) * map_h;
-                    assert!(
-                        ((left + pin_w * 0.5) - anchor_x).abs() <= 1.0,
-                        "portrait pin {} drifted horizontally on {win_w}x{win_h}",
-                        b.id
-                    );
-                    assert!(
-                        ((top + sprite_h) - anchor_y).abs() <= 1.0,
-                        "portrait pin {} drifted vertically on {win_w}x{win_h}",
-                        b.id
-                    );
-                    assert!(
-                        left >= 4.0 && left + pin_w <= map_w,
-                        "portrait pin {} leaves map horizontally (left={left}, w={pin_w})",
-                        b.id
-                    );
-                    assert!(
-                        top >= 4.0 && top + sprite_h + NAMEPLATE_HEIGHT_PX <= map_h,
-                        "portrait pin {} leaves map vertically (top={top}, h={})",
-                        b.id,
-                        sprite_h + NAMEPLATE_HEIGHT_PX
-                    );
-                    (
-                        b.id.as_str(),
-                        left,
-                        top,
-                        pin_w,
-                        sprite_h + NAMEPLATE_HEIGHT_PX,
-                    )
-                })
-                .collect();
-
-            for (i, a) in boxes.iter().enumerate() {
-                for b in &boxes[i + 1..] {
-                    let separated_x = a.1 + a.3 <= b.1 || b.1 + b.3 <= a.1;
-                    let separated_y = a.2 + a.4 <= b.2 || b.2 + b.4 <= a.2;
-                    assert!(
-                        separated_x || separated_y,
-                        "portrait {win_w}x{win_h} Tier-3 pins {} and {} overlap: {:?} vs {:?}",
-                        a.0,
-                        b.0,
-                        a,
-                        b
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn landscape_tier3_pins_stay_within_map_and_separated() {
-        let data = GameDataBundle::load_bundled(Language::En).expect("bundled data must parse");
-        let boxes: Vec<(&str, f32, f32, f32, f32)> = data
-            .buildings
-            .iter()
-            .map(|b| {
-                let pin = MapBuildingPin {
-                    map_x_pct: b.map_x_pct,
-                    map_y_pct: b.map_y_pct,
-                    tier_scale: 1.20,
-                };
-                let (left, top, pin_w, _, sprite_h) = compute_pin_layout(
-                    &pin,
-                    MIN_LANDSCAPE_MAP_WIDTH_PX,
-                    MIN_LANDSCAPE_MAP_HEIGHT_PX,
-                    false,
-                );
-                assert!(
-                    left >= 4.0 && left + pin_w <= MIN_LANDSCAPE_MAP_WIDTH_PX,
-                    "landscape pin {} leaves map horizontally (left={left}, w={pin_w})",
-                    b.id
-                );
-                assert!(
-                    top >= 4.0
-                        && top + sprite_h + NAMEPLATE_HEIGHT_PX <= MIN_LANDSCAPE_MAP_HEIGHT_PX,
-                    "landscape pin {} leaves map vertically (top={top}, h={})",
-                    b.id,
-                    sprite_h + NAMEPLATE_HEIGHT_PX
-                );
-                (
-                    b.id.as_str(),
-                    left,
-                    top,
-                    pin_w,
-                    sprite_h + NAMEPLATE_HEIGHT_PX,
-                )
-            })
-            .collect();
-
-        for (i, a) in boxes.iter().enumerate() {
-            for b in &boxes[i + 1..] {
-                let separated_x = a.1 + a.3 <= b.1 || b.1 + b.3 <= a.1;
-                let separated_y = a.2 + a.4 <= b.2 || b.2 + b.4 <= a.2;
-                assert!(
-                    separated_x || separated_y,
-                    "landscape Tier-3 pins {} and {} overlap: {:?} vs {:?}",
-                    a.0,
-                    b.0,
-                    a,
-                    b
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn landscape_buildings_keep_identical_relative_positions_across_resolutions() {
-        let data = GameDataBundle::load_bundled(Language::En).expect("bundled data must parse");
+    fn landscape_canvases_keep_the_map_ratio_at_every_resolution() {
         for &(win_w, win_h, exp_w, exp_h) in &[
             (1280.0_f32, 720.0_f32, 1280.0_f32, 720.0_f32),
             (1920.0, 1080.0, 1920.0, 1080.0),
@@ -6427,171 +5409,24 @@ mod tests {
             assert!((cw - exp_w).abs() < 0.5, "{cw} != {exp_w}");
             assert!((ch - exp_h).abs() < 0.5, "{ch} != {exp_h}");
         }
-
-        let (base_w, base_h) = compute_fjord_canvas_size(1920.0, 1080.0, false);
-        let (hd_w, hd_h) = compute_fjord_canvas_size(1280.0, 720.0, false);
-        let (uw_w, uw_h) = compute_fjord_canvas_size(3440.0, 1440.0, false);
-
-        let mut boxes_2k = Vec::new();
-        for b in &data.buildings {
-            let pin = MapBuildingPin {
-                map_x_pct: b.map_x_pct,
-                map_y_pct: b.map_y_pct,
-                tier_scale: 1.20,
-            };
-            let (l1, t1, pw1, sw1, sh1) = compute_pin_layout(&pin, base_w, base_h, false);
-            let (l0, t0, pw0, sw0, sh0) = compute_pin_layout(&pin, hd_w, hd_h, false);
-            let (l2, t2, pw2, sw2, sh2) = compute_pin_layout(&pin, uw_w, uw_h, false);
-
-            let cx1 = (l1 + pw1 * 0.5) / base_w;
-            let cx0 = (l0 + pw0 * 0.5) / hd_w;
-            let cx2 = (l2 + pw2 * 0.5) / uw_w;
-            let by1 = (t1 + sh1) / base_h;
-            let by0 = (t0 + sh0) / hd_h;
-            let by2 = (t2 + sh2) / uw_h;
-            assert!((cx1 - cx0).abs() < 0.002 && (cx1 - cx2).abs() < 0.002);
-            assert!((by1 - by0).abs() < 0.002 && (by1 - by2).abs() < 0.002);
-            assert!((sw1 / base_w - sw0 / hd_w).abs() < 0.002);
-            assert!((sw1 / base_w - sw2 / uw_w).abs() < 0.002);
-
-            assert!(l2 >= 4.0 && l2 + pw2 <= uw_w);
-            assert!(t2 >= 4.0 && t2 + sh2 + NAMEPLATE_HEIGHT_PX <= uw_h);
-            boxes_2k.push((b.id.as_str(), l2, t2, pw2, sh2 + NAMEPLATE_HEIGHT_PX));
-        }
-
-        for (i, a) in boxes_2k.iter().enumerate() {
-            for b in &boxes_2k[i + 1..] {
-                let separated_x = a.1 + a.3 <= b.1 || b.1 + b.3 <= a.1;
-                let separated_y = a.2 + a.4 <= b.2 || b.2 + b.4 <= a.2;
-                assert!(
-                    separated_x || separated_y,
-                    "ultrawide Tier-3 pins {} and {} overlap: {:?} vs {:?}",
-                    a.0,
-                    b.0,
-                    a,
-                    b
-                );
-            }
+        for &(win_w, win_h) in &[(360.0_f32, 640.0_f32), (390.0, 844.0), (700.0, 900.0)] {
+            let (map_w, map_h) = compute_fjord_canvas_size(win_w, win_h, true);
+            assert!(((map_w / map_h) - FJORD_MAP_ASPECT).abs() < 0.02);
         }
     }
 
     #[test]
-    fn wonder_pin_never_overlaps_buildings_or_hud() {
+    fn large_amounts_are_shortened_without_overstating_them() {
         let data = GameDataBundle::load_bundled(Language::En).expect("bundled data must parse");
-        let wonder_pin = MapBuildingPin {
-            map_x_pct: WONDER_MAP_X_PCT,
-            map_y_pct: WONDER_MAP_Y_PCT,
-            tier_scale: 1.20,
-        };
-        let (pmw, pmh) = compute_fjord_canvas_size(390.0, 844.0, true);
-
-        for &(map_w, map_h, is_portrait) in &[
-            (
-                MIN_LANDSCAPE_MAP_WIDTH_PX,
-                MIN_LANDSCAPE_MAP_HEIGHT_PX,
-                false,
-            ),
-            (1280.0, 720.0, false),
-            (1920.0, 1080.0, false),
-            (2560.0, 1440.0, false),
-            (pmw, pmh, true),
+        for (amount, text) in [
+            (0, "0"),
+            (9_999, "9999"),
+            (10_000, "10.0k"),
+            (12_499, "12.4k"),
+            (999_999, "999.9k"),
+            (1_250_000, "1.2M"),
         ] {
-            let (wl, wt, wpw, _, wsh) = compute_pin_layout(&wonder_pin, map_w, map_h, is_portrait);
-            let wh = wsh + NAMEPLATE_HEIGHT_PX;
-            assert!(wl >= 4.0 && wl + wpw <= map_w);
-            assert!(wt >= 4.0 && wt + wh <= map_h);
-            if !is_portrait {
-                // Keep top of Wonder clear of the top HUD bar strip.
-                assert!(
-                    wt > 64.0,
-                    "wonder landscape top={wt} at {map_w}x{map_h} intrudes into HUD bar"
-                );
-            }
-            for b in &data.buildings {
-                let b_pin = MapBuildingPin {
-                    map_x_pct: b.map_x_pct,
-                    map_y_pct: b.map_y_pct,
-                    tier_scale: 1.20,
-                };
-                let (bl, bt, bpw, _, bsh) = compute_pin_layout(&b_pin, map_w, map_h, is_portrait);
-                let bh = bsh + NAMEPLATE_HEIGHT_PX;
-                let sep_x = wl + wpw <= bl || bl + bpw <= wl;
-                let sep_y = wt + wh <= bt || bt + bh <= wt;
-                assert!(
-                    sep_x || sep_y,
-                    "wonder overlaps {} at {map_w}x{map_h} (portrait={is_portrait}): wonder=({wl},{wt},{wpw},{wh}) vs b=({bl},{bt},{bpw},{bh})",
-                    b.id
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn phone_landscape_pins_and_wonder_never_overlap_or_clip() {
-        let data = GameDataBundle::load_bundled(Language::En).expect("bundled data must parse");
-        let wonder_pin = MapBuildingPin {
-            map_x_pct: WONDER_MAP_X_PCT,
-            map_y_pct: WONDER_MAP_Y_PCT,
-            tier_scale: 1.20,
-        };
-
-        for &(win_w, win_h) in &[
-            (640.0_f32, 360.0_f32),
-            (667.0, 375.0),
-            (844.0, 390.0),
-            (915.0, 412.0),
-        ] {
-            let (map_w, map_h) = compute_fjord_canvas_size(win_w, win_h, false);
-            let mut boxes: Vec<(&str, f32, f32, f32, f32)> = Vec::new();
-            let (wl, wt, wpw, _, wsh) = compute_pin_layout(&wonder_pin, map_w, map_h, false);
-            let wh = wsh + 42.0;
-            assert!(
-                wl >= 4.0 && wl + wpw <= map_w,
-                "wonder leaves {win_w}x{win_h} horizontally"
-            );
-            assert!(
-                wt >= 48.0 && wt + wh <= map_h,
-                "wonder leaves {win_w}x{win_h} vertically (top={wt}, bottom={})",
-                wt + wh
-            );
-            boxes.push(("wonder", wl, wt, wpw, wh));
-
-            for b in &data.buildings {
-                let pin = MapBuildingPin {
-                    map_x_pct: b.map_x_pct,
-                    map_y_pct: b.map_y_pct,
-                    tier_scale: 1.20,
-                };
-                let (bl, bt, bpw, _, bsh) = compute_pin_layout(&pin, map_w, map_h, false);
-                let bh = bsh + 42.0;
-                assert!(
-                    bl >= 4.0 && bl + bpw <= map_w,
-                    "{} leaves {win_w}x{win_h} horizontally",
-                    b.id
-                );
-                assert!(
-                    bt >= 48.0 && bt + bh <= map_h,
-                    "{} leaves {win_w}x{win_h} vertically (top={bt}, bottom={})",
-                    b.id,
-                    bt + bh
-                );
-                boxes.push((b.id.as_str(), bl, bt, bpw, bh));
-            }
-
-            for (i, a) in boxes.iter().enumerate() {
-                for b in &boxes[i + 1..] {
-                    let sep_x = a.1 + a.3 <= b.1 || b.1 + b.3 <= a.1;
-                    let sep_y = a.2 + a.4 <= b.2 || b.2 + b.4 <= a.2;
-                    assert!(
-                        sep_x || sep_y,
-                        "PhoneLandscape {win_w}x{win_h} pins {} and {} overlap: {:?} vs {:?}",
-                        a.0,
-                        b.0,
-                        a,
-                        b
-                    );
-                }
-            }
+            assert_eq!(compact_number(&data.i18n, amount), text);
         }
     }
 }

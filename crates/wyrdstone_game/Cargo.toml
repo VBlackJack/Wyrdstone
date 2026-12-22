@@ -21,6 +21,10 @@ crate-type = ["rlib", "cdylib"]
 name = "wyrdstone"
 path = "src/main.rs"
 
+[features]
+# Drives the game through every screen in a hidden window and writes one PNG per screen.
+dev-capture = []
+
 [dependencies]
 wyrdstone_core = { path = "../wyrdstone_core" }
 rand.workspace = true
@@ -37,6 +41,7 @@ bevy = { version = "=0.15.2", default-features = false, features = [
     "bevy_audio",
     "wav",
     "png",
+    "jpeg",
 ] }
 bevy_winit = { version = "=0.15.2", default-features = false }
 

@@ -19,7 +19,7 @@
 mod anim;
 mod hud;
 
-pub use anim::{animate_particles, tick_board_animation};
+pub use anim::{animate_board_toast, animate_particles, secure_weekly_medal, tick_board_animation};
 
 use crate::audio::{
     cycle_bgm_volume, cycle_sfx_volume, play_sfx, toggle_mute, BgmTrack, SfxKind, SoundBank,
@@ -28,17 +28,18 @@ use crate::fjord_art::FjordTextures;
 use crate::platform::{HapticEvent, HapticKind, HudLayoutMode, SafeAreaInsets};
 use crate::runes_art::RuneTextures;
 use crate::scroll::UiScrollMemory;
-use crate::state::{ActiveModal, AppState, GameContext};
+use crate::state::{ActiveModal, AppState, GameContext, WeeklyReceipt};
 use crate::theme::*;
-use crate::vfx_art::VfxTextures;
+use crate::vfx_art::{VfxTextures, BOARD_FRAME_SLICE_PX};
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 #[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
 use bevy::window::{MonitorSelection, WindowMode};
 use std::collections::{HashMap, HashSet};
 use wyrdstone_core::{
-    format_patron_desc, ActiveTool, Booster, CellPos, ClearPreview, DailyBountyKind, LevelOutcome,
-    LevelSession, Turn, TurnStep,
+    format_patron_desc, weekly_medal_name_key, weekly_medal_reward, ActiveTool, Booster, CellPos,
+    ClearPreview, DailyBountyKind, I18nCatalog, LevelOutcome, LevelSession, ResourceBundle, Turn,
+    TurnStep,
 };
 
 pub(super) const PARTICLES_PER_CLEARED_TILE: usize = 9;
@@ -56,6 +57,29 @@ pub(super) const HINT_IDLE_SECS: f32 = 5.0;
 pub(super) const LOW_MOVES_THRESHOLD: u32 = 3;
 pub(super) const FLOATING_TEXT_LIFETIME_SECS: f32 = 0.85;
 pub(super) const FLOATING_TEXT_RISE_SPEED_PX: f32 = 58.0;
+/// Time a short board toast stays up, and the time the longest one gets.
+pub(super) const BOARD_TOAST_MIN_LIFETIME_SECS: f32 = 2.4;
+pub(super) const BOARD_TOAST_MAX_LIFETIME_SECS: f32 = 5.0;
+/// Message lengths, in characters, at which those two times apply.
+pub(super) const BOARD_TOAST_SHORT_CHARS: usize = 40;
+pub(super) const BOARD_TOAST_LONG_CHARS: usize = 120;
+/// Share of the lifetime after which a board toast starts fading.
+pub(super) const BOARD_TOAST_FADE_START: f32 = 0.75;
+pub(super) const BOARD_TOAST_RISE_PX: f32 = 40.0;
+pub(super) const BOARD_TOAST_PANEL_ALPHA: f32 = 0.85;
+pub(super) const BOARD_TOAST_BORDER_PX: f32 = 1.5;
+pub(super) const BOARD_TOAST_PADDING_X_PX: f32 = 14.0;
+pub(super) const BOARD_TOAST_PADDING_Y_PX: f32 = 8.0;
+/// On a landscape phone, a toast taller than this many lines is set in the body size.
+pub(super) const BOARD_TOAST_PHONE_MAX_LINES: f32 = 2.0;
+/// Line height of a text, as a multiple of its font size.
+pub(super) const BOARD_TOAST_LINE_HEIGHT: f32 = 1.2;
+/// Above the HUD root, so that the toast reads over the board.
+pub(super) const BOARD_TOAST_Z: i32 = 1;
+pub(super) const BOARD_TOAST_FONT_SIZE: f32 = 28.0;
+/// Widest a board toast may be, as a share of the window width. It also stays within the board,
+/// which the side panels of a landscape screen never cover.
+pub(super) const BOARD_TOAST_MAX_WIDTH_RATIO: f32 = 0.86;
 pub(super) const SHAKE_DURATION_SECS: f32 = 0.18;
 pub(super) const SHAKE_AMPLITUDE_PX: f32 = 6.5;
 
@@ -132,6 +156,84 @@ pub struct Match3OverdriveText;
 #[derive(Component)]
 pub struct Match3TooltipText;
 
+fn tool_count_key(tool: ActiveTool) -> &'static str {
+    match tool {
+        ActiveTool::Mjolnir => "match3.tool.mjolnir",
+        ActiveTool::SurtrEmber => "match3.tool.surtr_ember",
+        ActiveTool::LokiShuffle => "match3.tool.loki_shuffle",
+        ActiveTool::ThorBolt => "match3.tool.thor_bolt",
+        ActiveTool::BifrostPrism => "match3.tool.bifrost_prism",
+        ActiveTool::DrakkarCharge => "match3.tool.drakkar_charge",
+    }
+}
+
+/// How long the village shows what a forfeited Gauntlet paid.
+const FORFEIT_NOTICE_SECS: f32 = 4.5;
+const FORFEIT_ITEMS_PER_LINE: usize = 2;
+
+/// One "+amount resource" text per non-zero resource of the bundle.
+fn resource_items(i18n: &I18nCatalog, res: ResourceBundle) -> Vec<String> {
+    [
+        (res.wood, "resources.label.wood"),
+        (res.stone, "resources.label.stone"),
+        (res.gold, "resources.label.gold"),
+        (res.mead, "resources.label.mead"),
+    ]
+    .into_iter()
+    .filter(|(amount, _)| *amount > 0)
+    .map(|(amount, label)| {
+        i18n.t_fmt(
+            "city.panel.reward.item",
+            &[
+                ("amount", amount.to_string()),
+                ("resource", i18n.t(label).to_string()),
+            ],
+        )
+    })
+    .collect()
+}
+
+/// The village notice for a Gauntlet left by retreating.
+fn forfeit_text(i18n: &I18nCatalog, rewards: ResourceBundle, glory: u32) -> String {
+    let mut items = Vec::new();
+    if glory > 0 {
+        items.push(i18n.t_fmt("city.panel.reward.glory", &[("glory", glory.to_string())]));
+    }
+    items.extend(resource_items(i18n, rewards));
+    // The village banner does not wrap by itself, so the list is broken into short lines.
+    let comma = i18n.t("ui.separator.comma");
+    let reward = items
+        .chunks(FORFEIT_ITEMS_PER_LINE)
+        .map(|line| line.join(comma))
+        .collect::<Vec<_>>()
+        .join("\n");
+    i18n.t_fmt("match3.gauntlet.forfeited", &[("reward", reward)])
+}
+
+/// What restarting a medalled Weekly run banked: the medal, its Glory, resources and tools.
+fn banked_toast_text(i18n: &I18nCatalog, receipt: &WeeklyReceipt) -> String {
+    let medal = i18n.t(weekly_medal_name_key(receipt.medal)).to_string();
+    let mut items = Vec::new();
+    if receipt.glory > 0 {
+        let glory = receipt.glory.to_string();
+        items.push(i18n.t_fmt("city.panel.reward.glory", &[("glory", glory)]));
+    }
+    items.extend(resource_items(i18n, receipt.rewards));
+    for tier in receipt.medal_before.saturating_add(1)..=receipt.medal {
+        if let (_, Some(tool), _) = weekly_medal_reward(tier) {
+            items.push(i18n.t_fmt(tool_count_key(tool), &[("count", "1".to_string())]));
+        }
+    }
+    if items.is_empty() {
+        return i18n.t_fmt("match3.weekly.banked_plain", &[("medal", medal)]);
+    }
+    let reward = items.join(i18n.t("ui.separator.comma"));
+    i18n.t_fmt(
+        "match3.weekly.banked",
+        &[("medal", medal), ("reward", reward)],
+    )
+}
+
 pub(super) fn tool_hint_key(tool: ActiveTool) -> &'static str {
     match tool {
         ActiveTool::Mjolnir => "match3.tool.hint.mjolnir",
@@ -186,6 +288,22 @@ pub struct FloatingScoreShadow {
     pub base_alpha: f32,
 }
 
+/// A message laid over the board. It is plain UI without `Interaction`, so taps go through.
+#[derive(Component)]
+pub struct BoardToast {
+    pub elapsed: f32,
+    pub lifetime: f32,
+    /// Offset of the board centre from the screen centre, positive upwards.
+    pub center_y: f32,
+}
+
+/// The dark panel behind the text of a `BoardToast`.
+#[derive(Component)]
+pub struct BoardToastPanel;
+
+#[derive(Component)]
+pub struct BoardToastText;
+
 /// Expanding lightning beam, shockwave ring, or runic mandala VFX for boosters and active tools.
 #[derive(Component)]
 pub struct BlastBeam {
@@ -196,7 +314,7 @@ pub struct BlastBeam {
     pub end_scale: f32,
 }
 
-/// Flickering warm light halo aligned to the wall torches in `match3_bg.png`.
+/// Flickering warm light halo aligned to the wall torches of the painted backdrop.
 #[derive(Component)]
 pub struct SanctuaryTorchGlow {
     pub norm_x: f32,
@@ -350,6 +468,8 @@ pub struct Match3InputState {
     pub tile_size: f32,
     pub cell_step: f32,
     pub board_origin: Vec2,
+    pub window_width: f32,
+    pub board_width: f32,
     pub board_center_y: f32,
     pub hud_mode: HudLayoutMode,
     pub side_rail_width_px: f32,
@@ -371,6 +491,8 @@ pub struct Match3InputState {
     pub confirm_loki_shuffle: bool,
     pub confirm_restart: bool,
     pub skip_valhalla: bool,
+    /// The end-of-level move bonus popup was already shown.
+    pub valhalla_bonus_shown: bool,
     pub reduced_motion: bool,
     pub idle_secs: f32,
     pub hint_pair: Option<(CellPos, CellPos)>,
@@ -729,6 +851,8 @@ pub(super) fn compute_board_layout(
     let board_h = step * rows as f32;
     let center_y_offset = (bottom_reserved - top_reserved) * 0.5;
     layout.board_center_y = center_y_offset;
+    layout.window_width = win_w;
+    layout.board_width = board_w;
     layout.board_origin = Vec2::new(
         -board_w * 0.5 + step * 0.5,
         board_h * 0.5 - step * 0.5 + center_y_offset,
@@ -808,6 +932,12 @@ pub(super) fn spawn_board_static_sprites(
         Sprite {
             image: vfx.board_frame.clone(),
             custom_size: Some(Vec2::new(board_w, board_h)),
+            image_mode: SpriteImageMode::Sliced(TextureSlicer {
+                border: BorderRect::square(BOARD_FRAME_SLICE_PX),
+                center_scale_mode: SliceScaleMode::Stretch,
+                sides_scale_mode: SliceScaleMode::Stretch,
+                ..default()
+            }),
             ..default()
         },
         Transform::from_xyz(0.0, center_y, Z_BOARD_BG),
@@ -1399,10 +1529,7 @@ fn execute_patron_fury(
     else {
         return;
     };
-    ctx_ref
-        .city
-        .daily_bounties
-        .ensure_for_day(crate::state::today_day_index());
+    ctx_ref.roll_daily_bounties(crate::state::today_day_index());
     ctx_ref
         .city
         .daily_bounties
@@ -1459,14 +1586,22 @@ fn execute_patron_fury(
     }
 }
 
+/// Swap to suggest on the running board. Trials are puzzles, so they only get a legal swap and
+/// never the one that helps most.
+fn suggested_swap(ctx: &GameContext) -> Option<(CellPos, CellPos)> {
+    let session = ctx.active_session.as_ref()?;
+    if session.is_trial {
+        session.board.find_best_hint_move()
+    } else {
+        session.best_hint_move(&ctx.data.balance)
+    }
+}
+
 fn request_board_hint(ctx: &GameContext, input_state: &mut Match3InputState) -> bool {
     input_state.clear_hint();
     input_state.idle_secs = HINT_IDLE_SECS;
     input_state.hint_checked = true;
-    input_state.hint_pair = ctx
-        .active_session
-        .as_ref()
-        .and_then(|s| s.board.find_best_hint_move());
+    input_state.hint_pair = suggested_swap(ctx);
     input_state.hint_pair.is_some()
 }
 
@@ -1864,30 +1999,24 @@ pub fn handle_match3_hud_buttons(
                     input_state.dirty_hud = true;
                     continue;
                 }
-                let was_expedition = ctx
-                    .active_session
-                    .as_ref()
-                    .map(|s| {
-                        s.level.building_id == wyrdstone_core::expedition::EXPEDITION_BUILDING_ID
-                    })
-                    .unwrap_or(false);
-                if was_expedition {
-                    ctx.active_expedition = None;
-                }
                 if ctx
                     .active_session
-                    .as_ref()
-                    .is_some_and(|s| s.level.building_id == wyrdstone_core::GAUNTLET_BUILDING_ID)
+                    .as_mut()
+                    .is_some_and(|s| s.bank_weekly_run())
                 {
-                    ctx.active_gauntlet = None;
+                    anim::finalize_level_transition(
+                        &mut commands,
+                        &mut ctx,
+                        &sound_bank,
+                        &mut input_state,
+                        &mut next_state,
+                    );
+                    return;
                 }
-                let is_trial_retreat = ctx.active_session.as_ref().is_some_and(|s| s.is_trial);
-                if !is_trial_retreat {
-                    ctx.city.reset_win_streak();
+                if let Some((rewards, glory)) = ctx.abandon_active_session() {
+                    ctx.celebration_message = Some(forfeit_text(&ctx.data.i18n, rewards, glory));
+                    ctx.celebration_timer_secs = FORFEIT_NOTICE_SECS;
                 }
-                ctx.persist();
-                ctx.active_session = None;
-                ctx.armed_tool = None;
                 ctx.active_modal = ActiveModal::None;
                 scroll_mem.modal_offset_y = 0.0;
                 next_state.set(AppState::FjordCity);
@@ -2018,6 +2147,10 @@ pub fn handle_match3_hud_buttons(
                 input_state.dirty_hud = true;
             }
             Match3UiAction::RestartBoard => {
+                // A won board is not recorded yet during the celebration.
+                if matches!(input_state.phase, BoardAnimPhase::VictoryCelebration { .. }) {
+                    continue;
+                }
                 let is_trial_now = ctx.active_session.as_ref().is_some_and(|s| s.is_trial);
                 if !is_trial_now && !input_state.confirm_restart {
                     input_state.confirm_restart = true;
@@ -2026,16 +2159,31 @@ pub fn handle_match3_hud_buttons(
                     continue;
                 }
                 input_state.confirm_restart = false;
-                let prev_streak = ctx.city.stats.win_streak;
-                if !is_trial_now {
-                    ctx.city.reset_win_streak();
-                }
                 if ctx.active_level_id.is_some() {
-                    let res = ctx.restart_active_level();
+                    let res = ctx.restart_board();
+                    if let Ok(Some(receipt)) = res {
+                        anim::spawn_board_toast(
+                            &mut commands,
+                            banked_toast_text(&ctx.data.i18n, &receipt),
+                            &input_state,
+                        );
+                    }
+                    if let Err(err_key) = res {
+                        // The toast is drawn on the board, under the pause menu.
+                        ctx.active_modal = ActiveModal::None;
+                        anim::spawn_board_toast(
+                            &mut commands,
+                            ctx.data.i18n.t(err_key).to_string(),
+                            &input_state,
+                        );
+                        input_state.dirty_hud = true;
+                    }
                     if res.is_ok() {
                         *input_state = Match3InputState {
                             reduced_motion: ctx.reduced_motion,
                             hud_mode: input_state.hud_mode,
+                            window_width: input_state.window_width,
+                            board_width: input_state.board_width,
                             side_rail_width_px: input_state.side_rail_width_px,
                             last_fullscreen: input_state.last_fullscreen,
                             measured_top_hud_px: input_state.measured_top_hud_px,
@@ -2051,13 +2199,10 @@ pub fn handle_match3_hud_buttons(
                         scroll_mem.right_rail_offset_y = 0.0;
                         play_sfx(&mut commands, &sound_bank, SfxKind::Swap);
                     } else {
-                        ctx.city.stats.win_streak = prev_streak;
                         play_sfx(&mut commands, &sound_bank, SfxKind::Invalid);
                         haptics.send(HapticEvent(HapticKind::Error));
                         input_state.dirty_hud = true;
                     }
-                } else {
-                    ctx.city.stats.win_streak = prev_streak;
                 }
             }
             Match3UiAction::TriggerFury => {
@@ -2988,6 +3133,32 @@ pub fn sync_match3_visuals(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn banked_and_forfeited_notices_list_the_resources_paid() {
+        let i18n = wyrdstone_core::GameDataBundle::load_bundled(wyrdstone_core::Language::En)
+            .expect("bundled data")
+            .i18n;
+        let rewards = ResourceBundle {
+            wood: 40,
+            gold: 70,
+            ..Default::default()
+        };
+        let receipt = WeeklyReceipt {
+            medal: 3,
+            is_new_best: false,
+            rewards,
+            glory: 0,
+            glory_paid_early: 0,
+            medal_before: 3,
+        };
+        for text in [
+            banked_toast_text(&i18n, &receipt),
+            forfeit_text(&i18n, rewards, 0),
+        ] {
+            assert!(text.contains("+40 Timber, +70 Gold"), "{text}");
+        }
+    }
 
     #[test]
     fn clear_hint_flags_board_dirty_only_when_a_hint_was_showing() {

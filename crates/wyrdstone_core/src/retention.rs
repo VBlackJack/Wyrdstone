@@ -17,7 +17,8 @@
 //! Retention systems: Valhalla Flame win streaks, Last Stand, Offline Vault, Daily Bounties, and free Skald's Path.
 
 use crate::board::ActiveTool;
-use crate::city::{ResourceBundle, ToolInventory};
+use crate::city::{CityState, ResourceBundle, ToolInventory};
+use crate::save::GameDataBundle;
 use serde::{Deserialize, Serialize};
 
 /// Extra moves granted by Last Stand on move-limited defeat.
@@ -398,20 +399,108 @@ impl DailyBounty {
     }
 }
 
+/// How far back the clock may step while the stored bounty day is kept.
+pub const CLOCK_TOLERANCE_DAYS: u64 = 1;
+/// How far back the clock may step while the stored challenge week is kept.
+pub const CLOCK_TOLERANCE_WEEKS: u64 = 1;
+/// Paid claims remembered for boards that were replaced.
+const CLAIM_LOG_LEN: usize = 32;
+
+/// Days a daily reward was paid on, kept as ranges so that a long run of days stays small.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaidDays(Vec<(u64, u64)>);
+
+impl PaidDays {
+    pub fn contains(&self, day: u64) -> bool {
+        self.0.iter().any(|&(from, to)| (from..=to).contains(&day))
+    }
+
+    pub fn insert(&mut self, day: u64) {
+        if self.contains(day) {
+            return;
+        }
+        let (mut from, mut to) = (day, day);
+        self.0.retain(|&(start, end)| {
+            let adjacent = end.saturating_add(1) == day || day.saturating_add(1) == start;
+            if adjacent {
+                from = from.min(start);
+                to = to.max(end);
+            }
+            !adjacent
+        });
+        self.0.push((from, to));
+        let excess = self.0.len().saturating_sub(CLAIM_LOG_LEN);
+        self.0.drain(..excess);
+    }
+}
+
 /// Deterministic set of 3 rotating daily contracts keyed by UTC day index.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DailyBountyBoard {
     pub day_index: u64,
     pub bounties: Vec<DailyBounty>,
+    /// Bounties already claimed on boards that were replaced, so no day pays twice.
+    #[serde(default)]
+    pub claimed_log: Vec<(u64, DailyBountyKind)>,
+    /// The board last replaced, which comes back if its own day does.
+    #[serde(default)]
+    pub set_aside: Option<SetAsideBoard>,
+}
+
+/// A bounty board waiting for its day.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetAsideBoard {
+    pub day_index: u64,
+    pub bounties: Vec<DailyBounty>,
 }
 
 impl DailyBountyBoard {
-    /// Generates 3 distinct deterministic bounties when the UTC day changes.
+    /// Whether `day_index` replaces the board: a later day, or one so far back that the stored
+    /// day can only come from a clock that was ahead.
+    pub fn is_replaced_by(&self, day_index: u64) -> bool {
+        self.bounties.is_empty()
+            || day_index > self.day_index
+            || day_index.saturating_add(CLOCK_TOLERANCE_DAYS) < self.day_index
+    }
+
+    /// Generates 3 distinct deterministic bounties for a new UTC day. A clock set back by no more
+    /// than `CLOCK_TOLERANCE_DAYS` keeps the current board and its progress.
     pub fn ensure_for_day(&mut self, day_index: u64) {
-        if self.day_index == day_index && !self.bounties.is_empty() {
+        if !self.is_replaced_by(day_index) {
             return;
         }
+        for bounty in self.bounties.iter().filter(|b| b.claimed) {
+            let entry = (self.day_index, bounty.kind);
+            if !self.claimed_log.contains(&entry) {
+                self.claimed_log.push(entry);
+            }
+        }
+        let excess = self.claimed_log.len().saturating_sub(CLAIM_LOG_LEN);
+        self.claimed_log.drain(..excess);
+
+        let returning = self.set_aside.take_if(|board| board.day_index == day_index);
+        // An untouched board has nothing to come back for and must not take the slot.
+        let played = |bounties: &[DailyBounty]| bounties.iter().any(|b| b.progress > 0);
+        let keep = played(&self.bounties)
+            && (returning.is_some()
+                || day_index < self.day_index
+                || self.set_aside.as_ref().is_none_or(|board| {
+                    self.day_index >= board.day_index || !played(&board.bounties)
+                }));
+        if keep {
+            self.set_aside = Some(SetAsideBoard {
+                day_index: self.day_index,
+                bounties: std::mem::take(&mut self.bounties),
+            });
+        }
         self.day_index = day_index;
+        if let Some(board) = returning {
+            self.bounties = board.bounties;
+            for bounty in &mut self.bounties {
+                bounty.claimed |= self.claimed_log.contains(&(day_index, bounty.kind));
+            }
+            return;
+        }
         self.bounties.clear();
         let mut pool = DailyBountyKind::ALL.to_vec();
         let mut state = day_index
@@ -426,7 +515,7 @@ impl DailyBountyBoard {
                 kind,
                 target: kind.target(),
                 progress: 0,
-                claimed: false,
+                claimed: self.claimed_log.contains(&(day_index, kind)),
                 skald_xp: 45,
                 reward: kind.reward(),
             });
@@ -459,10 +548,16 @@ impl DailyBountyBoard {
     }
 
     pub fn sanitize(&mut self) {
-        self.bounties.truncate(3);
-        for b in &mut self.bounties {
-            b.target = b.target.max(1);
-            b.progress = b.progress.min(b.target);
+        let clamp = |bounties: &mut Vec<DailyBounty>| {
+            bounties.truncate(3);
+            for b in bounties {
+                b.target = b.target.max(1);
+                b.progress = b.progress.min(b.target);
+            }
+        };
+        clamp(&mut self.bounties);
+        if let Some(board) = &mut self.set_aside {
+            clamp(&mut board.bounties);
         }
     }
 }
@@ -1136,6 +1231,9 @@ pub const fn weekly_medal_for_score(score: u32) -> u8 {
     }
 }
 
+/// Medal tier that completes the Weekly Seeded Challenge and earns its third star.
+pub const WEEKLY_GOLD_MEDAL: u8 = 3;
+
 /// Returns the localization key for Weekly Seeded Challenge medal tier `0..=4`.
 pub const fn weekly_medal_name_key(medal: u8) -> &'static str {
     match medal {
@@ -1209,16 +1307,50 @@ pub struct WeeklyChallengeState {
     pub week_index: u64,
     pub best_score: u32,
     pub claimed_medal: u8,
+    /// Medals already paid for other weeks, so no week pays twice.
+    #[serde(default)]
+    pub claimed_log: Vec<(u64, u8)>,
+    /// The record last replaced, as `(week, best_score, claimed_medal)`, which comes back if
+    /// its own week does.
+    #[serde(default)]
+    pub set_aside: Option<(u64, u32, u8)>,
 }
 
 impl WeeklyChallengeState {
-    /// Resets weekly record and medal progression when a new UTC week starts.
+    /// Resets the weekly record when the UTC week changes. A clock set back by no more than
+    /// `CLOCK_TOLERANCE_WEEKS` keeps the current record.
     pub fn ensure_for_week(&mut self, week_index: u64) {
-        if self.week_index != week_index {
-            self.week_index = week_index;
-            self.best_score = 0;
-            self.claimed_medal = 0;
+        let kept = week_index <= self.week_index
+            && week_index.saturating_add(CLOCK_TOLERANCE_WEEKS) >= self.week_index;
+        if kept {
+            return;
         }
+        if self.claimed_medal > 0 {
+            let left = self.week_index;
+            self.claimed_log.retain(|&(week, _)| week != left);
+            self.claimed_log.push((left, self.claimed_medal));
+            let excess = self.claimed_log.len().saturating_sub(CLAIM_LOG_LEN);
+            self.claimed_log.drain(..excess);
+        }
+        let returning = self.set_aside.take_if(|&mut (week, ..)| week == week_index);
+        let played = self.best_score > 0 || self.claimed_medal > 0;
+        let keep = played
+            && (returning.is_some()
+                || week_index < self.week_index
+                || self
+                    .set_aside
+                    .is_none_or(|(week, ..)| self.week_index >= week));
+        if keep {
+            self.set_aside = Some((self.week_index, self.best_score, self.claimed_medal));
+        }
+        self.week_index = week_index;
+        let (best_score, medal) = returning.map_or((0, 0), |(_, score, medal)| (score, medal));
+        self.best_score = best_score;
+        self.claimed_medal = self
+            .claimed_log
+            .iter()
+            .find(|&&(week, _)| week == week_index)
+            .map_or(medal, |&(_, logged)| logged.max(medal));
     }
 
     /// Records a Weekly Challenge run, granting any newly reached medal tier rewards once per week.
@@ -1230,12 +1362,18 @@ impl WeeklyChallengeState {
         tools: &mut ToolInventory,
         glory: &mut u32,
     ) -> (u8, bool, ResourceBundle, u32) {
-        self.ensure_for_week(week_index);
+        // A finished run never moves the stored week back.
+        if week_index > self.week_index {
+            self.ensure_for_week(week_index);
+        }
+        let reached = weekly_medal_for_score(score);
+        if week_index < self.week_index {
+            return (reached, false, ResourceBundle::default(), 0);
+        }
         let is_new_best = score > self.best_score;
         if is_new_best {
             self.best_score = score;
         }
-        let reached = weekly_medal_for_score(score);
         let mut bonus_res = ResourceBundle::default();
         let mut bonus_glory = 0u32;
         if reached > self.claimed_medal {
@@ -1256,7 +1394,179 @@ impl WeeklyChallengeState {
 
     pub fn sanitize(&mut self) {
         self.claimed_medal = self.claimed_medal.min(4);
+        if let Some((_, _, medal)) = &mut self.set_aside {
+            *medal = (*medal).min(4);
+        }
     }
+}
+
+/// Where a reward waiting to be claimed sits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RewardSource {
+    Quest,
+    LoginTribute,
+    Bounties,
+    Feats,
+    Collections,
+}
+
+/// The single action worth doing next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NextGoalKind {
+    ClaimReward(RewardSource),
+    UpgradeBuilding { building_id: String },
+    Quest { quest_id: String },
+    EndlessDecree,
+    DailyTrial,
+    BossRaid { boss_id: String },
+    Wonder,
+}
+
+/// A goal and its progress; `current == target` means it can be completed right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NextGoal {
+    pub kind: NextGoalKind,
+    pub current: u32,
+    pub target: u32,
+}
+
+impl NextGoal {
+    fn ready(kind: NextGoalKind) -> Self {
+        Self {
+            kind,
+            current: 1,
+            target: 1,
+        }
+    }
+
+    /// Progress toward the goal in `0.0..=1.0`.
+    pub fn fraction(&self) -> f32 {
+        (self.current as f32 / self.target.max(1) as f32).clamp(0.0, 1.0)
+    }
+}
+
+/// Picks the next useful action: a claimable reward, then an affordable upgrade, the active
+/// quest step, today's Daily Trial, a boss within reach and the wonder.
+///
+/// The endless decree never runs out, so it only fills in when nothing else is left.
+pub fn next_goal(city: &CityState, data: &GameDataBundle, today: u64) -> Option<NextGoal> {
+    claimable_reward(city, data, today)
+        .map(|source| NextGoal::ready(NextGoalKind::ClaimReward(source)))
+        .or_else(|| affordable_upgrade(city, data))
+        .or_else(|| quest_step(city, data))
+        .or_else(|| daily_trial(city, today))
+        .or_else(|| next_boss(city, data))
+        .or_else(|| wonder_step(city, data))
+        .or_else(|| decree_step(city, data))
+}
+
+fn claimable_reward(city: &CityState, data: &GameDataBundle, today: u64) -> Option<RewardSource> {
+    let quest_ready = match city.active_quest(&data.quests) {
+        Some(quest) => city.is_quest_ready(quest),
+        None => city.is_endless_decree_ready(&data.quests),
+    };
+    if quest_ready {
+        Some(RewardSource::Quest)
+    } else if city.stats.total_victories > 0 && city.is_login_tribute_available(today) {
+        Some(RewardSource::LoginTribute)
+    } else if city.claimable_bounties_and_pass_count() > 0 {
+        Some(RewardSource::Bounties)
+    } else if city.claimable_achievement_count(
+        &data.achievements,
+        &data.buildings,
+        data.bosses.len(),
+    ) > 0
+    {
+        Some(RewardSource::Feats)
+    } else if city.claimable_collection_count(&data.collections) > 0 {
+        Some(RewardSource::Collections)
+    } else {
+        None
+    }
+}
+
+fn affordable_upgrade(city: &CityState, data: &GameDataBundle) -> Option<NextGoal> {
+    data.buildings
+        .iter()
+        .find(|b| {
+            city.is_building_unlocked(b)
+                && city
+                    .next_upgrade_cost(b)
+                    .is_some_and(|cost| city.resources.can_afford(&cost))
+        })
+        .map(|b| {
+            NextGoal::ready(NextGoalKind::UpgradeBuilding {
+                building_id: b.id.clone(),
+            })
+        })
+}
+
+fn quest_step(city: &CityState, data: &GameDataBundle) -> Option<NextGoal> {
+    let quest = city.active_quest(&data.quests)?;
+    let (current, target) = city.quest_progress(quest);
+    Some(NextGoal {
+        kind: NextGoalKind::Quest {
+            quest_id: quest.id.clone(),
+        },
+        current,
+        target,
+    })
+}
+
+fn decree_step(city: &CityState, data: &GameDataBundle) -> Option<NextGoal> {
+    city.is_endless_decree_active(&data.quests)
+        .then(|| NextGoal {
+            kind: NextGoalKind::EndlessDecree,
+            current: city
+                .endless_decree
+                .progress
+                .min(city.endless_decree.target()),
+            target: city.endless_decree.target(),
+        })
+}
+
+fn daily_trial(city: &CityState, today: u64) -> Option<NextGoal> {
+    let open = city.is_mode_unlocked(PlayMode::DailyTrial) && city.is_daily_available(today);
+    open.then_some(NextGoal {
+        kind: NextGoalKind::DailyTrial,
+        current: 0,
+        target: 1,
+    })
+}
+
+fn next_boss(city: &CityState, data: &GameDataBundle) -> Option<NextGoal> {
+    if !city.is_mode_unlocked(PlayMode::BossRaids) {
+        return None;
+    }
+    let boss = data.bosses.iter().find(|boss| {
+        !city.defeated_bosses.contains(&boss.id) && city.glory >= boss.required_glory
+    })?;
+    Some(NextGoal {
+        kind: NextGoalKind::BossRaid {
+            boss_id: boss.id.clone(),
+        },
+        current: u32::try_from(city.defeated_bosses.len()).unwrap_or(u32::MAX),
+        target: u32::try_from(data.bosses.len()).unwrap_or(u32::MAX),
+    })
+}
+
+fn wonder_step(city: &CityState, data: &GameDataBundle) -> Option<NextGoal> {
+    if !city.is_wonder_unlocked(&data.buildings) {
+        return None;
+    }
+    let cost = city.next_wonder_cost()?;
+    let have = &city.resources;
+    let parts = [
+        (have.wood, cost.wood),
+        (have.stone, cost.stone),
+        (have.gold, cost.gold),
+        (have.mead, cost.mead),
+    ];
+    Some(NextGoal {
+        kind: NextGoalKind::Wonder,
+        current: parts.iter().map(|&(h, c)| h.min(c)).sum(),
+        target: parts.iter().map(|&(_, c)| c).sum(),
+    })
 }
 
 #[cfg(test)]
@@ -1373,5 +1683,85 @@ mod tests {
             .is_some());
         assert_eq!(tools.mjolnir, 1);
         assert_eq!(pass.claimable_count(), 0);
+    }
+
+    /// A village with nothing to claim, build, raid or raise, on day `TODAY`.
+    fn idle_city(data: &GameDataBundle) -> CityState {
+        let mut city = CityState::new(&data.balance);
+        city.resources = ResourceBundle::default();
+        city.last_login_claim_day = Some(TODAY);
+        city.stats.last_daily_day_index = TODAY;
+        city.claimed_quests = data.quests.iter().map(|q| q.id.clone()).collect();
+        city.claimed_achievements = data.achievements.iter().map(|a| a.id.clone()).collect();
+        city
+    }
+
+    const TODAY: u64 = 20_000;
+
+    fn bundle() -> GameDataBundle {
+        GameDataBundle::load_bundled(crate::i18n::Language::En).expect("bundled data")
+    }
+
+    fn goal_kind(city: &CityState, data: &GameDataBundle) -> Option<NextGoalKind> {
+        next_goal(city, data, TODAY).map(|g| g.kind)
+    }
+
+    #[test]
+    fn next_goal_follows_the_priority_order() {
+        let data = bundle();
+        let mut city = idle_city(&data);
+        city.stats.total_victories = 10;
+        city.glory = 10_000;
+        city.stats.last_daily_day_index = TODAY - 1;
+        city.claimed_quests
+            .remove(&data.quests[data.quests.len() - 1].id);
+        city.resources = ResourceBundle {
+            wood: 100_000,
+            stone: 100_000,
+            gold: 100_000,
+            mead: 100_000,
+        };
+        city.last_login_claim_day = Some(TODAY - 1);
+
+        assert_eq!(
+            goal_kind(&city, &data),
+            Some(NextGoalKind::ClaimReward(RewardSource::LoginTribute))
+        );
+        city.last_login_claim_day = Some(TODAY);
+        assert!(matches!(
+            goal_kind(&city, &data),
+            Some(NextGoalKind::UpgradeBuilding { .. })
+        ));
+        city.resources = ResourceBundle::default();
+        assert!(matches!(
+            goal_kind(&city, &data),
+            Some(NextGoalKind::Quest { .. })
+        ));
+    }
+
+    #[test]
+    fn next_goal_offers_daily_boss_wonder_then_decree_once_quests_are_done() {
+        let data = bundle();
+        let mut city = idle_city(&data);
+        city.stats.total_victories = 10;
+        city.glory = 10_000;
+        city.stats.last_daily_day_index = TODAY - 1;
+        for building in &data.buildings {
+            city.building_tiers
+                .insert(building.id.clone(), building.max_tier);
+        }
+
+        assert_eq!(goal_kind(&city, &data), Some(NextGoalKind::DailyTrial));
+        city.stats.last_daily_day_index = TODAY;
+        assert!(matches!(
+            goal_kind(&city, &data),
+            Some(NextGoalKind::BossRaid { .. })
+        ));
+        city.defeated_bosses = data.bosses.iter().map(|b| b.id.clone()).collect();
+        let goal = next_goal(&city, &data, TODAY).expect("wonder goal");
+        assert_eq!(goal.kind, NextGoalKind::Wonder);
+        assert!(goal.fraction() < 1.0);
+        city.wonder_stage = u8::MAX;
+        assert_eq!(goal_kind(&city, &data), Some(NextGoalKind::EndlessDecree));
     }
 }

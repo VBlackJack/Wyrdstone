@@ -18,6 +18,8 @@
 
 mod art_util;
 mod audio;
+#[cfg(feature = "dev-capture")]
+mod capture;
 mod city_ui;
 mod fjord_art;
 mod match3_scene;
@@ -40,7 +42,7 @@ use bevy::window::MonitorSelection;
 use bevy::window::{MonitorSelection, WindowMode};
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::window::{WindowPosition, WindowResizeConstraints, WindowResolution};
-use state::{tick_energy_regen, AppState, GameContext};
+use state::{tick_energy_regen, watch_wall_clock, AppState, GameContext};
 use theme::COLOR_BG_DEEP;
 #[cfg(not(target_arch = "wasm32"))]
 use theme::{WINDOW_DEFAULT_HEIGHT, WINDOW_DEFAULT_WIDTH, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH};
@@ -75,6 +77,8 @@ pub fn run_app() {
                 ..default()
             },
             resizable: true,
+            // The visual review tool renders off-screen and must not take over the desktop.
+            visible: !cfg!(feature = "dev-capture"),
             ..default()
         }),
         ..default()
@@ -131,6 +135,7 @@ pub fn run_app() {
         .init_resource::<platform::SafeAreaInsets>()
         .add_event::<platform::HapticEvent>()
         .init_resource::<scroll::UiScrollMemory>()
+        .init_resource::<title_ui::TitleArt>()
         .init_state::<AppState>();
     ui_style::install_box_shadow_cull_guard(&mut app);
 
@@ -157,6 +162,8 @@ pub fn run_app() {
             platform::sync_android_safe_area.before(InputSystem),
         );
     }
+    // First in the frame, so a wake-up is credited before anything saves.
+    app.add_systems(First, watch_wall_clock);
     app.add_systems(
         Update,
         (
@@ -166,6 +173,7 @@ pub fn run_app() {
             scroll::handle_ui_scroll,
             ui_style::tick_screen_fades,
             ui_style::animate_button_feedback,
+            ui_style::fit_cover_images,
             platform::handle_haptic_events,
         ),
     )
@@ -198,14 +206,16 @@ pub fn run_app() {
             city_ui::handle_city_buttons,
             city_ui::update_city_hover_tooltip,
             city_ui::sync_map_building_layout,
+            city_ui::sync_card_and_dock,
             city_ui::animate_fjord_harvest_orbs,
+            ui_style::compact_short_inspector,
         )
             .chain()
             .run_if(in_state(AppState::FjordCity)),
     )
     .add_systems(
         PostUpdate,
-        city_ui::animate_city_ambience
+        (city_ui::animate_city_ambience, city_ui::animate_map_pins)
             .after(bevy::ui::UiSystem::Layout)
             .before(bevy::transform::TransformSystem::TransformPropagate)
             .run_if(in_state(AppState::FjordCity)),
@@ -226,8 +236,10 @@ pub fn run_app() {
             match3_scene::handle_match3_hud_buttons,
             match3_scene::handle_board_pointer_input,
             match3_scene::tick_board_animation,
+            match3_scene::secure_weekly_medal,
             match3_scene::sync_match3_visuals,
             match3_scene::animate_particles,
+            match3_scene::animate_board_toast,
         )
             .chain()
             .run_if(in_state(AppState::Match3)),
@@ -253,6 +265,8 @@ pub fn run_app() {
             .run_if(in_state(AppState::LevelResult)),
     )
     .add_systems(OnExit(AppState::LevelResult), result_ui::cleanup_result_ui);
+    #[cfg(feature = "dev-capture")]
+    capture::install(&mut app);
     app.run();
 }
 
@@ -369,8 +383,10 @@ mod system_param_tests {
         assert_system_valid(city_ui::handle_city_buttons);
         assert_system_valid(city_ui::update_city_hover_tooltip);
         assert_system_valid(city_ui::sync_map_building_layout);
+        assert_system_valid(city_ui::sync_card_and_dock);
         assert_system_valid(city_ui::animate_fjord_harvest_orbs);
         assert_system_valid(city_ui::animate_city_ambience);
+        assert_system_valid(city_ui::animate_map_pins);
         assert_system_valid(city_ui::cleanup_city_ui);
 
         // Match-3 systems
@@ -378,8 +394,10 @@ mod system_param_tests {
         assert_system_valid(match3_scene::handle_match3_hud_buttons);
         assert_system_valid(match3_scene::handle_board_pointer_input);
         assert_system_valid(match3_scene::tick_board_animation);
+        assert_system_valid(match3_scene::secure_weekly_medal);
         assert_system_valid(match3_scene::sync_match3_visuals);
         assert_system_valid(match3_scene::animate_particles);
+        assert_system_valid(match3_scene::animate_board_toast);
         assert_system_valid(match3_scene::cleanup_match3_scene);
 
         // Level Result systems

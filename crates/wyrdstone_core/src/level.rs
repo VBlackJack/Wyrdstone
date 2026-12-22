@@ -30,10 +30,11 @@ use crate::patron::{
     PatronGod, FURY_CHARGE_MAX, FURY_PER_COMBO_STEP, FURY_PER_OBSTACLE, FURY_PER_TILE,
 };
 use crate::retention::{
-    ValhallaFlameTier, ValkyrieAidTier, LAST_STAND_EXTRA_MOVES, LAST_STAND_EXTRA_SECS,
-    MAX_PATRON_DEVOTION_TIER, PATRON_DEVOTION_BOSS_DMG_PCT_AT_TIER5,
+    weekly_medal_for_score, ValhallaFlameTier, ValkyrieAidTier, LAST_STAND_EXTRA_MOVES,
+    LAST_STAND_EXTRA_SECS, MAX_PATRON_DEVOTION_TIER, PATRON_DEVOTION_BOSS_DMG_PCT_AT_TIER5,
     PATRON_DEVOTION_FURY_PCT_PER_TIER, PATRON_DEVOTION_SCORE_PCT_PER_TIER,
-    PATRON_DEVOTION_START_FURY_AT_TIER3, WEEKLY_CHALLENGE_BUILDING_ID, WEEKLY_MEDAL_THRESHOLDS,
+    PATRON_DEVOTION_START_FURY_AT_TIER3, WEEKLY_CHALLENGE_BUILDING_ID, WEEKLY_GOLD_MEDAL,
+    WEEKLY_MEDAL_THRESHOLDS,
 };
 use crate::trials::TrialDef;
 use crate::turn::{Turn, TurnStep};
@@ -43,6 +44,16 @@ use serde::{Deserialize, Serialize};
 
 /// Building identifier carried by procedurally generated Daily Trial levels.
 pub const DAILY_TRIAL_BUILDING_ID: &str = "daily_trial";
+/// UTC day a Daily Trial board was generated for, read back from its level id.
+pub fn daily_day_from_level_id(level_id: &str) -> Option<u64> {
+    level_id.strip_prefix("daily_")?.parse().ok()
+}
+
+/// UTC week a Weekly Challenge board was generated for, read back from its level id.
+pub fn weekly_week_from_level_id(level_id: &str) -> Option<u64> {
+    level_id.strip_prefix("weekly_")?.parse().ok()
+}
+
 /// Building / mode identifier carried by Valhalla Blitz arcade score-attack runs.
 pub const BLITZ_BUILDING_ID: &str = "valhalla_blitz";
 const DAILY_SEED_SALT: u64 = 0x5759_5244_5354_4F4E;
@@ -1119,11 +1130,39 @@ impl LevelSession {
     }
 
     /// True when the defeated player can invoke Last Stand once to continue this run.
+    ///
+    /// Never on the Gauntlet: its run is paid out the moment a stage is lost.
     pub fn can_use_last_stand(&self) -> bool {
         self.outcome == LevelOutcome::Defeat
             && !self.last_stand_used
             && !self.is_trial
             && !self.is_blitz
+            && self.level.building_id != GAUNTLET_BUILDING_ID
+    }
+
+    /// True on the Weekly Seeded Challenge, which is scored by medal tier.
+    pub fn is_weekly_challenge(&self) -> bool {
+        self.level.building_id == WEEKLY_CHALLENGE_BUILDING_ID
+    }
+
+    /// True while a running Weekly Challenge has at least a Bronze medal to keep.
+    pub fn can_bank_weekly_run(&self) -> bool {
+        self.is_weekly_challenge()
+            && self.outcome == LevelOutcome::InProgress
+            && weekly_medal_for_score(self.score) > 0
+    }
+
+    /// Ends a Weekly Challenge run early, keeping the medal already earned.
+    ///
+    /// Returns `false` (session untouched) below Bronze or outside a running weekly board.
+    /// Unplayed moves are forfeited so that quitting never pays a move bonus.
+    pub fn bank_weekly_run(&mut self) -> bool {
+        if !self.can_bank_weekly_run() {
+            return false;
+        }
+        self.moves_left = 0;
+        self.outcome = LevelOutcome::Victory;
+        true
     }
 
     /// Revives a defeated session once with bonus moves or time.
@@ -1191,6 +1230,15 @@ impl LevelSession {
         if let Some(boss) = self.boss.as_mut() {
             boss.stagger_enabled = true;
         }
+    }
+
+    /// Resizes the Divine Fury gauge, keeping the share already charged. Call it after the flat
+    /// starting bonuses, which are expressed for the default gauge.
+    pub fn set_fury_cost(&mut self, cost: u32) {
+        let cost = cost.max(1);
+        let scaled = u64::from(self.fury) * u64::from(cost) / u64::from(self.fury_max.max(1));
+        self.fury = scaled.min(u64::from(cost)) as u32;
+        self.fury_max = cost;
     }
 
     /// Adds charge toward Ragnarok Overdrive, igniting Overdrive when reaching `overdrive_max`.
@@ -1336,6 +1384,12 @@ impl LevelSession {
         }
     }
 
+    /// The swap that helps the unfinished objectives most, or the board's own hint when no
+    /// swap does. Reads the session only: no random draw, no state change.
+    pub fn best_hint_move(&self, balance: &BalanceConfig) -> Option<(CellPos, CellPos)> {
+        crate::hint::best_move(self, balance)
+    }
+
     /// Returns true when the Divine Fury gauge is fully charged and ready to unleash.
     pub fn can_trigger_fury(&self) -> bool {
         !self.is_trial && self.outcome == LevelOutcome::InProgress && self.fury >= self.fury_max
@@ -1363,12 +1417,13 @@ impl LevelSession {
         if !self.can_trigger_fury() {
             return (None, Vec::new());
         }
-        let (prepared, spawned) = self.board.apply_patron_fury_detailed(
-            self.patron,
-            tuning.thor_fury_strike_cells,
-            tuning.loki_fury_boosters,
-            rng,
-        );
+        let relics_wanted = self
+            .objectives
+            .iter()
+            .any(|p| matches!(p.objective, Objective::DropRelics { .. }) && p.done < p.target);
+        let (prepared, spawned) =
+            self.board
+                .apply_patron_fury_detailed(self.patron, tuning, relics_wanted, rng);
         let effective = match self.patron {
             PatronGod::Thor | PatronGod::Freya => prepared.is_some(),
             PatronGod::Loki => !spawned.is_empty(),
@@ -1425,7 +1480,8 @@ impl LevelSession {
             *remaining = (*remaining - dt_secs).max(0.0);
             let new_whole = remaining.ceil() as u32;
             if *remaining <= 0.0 {
-                self.outcome = if self.is_blitz {
+                // A Blitz run that never scored was not played, so it cannot be won.
+                self.outcome = if self.is_blitz && self.score > 0 {
                     LevelOutcome::Victory
                 } else {
                     LevelOutcome::Defeat
@@ -1720,6 +1776,10 @@ impl LevelSession {
         }
         let won = if let Some(boss) = &self.boss {
             boss.is_defeated()
+        } else if self.is_weekly_challenge() {
+            // The run goes on past Bronze: it stops early only at Gold.
+            let medal = weekly_medal_for_score(self.score);
+            medal >= WEEKLY_GOLD_MEDAL || (self.moves_left == 0 && medal > 0)
         } else {
             self.objectives.iter().all(ObjectiveProgress::is_complete)
         };
@@ -1749,6 +1809,9 @@ impl LevelSession {
                 BlitzMedal::Silver => 2,
                 BlitzMedal::Bronze | BlitzMedal::None => 1,
             };
+        }
+        if self.is_weekly_challenge() {
+            return weekly_medal_for_score(self.score).clamp(1, WEEKLY_GOLD_MEDAL);
         }
         let ratio = if self.initial_moves > 0 {
             self.moves_left as f32 / self.initial_moves as f32
