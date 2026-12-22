@@ -56,7 +56,6 @@ pub struct ResultStarAnim {
     pub sfx_played: bool,
 }
 
-/// Locale template and placeholder for the animated score line.
 /// Card widths, and the width of the button column beside the summary on a landscape phone.
 const RESULT_CARD_WIDTH_PX: f32 = 500.0;
 const RESULT_CARD_WIDE_WIDTH_PX: f32 = 800.0;
@@ -66,6 +65,7 @@ const PRIMARY_BUTTON_HEIGHT_PX: f32 = 56.0;
 const GLORY_TEMPLATE_KEY: &str = "city.panel.reward.glory";
 const GLORY_TEMPLATE_ARG: &str = "glory";
 
+/// Locale template and placeholder for the animated score line.
 const SCORE_TEMPLATE_KEY: &str = "result.score.line";
 const SCORE_TEMPLATE_ARG: &str = "score";
 /// Locale template and placeholder for the animated "+N" resource reward pills.
@@ -211,6 +211,134 @@ fn closest_miss_line(
         return None;
     }
     Some(i18n.t_fmt("result.defeat.left", &[("items", items.join(", "))]))
+}
+
+/// The resources and glory just paid, as icon pills that count up.
+fn spawn_reward_pills(
+    card: &mut ChildBuilder,
+    ctx: &GameContext,
+    vfx: &VfxTextures,
+    no_anim: bool,
+) {
+    let i18n = &ctx.data.i18n;
+    let r = ctx.last_rewards;
+    // Visual resource reward pills with icons.
+    card.spawn(Node {
+        flex_wrap: FlexWrap::Wrap,
+        justify_content: JustifyContent::Center,
+        column_gap: Val::Px(10.0),
+        row_gap: Val::Px(6.0),
+        ..default()
+    })
+    .with_children(|rew_row| {
+        let items = [
+            (vfx.icon_wood.clone(), r.wood, Color::srgb(0.44, 0.80, 0.52)),
+            (
+                vfx.icon_stone.clone(),
+                r.stone,
+                Color::srgb(0.76, 0.74, 0.88),
+            ),
+            (vfx.icon_gold.clone(), r.gold, COLOR_ACCENT_GOLD),
+            (vfx.icon_mead.clone(), r.mead, Color::srgb(0.95, 0.66, 0.30)),
+        ];
+        for (icon, amount, col) in items {
+            if amount == 0 {
+                continue;
+            }
+            rew_row
+                .spawn((
+                    Node {
+                        padding: UiRect::axes(Val::Px(10.0), Val::Px(5.0)),
+                        column_gap: Val::Px(5.0),
+                        align_items: AlignItems::Center,
+                        border: UiRect::all(Val::Px(1.0)),
+                        ..default()
+                    },
+                    BackgroundColor(COLOR_PANEL_CARD),
+                    BorderColor(COLOR_PANEL_BORDER),
+                    BorderRadius::all(Val::Px(8.0)),
+                ))
+                .with_children(|pill| {
+                    pill.spawn((
+                        ImageNode::new(icon),
+                        Node {
+                            width: Val::Px(18.0),
+                            height: Val::Px(18.0),
+                            ..default()
+                        },
+                    ));
+                    let initial_amt = if no_anim { amount } else { 0 };
+                    let mut amt_cmd = pill.spawn((
+                        Text::new(i18n.t_fmt(
+                            REWARD_TEMPLATE_KEY,
+                            &[(REWARD_TEMPLATE_ARG, initial_amt.to_string())],
+                        )),
+                        TextFont {
+                            font_size: FONT_BODY,
+                            ..default()
+                        },
+                        TextColor(col),
+                    ));
+                    if !no_anim {
+                        amt_cmd.insert(RollUpNumber {
+                            target: amount,
+                            template_key: REWARD_TEMPLATE_KEY,
+                            arg_name: REWARD_TEMPLATE_ARG,
+                            elapsed: 0.0,
+                            duration: 0.72,
+                            done: false,
+                        });
+                    }
+                });
+        }
+        if ctx.last_glory_reward > 0 {
+            rew_row
+                .spawn((
+                    Node {
+                        padding: UiRect::axes(Val::Px(10.0), Val::Px(5.0)),
+                        column_gap: Val::Px(5.0),
+                        align_items: AlignItems::Center,
+                        border: UiRect::all(Val::Px(1.0)),
+                        ..default()
+                    },
+                    BackgroundColor(COLOR_PANEL_CARD),
+                    BorderColor(COLOR_ACCENT_GOLD),
+                    BorderRadius::all(Val::Px(8.0)),
+                ))
+                .with_children(|pill| {
+                    pill.spawn((
+                        ImageNode::new(vfx.icon_star.clone()),
+                        Node {
+                            width: Val::Px(18.0),
+                            height: Val::Px(18.0),
+                            ..default()
+                        },
+                    ));
+                    let shown = if no_anim { ctx.last_glory_reward } else { 0 };
+                    let mut glory_cmd = pill.spawn((
+                        Text::new(i18n.t_fmt(
+                            GLORY_TEMPLATE_KEY,
+                            &[(GLORY_TEMPLATE_ARG, shown.to_string())],
+                        )),
+                        TextFont {
+                            font_size: FONT_BODY,
+                            ..default()
+                        },
+                        TextColor(COLOR_ACCENT_GOLD),
+                    ));
+                    if !no_anim {
+                        glory_cmd.insert(RollUpNumber {
+                            target: ctx.last_glory_reward,
+                            template_key: GLORY_TEMPLATE_KEY,
+                            arg_name: GLORY_TEMPLATE_ARG,
+                            elapsed: 0.0,
+                            duration: 0.72,
+                            done: false,
+                        });
+                    }
+                });
+        }
+    });
 }
 
 /// Spawns the Victory / Defeat summary card.
@@ -485,7 +613,23 @@ fn spawn_result_ui(
                             ));
                         }
                         let max_pinned = if is_phone_landscape { 1 } else { 2 };
-                        ready_badges.truncate(max_pinned);
+                        if ready_badges.len() > max_pinned {
+                            let kept = max_pinned - 1;
+                            let hidden = ready_badges.len() - kept;
+                            // With nothing listed beside it, "more" would have no referent.
+                            let key = if kept == 0 {
+                                "result.ready.all"
+                            } else {
+                                "result.ready.more"
+                            };
+                            ready_badges.truncate(kept);
+                            ready_badges.push((
+                                i18n.t_fmt(key, &[("count", hidden.to_string())]),
+                                COLOR_ACCENT_GOLD,
+                                COLOR_ACCENT_GOLD,
+                                ResultAction::ReturnToFjord,
+                            ));
+                        }
                         pinned_ready_badges = ready_badges;
                     }
                     shell
@@ -797,7 +941,6 @@ fn spawn_result_ui(
                                                 TextColor(COLOR_ACCENT_GREEN_TEXT),
                                             ));
                                         }
-                                        let r = ctx.last_rewards;
                                         card.spawn((
                                             Text::new(i18n.t("result.rewards.title")),
                                             TextFont {
@@ -806,158 +949,7 @@ fn spawn_result_ui(
                                             },
                                             TextColor(COLOR_ACCENT_GOLD),
                                         ));
-                                        // Visual resource reward pills with icons.
-                                        card.spawn(Node {
-                                            flex_wrap: FlexWrap::Wrap,
-                                            justify_content: JustifyContent::Center,
-                                            column_gap: Val::Px(10.0),
-                                            row_gap: Val::Px(6.0),
-                                            ..default()
-                                        })
-                                        .with_children(
-                                            |rew_row| {
-                                                let items = [
-                                                    (
-                                                        vfx.icon_wood.clone(),
-                                                        r.wood,
-                                                        Color::srgb(0.44, 0.80, 0.52),
-                                                    ),
-                                                    (
-                                                        vfx.icon_stone.clone(),
-                                                        r.stone,
-                                                        Color::srgb(0.76, 0.74, 0.88),
-                                                    ),
-                                                    (
-                                                        vfx.icon_gold.clone(),
-                                                        r.gold,
-                                                        COLOR_ACCENT_GOLD,
-                                                    ),
-                                                    (
-                                                        vfx.icon_mead.clone(),
-                                                        r.mead,
-                                                        Color::srgb(0.95, 0.66, 0.30),
-                                                    ),
-                                                ];
-                                                for (icon, amount, col) in items {
-                                                    if amount == 0 {
-                                                        continue;
-                                                    }
-                                                    rew_row
-                                                        .spawn((
-                                                            Node {
-                                                                padding: UiRect::axes(
-                                                                    Val::Px(10.0),
-                                                                    Val::Px(5.0),
-                                                                ),
-                                                                column_gap: Val::Px(5.0),
-                                                                align_items: AlignItems::Center,
-                                                                border: UiRect::all(Val::Px(1.0)),
-                                                                ..default()
-                                                            },
-                                                            BackgroundColor(COLOR_PANEL_CARD),
-                                                            BorderColor(COLOR_PANEL_BORDER),
-                                                            BorderRadius::all(Val::Px(8.0)),
-                                                        ))
-                                                        .with_children(|pill| {
-                                                            pill.spawn((
-                                                                ImageNode::new(icon),
-                                                                Node {
-                                                                    width: Val::Px(18.0),
-                                                                    height: Val::Px(18.0),
-                                                                    ..default()
-                                                                },
-                                                            ));
-                                                            let initial_amt =
-                                                                if no_anim { amount } else { 0 };
-                                                            let mut amt_cmd = pill.spawn((
-                                                                Text::new(i18n.t_fmt(
-                                                                    REWARD_TEMPLATE_KEY,
-                                                                    &[(
-                                                                        REWARD_TEMPLATE_ARG,
-                                                                        initial_amt.to_string(),
-                                                                    )],
-                                                                )),
-                                                                TextFont {
-                                                                    font_size: FONT_BODY,
-                                                                    ..default()
-                                                                },
-                                                                TextColor(col),
-                                                            ));
-                                                            if !no_anim {
-                                                                amt_cmd.insert(RollUpNumber {
-                                                                    target: amount,
-                                                                    template_key:
-                                                                        REWARD_TEMPLATE_KEY,
-                                                                    arg_name: REWARD_TEMPLATE_ARG,
-                                                                    elapsed: 0.0,
-                                                                    duration: 0.72,
-                                                                    done: false,
-                                                                });
-                                                            }
-                                                        });
-                                                }
-                                                if ctx.last_glory_reward > 0 {
-                                                    rew_row
-                                                        .spawn((
-                                                            Node {
-                                                                padding: UiRect::axes(
-                                                                    Val::Px(10.0),
-                                                                    Val::Px(5.0),
-                                                                ),
-                                                                column_gap: Val::Px(5.0),
-                                                                align_items: AlignItems::Center,
-                                                                border: UiRect::all(Val::Px(1.0)),
-                                                                ..default()
-                                                            },
-                                                            BackgroundColor(COLOR_PANEL_CARD),
-                                                            BorderColor(COLOR_ACCENT_GOLD),
-                                                            BorderRadius::all(Val::Px(8.0)),
-                                                        ))
-                                                        .with_children(|pill| {
-                                                            pill.spawn((
-                                                                ImageNode::new(
-                                                                    vfx.icon_star.clone(),
-                                                                ),
-                                                                Node {
-                                                                    width: Val::Px(18.0),
-                                                                    height: Val::Px(18.0),
-                                                                    ..default()
-                                                                },
-                                                            ));
-                                                            let shown = if no_anim {
-                                                                ctx.last_glory_reward
-                                                            } else {
-                                                                0
-                                                            };
-                                                            let mut glory_cmd = pill.spawn((
-                                                                Text::new(i18n.t_fmt(
-                                                                    GLORY_TEMPLATE_KEY,
-                                                                    &[(
-                                                                        GLORY_TEMPLATE_ARG,
-                                                                        shown.to_string(),
-                                                                    )],
-                                                                )),
-                                                                TextFont {
-                                                                    font_size: FONT_BODY,
-                                                                    ..default()
-                                                                },
-                                                                TextColor(COLOR_ACCENT_GOLD),
-                                                            ));
-                                                            if !no_anim {
-                                                                glory_cmd.insert(RollUpNumber {
-                                                                    target: ctx.last_glory_reward,
-                                                                    template_key:
-                                                                        GLORY_TEMPLATE_KEY,
-                                                                    arg_name: GLORY_TEMPLATE_ARG,
-                                                                    elapsed: 0.0,
-                                                                    duration: 0.72,
-                                                                    done: false,
-                                                                });
-                                                            }
-                                                        });
-                                                }
-                                            },
-                                        );
+                                        spawn_reward_pills(card, ctx, vfx, no_anim);
                                         // Show breakdown of active reward multipliers (moves, clan/amulet/blessing, Divine Fury)
                                         if let Some(session) = &ctx.active_session {
                                             let (moves_pct, village_pct, fury_pct) =
@@ -1288,6 +1280,24 @@ fn spawn_result_ui(
                                             });
                                         }
                                     } else if let Some(session) = &ctx.active_session {
+                                        // A lost Gauntlet still pays for the bosses it beat.
+                                        if let Some((reached, total)) = ctx.last_gauntlet_stages {
+                                            card.spawn((
+                                                Text::new(i18n.t_fmt(
+                                                    "result.gauntlet.cleared",
+                                                    &[
+                                                        ("cur", reached.to_string()),
+                                                        ("total", total.to_string()),
+                                                    ],
+                                                )),
+                                                TextFont {
+                                                    font_size: FONT_BODY,
+                                                    ..default()
+                                                },
+                                                TextColor(COLOR_ACCENT_GOLD),
+                                            ));
+                                            spawn_reward_pills(card, ctx, vfx, no_anim);
+                                        }
                                         if let Some(line) = closest_miss_line(
                                             i18n,
                                             &session.objectives,

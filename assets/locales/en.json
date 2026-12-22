@@ -861,5 +861,7 @@
   "city.goal.upgrade": "Upgrade ready: {building}",
   "city.goal.daily": "Daily Trial is open",
   "city.goal.boss": "Boss in reach: {boss}",
-  "city.goal.wonder": "Grow Yggdrasil"
+  "city.goal.wonder": "Grow Yggdrasil",
+  "result.ready.more": "+{count} more",
+  "result.ready.all": "{count} rewards ready"
 }
