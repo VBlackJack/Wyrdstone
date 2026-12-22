@@ -17,7 +17,10 @@
 //! Match-3 2D board rendering, stepped animations, particles, HUD, and mouse + Android touch input.
 
 mod anim;
+mod fury_tip;
 mod hud;
+
+pub use fury_tip::update_fury_tip;
 
 pub use anim::{animate_particles, secure_weekly_medal, tick_board_animation};
 
@@ -1477,6 +1480,8 @@ fn execute_patron_fury(
         wyrdstone_core::EndlessDecreeKind::TriggerBoostersOrFury,
         1,
     );
+    // Someone who has cast Fury needs no tip about its button.
+    s.city.seen_fury_tip = true;
     input_state.undo_snapshot = None;
     input_state.clear_hint();
     play_sfx(commands, sound_bank, SfxKind::FuryUnleash);

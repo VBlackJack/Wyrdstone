@@ -5,6 +5,7 @@ All notable changes to Wyrdstone are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **First Fury Tip**: The first time Divine Fury is full, a bubble points at the Fury button. It shows once, closes on any tap and never blocks a move.
 - **One Painted Fjord**: The village is now a single painted landscape where every building stands on its own piece of land and changes look from ruin to tier 3. Buildings carry one short name plate with their tier and a harvest bubble above the roof, the top bar shows resources on one line, and the Yggdrasil Wonder grows on its own shore.
 - **Next Goal Card**: The village always shows the single most useful next step (reward to claim, quest, upgrade, daily board, boss) with one button, instead of a quest banner and a strip of claim buttons.
 - **Painted Title, Stars and Board Frame**: New title artwork for wide and tall screens, painted stars, and a thin frame around the board.

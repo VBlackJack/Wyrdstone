@@ -563,6 +563,9 @@ pub struct CityState {
     /// Voyage star chests already opened, as `voyage_chest_id` values.
     #[serde(default)]
     pub claimed_voyage_chests: BTreeSet<String>,
+    /// The Fury button tip was shown, or Fury was cast before it could be.
+    #[serde(default)]
+    pub seen_fury_tip: bool,
 }
 
 impl CityState {
@@ -619,6 +622,7 @@ impl CityState {
             wonder_stage: 0,
             realm_era: 0,
             claimed_voyage_chests: BTreeSet::new(),
+            seen_fury_tip: false,
         }
     }
 
