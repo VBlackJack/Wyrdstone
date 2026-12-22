@@ -57,6 +57,22 @@ struct Board {
     window: Entity,
 }
 
+/// Where the next layout puts the bar and its Tools button: a test can move them over the board.
+#[derive(Resource, Clone, Copy)]
+struct HudPlacement {
+    bar: Vec2,
+    button: Vec2,
+}
+
+impl Default for HudPlacement {
+    fn default() -> Self {
+        Self {
+            bar: BAR_CENTRE,
+            button: BUTTON_CENTRE,
+        }
+    }
+}
+
 /// Stands in for the UI layout: places the bottom bar and its Tools button, and stacks them.
 fn lay_out_hud(world: &mut World) {
     let bar = world
@@ -68,10 +84,8 @@ fn lay_out_hud(world: &mut World) {
         .find(|(_, action)| matches!(action, Match3UiAction::ToggleDrawer(Match3Drawer::Tools)))
         .map(|(entity, _)| entity)
         .expect("a Tools button");
-    for (entity, centre, size) in [
-        (bar, BAR_CENTRE, BAR_SIZE),
-        (button, BUTTON_CENTRE, BUTTON_SIZE),
-    ] {
+    let at = *world.resource::<HudPlacement>();
+    for (entity, centre, size) in [(bar, at.bar, BAR_SIZE), (button, at.button, BUTTON_SIZE)] {
         lay_out(world, entity, centre, size);
         world
             .get_mut::<ViewVisibility>(entity)
@@ -92,6 +106,7 @@ impl Board {
         app.add_plugins(InputPlugin)
             .init_resource::<UiStack>()
             .init_resource::<ManualTextureViews>()
+            .init_resource::<HudPlacement>()
             .add_event::<WindowCreated>()
             .add_event::<WindowScaleFactorChanged>()
             .add_event::<AssetEvent<Image>>()
@@ -1096,5 +1111,93 @@ fn a_swipe_off_the_edge_leaves_no_rune_selected() {
     expect(&mut failures, "next tap".to_string(), board.swap(), None);
     let selected = board.state().selected;
     expect(&mut failures, "next tap".to_string(), selected, Some(below));
+    assert_no_failures(&failures);
+}
+
+// A HUD node lying over a rune owns every press on it.
+
+/// Picks the HUD node that a test lays over A.
+type HudNode = fn(&mut HudPlacement) -> &mut Vec2;
+
+const OVER_A: [(&str, HudNode); 2] = [("bar", |at| &mut at.bar), ("button", |at| &mut at.button)];
+
+/// Opens the board afresh with one HUD node centred on A, and returns where A is.
+fn cover_a(board: &mut Board, node: HudNode) -> Vec2 {
+    board.reopen();
+    let on_a = board.at(A);
+    let mut at = HudPlacement::default();
+    *node(&mut at) = on_a;
+    board.app.world_mut().insert_resource(at);
+    board.idle();
+    on_a
+}
+
+#[test]
+fn the_mouse_never_plays_a_rune_under_the_hud() {
+    let mut board = Board::new();
+    let mut failures = Vec::new();
+    for (name, node) in OVER_A {
+        let on_a = cover_a(&mut board, node);
+        let next = board.at(RIGHT_OF_A);
+        board.move_cursor(on_a);
+        board.mouse(ButtonState::Pressed);
+        let selected = board.state().selected;
+        expect(&mut failures, format!("{name}, pressed"), selected, None);
+        board.move_cursor(next);
+        board.frame(&[]);
+        expect(
+            &mut failures,
+            format!("{name}, dragged"),
+            board.swap(),
+            None,
+        );
+        board.mouse(ButtonState::Released);
+
+        let on_a = cover_a(&mut board, node);
+        board.arm_a_tool();
+        board.move_cursor(on_a);
+        board.frame(&[]);
+        board.mouse(ButtonState::Pressed);
+        expect(
+            &mut failures,
+            format!("{name}, tool"),
+            board.struck(),
+            false,
+        );
+        board.mouse(ButtonState::Released);
+    }
+    assert_no_failures(&failures);
+}
+
+#[test]
+fn a_finger_never_plays_a_rune_under_the_hud() {
+    let mut board = Board::new();
+    let mut failures = Vec::new();
+    for (name, node) in OVER_A {
+        let on_a = cover_a(&mut board, node);
+        let next = board.at(RIGHT_OF_A);
+        board.frame(&[(Started, 0, on_a)]);
+        let selected = board.state().selected;
+        expect(&mut failures, format!("{name}, lands"), selected, None);
+        board.frame(&[(Moved, 0, next)]);
+        expect(&mut failures, format!("{name}, swipes"), board.swap(), None);
+        board.frame(&[(Ended, 0, next)]);
+
+        // Lifts off the Tools button, so that no drawer opens and hides a strike.
+        let on_a = cover_a(&mut board, node);
+        board.arm_a_tool();
+        board.frame(&[(Started, 0, on_a)]);
+        board.idle();
+        let aimed = board.state().touch_tool_cell;
+        expect(&mut failures, format!("{name}, aims"), aimed, None);
+        board.frame(&[(Moved, 0, next)]);
+        board.frame(&[(Ended, 0, next)]);
+        expect(
+            &mut failures,
+            format!("{name}, tool"),
+            board.struck(),
+            false,
+        );
+    }
     assert_no_failures(&failures);
 }

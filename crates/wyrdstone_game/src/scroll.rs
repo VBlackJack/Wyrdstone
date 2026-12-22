@@ -1347,4 +1347,37 @@ pub(crate) mod two_finger_tests {
             "no pair takes the second finger as the cursor"
         );
     }
+
+    #[test]
+    fn a_node_is_hit_in_logical_pixels_on_a_dense_screen() {
+        // A phone scale factor: the layout is in physical pixels, touches are logical.
+        const INVERSE_SCALE: f32 = 1.0 / 2.625;
+        const PHYSICAL_CENTRE: Vec2 = Vec2::new(525.0, 1050.0);
+        const PHYSICAL_SIZE: Vec2 = Vec2::new(210.0, 126.0);
+        const LOGICAL_CENTRE: Vec2 = Vec2::new(200.0, 400.0);
+        const LOGICAL_HALF: Vec2 = Vec2::new(40.0, 24.0);
+        const BESIDE_EDGE: f32 = 0.5;
+
+        let mut world = World::new();
+        let entity = world.spawn(Button).id();
+        lay_out(&mut world, entity, PHYSICAL_CENTRE, PHYSICAL_SIZE);
+        let mut node = world.get_mut::<ComputedNode>(entity).expect("a node");
+        let ReflectMut::Struct(fields) = node.reflect_mut() else {
+            panic!("ComputedNode is a struct");
+        };
+        fields
+            .field_mut("inverse_scale_factor")
+            .expect("a scale factor")
+            .apply(&INVERSE_SCALE);
+        let node = world.get::<ComputedNode>(entity).expect("a node");
+        let transform = world.get::<GlobalTransform>(entity).expect("a place");
+
+        for side in [Vec2::X, Vec2::NEG_X, Vec2::Y, Vec2::NEG_Y] {
+            let edge = LOGICAL_CENTRE + side * LOGICAL_HALF;
+            let inside = edge - side * BESIDE_EDGE;
+            let outside = edge + side * BESIDE_EDGE;
+            assert!(point_inside_node(inside, node, transform), "{inside}");
+            assert!(!point_inside_node(outside, node, transform), "{outside}");
+        }
+    }
 }
