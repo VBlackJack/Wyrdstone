@@ -4,8 +4,10 @@ All notable changes to Wyrdstone are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-22
+
 ### Fixed
-- **Two-Finger Taps**: A button held by one finger no longer fires when another finger taps or lifts elsewhere, a button pressed just as another finger lifts waits for its own release, and a cancelled touch no longer fires later.
+- **Two-Finger Taps**: A button held by one finger no longer fires when another finger taps or lifts elsewhere, a button pressed just as another finger lifts waits for its own release, and a cancelled touch no longer fires when another finger lifts. A press is dropped if a finger that landed later lifts first.
 
 ## [0.2.1] - 2026-12-22
 
