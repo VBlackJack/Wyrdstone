@@ -4939,6 +4939,7 @@ dependencies = [
  "getrandom 0.3.4",
  "js-sys",
  "rand",
+ "serde_json",
  "web-sys",
  "winit",
  "winresource",

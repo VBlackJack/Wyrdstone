@@ -48,7 +48,7 @@ cargo build --profile wasm-release --locked --target wasm32-unknown-unknown --bi
 wasm-bindgen --out-dir dist --out-name wyrdstone --target web --no-typescript target/wasm32-unknown-unknown/wasm-release/wyrdstone.wasm
 Copy-Item web/index.html dist/index.html
 Copy-Item web/manifest.webmanifest dist/manifest.webmanifest
-Copy-Item assets/sprites/app_icon.png dist/app_icon.png
+Copy-Item -Recurse -Force web/icons dist/
 ```
 
 Serve `dist/` over any local HTTP server (for example `python -m http.server -d dist 8080`) and open `http://localhost:8080`. Automated deployments to GitHub Pages run via `.github/workflows/pages.yml` on pushes to `main`.

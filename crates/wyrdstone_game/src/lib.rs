@@ -33,6 +33,8 @@ mod title_ui;
 mod ui_style;
 mod vfx_art;
 mod voyage_ui;
+#[cfg(test)]
+mod web_manifest_tests;
 
 use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::{ButtonState, InputSystem};
