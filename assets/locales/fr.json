@@ -639,6 +639,7 @@
   "match3.weekly.progress_compact": "{score}/{target} - {medal}",
   "match3.hud.restart_unavailable": "Ce raid ne peut pas être recommencé.",
   "match3.weekly.banked": "Partie encaissée - médaille {medal} : {reward}",
+  "match3.weekly.banked_plain": "Partie encaissée - médaille {medal}",
   "match3.weekly.secured": "Médaille {medal} assurée",
   "city.vault.title": "Bon retour, Jarl !",
   "city.vault.away_hours": "Votre Fjord a produit pendant {hours}h{mins} (maximum : {cap}h).",
