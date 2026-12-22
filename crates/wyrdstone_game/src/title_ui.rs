@@ -43,6 +43,8 @@ const TITLE_SCRIM_ALPHA: f32 = 0.14;
 const TITLE_SNOWFLAKE_COUNT: usize = 26;
 const TITLE_CONTENT_GAP_PX: f32 = 10.0;
 const TITLE_UTIL_BTN_MIN_WIDTH_PX: f32 = 132.0;
+/// The confirmation is live on the next frame: a double tap must not erase the saga.
+const CONFIRM_RESET_GUARD_SECS: f32 = 0.6;
 
 #[derive(Component)]
 pub struct TitleRoot;
@@ -653,6 +655,7 @@ pub fn handle_title_buttons(
         mut title_art,
         mut images,
         mut prev_tall,
+        mut confirm_secs,
     ): (
         Res<Touches>,
         Res<UiScrollMemory>,
@@ -665,11 +668,19 @@ pub fn handle_title_buttons(
         ResMut<TitleArt>,
         ResMut<Assets<Image>>,
         Local<Option<bool>>,
+        Local<f32>,
     ),
     mut buttons: TitleButtonQuery,
     mut focus_buttons: TitleFocusQuery,
     mut text_colors: Query<&mut TextColor>,
 ) {
+    // How long the reset confirmation has been asked for.
+    *confirm_secs = if ctx.confirm_reset {
+        *confirm_secs + time.delta_secs()
+    } else {
+        0.0
+    };
+
     let mut hud_mode_now = prev_hud_mode.unwrap_or_else(|| {
         windows
             .get_single()
@@ -859,6 +870,9 @@ pub fn handle_title_buttons(
             }
             TitleAction::NewSaga => {
                 if ctx.confirm_reset {
+                    if *confirm_secs < CONFIRM_RESET_GUARD_SECS {
+                        return;
+                    }
                     if ctx.reset_saga() {
                         *focus_idx = None;
                         next_state.set(AppState::FjordCity);
@@ -1111,6 +1125,168 @@ pub fn handle_title_buttons(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::ecs::system::RunSystemOnce;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    /// Long enough to be a deliberate second tap.
+    const DELIBERATE_SECS: f32 = 0.7;
+    /// The gap between the two taps of a double tap.
+    const DOUBLE_TAP_SECS: f32 = 0.1;
+
+    /// Keeps the reset away from the player's save.
+    struct SaveDir(PathBuf);
+
+    impl SaveDir {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("wyrdstone_title_test_{tag}_{}", std::process::id()));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for SaveDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The title screen with a saga in progress.
+    fn title_app(dir: &SaveDir) -> App {
+        let mut app = App::new();
+        app.init_resource::<Assets<Image>>()
+            .init_resource::<Assets<Font>>()
+            .init_resource::<Assets<AudioSource>>()
+            .init_resource::<Time>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<Touches>()
+            .init_resource::<UiScrollMemory>()
+            .init_resource::<TitleArt>()
+            .init_resource::<NextState<AppState>>()
+            .insert_resource(SafeAreaInsets::default())
+            .add_event::<WindowResized>();
+        let mut ctx = GameContext::for_tests();
+        ctx.save_path = Some(dir.0.join("save.json"));
+        let hub = ctx.data.buildings[0].id.clone();
+        ctx.city.building_tiers.insert(hub, 1);
+        ctx.has_existing_save = true;
+        let world = app.world_mut();
+        world.insert_resource(ctx);
+        world.spawn((Window::default(), PrimaryWindow));
+        world
+            .run_system_once(crate::audio::init_sound_bank)
+            .expect("sounds build");
+        world
+            .run_system_once(crate::fjord_art::init_fjord_textures)
+            .expect("paintings decode");
+        world
+            .run_system_once(crate::vfx_art::init_vfx_textures)
+            .expect("effects build");
+        world.run_system_once(setup_title_ui).expect("title opens");
+        app.add_systems(Update, handle_title_buttons);
+        frame(&mut app, 0.0);
+        app
+    }
+
+    fn frame(app: &mut App, secs: f32) {
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_secs_f32(secs));
+        app.update();
+    }
+
+    /// Presses New Saga `after` seconds from the last frame, then releases it.
+    fn tap_new_saga(app: &mut App, after: f32) {
+        let world = app.world_mut();
+        let button = world
+            .query::<(Entity, &TitleAction)>()
+            .iter(world)
+            .find(|(_, action)| matches!(action, TitleAction::NewSaga))
+            .map(|(entity, _)| entity)
+            .expect("the button is on screen");
+        world.entity_mut(button).insert(Interaction::Pressed);
+        frame(app, after);
+        app.world_mut()
+            .entity_mut(button)
+            .insert(Interaction::Hovered);
+        frame(app, 0.0);
+    }
+
+    fn press_escape(app: &mut App) {
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.press(KeyCode::Escape);
+        frame(app, 0.0);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+    }
+
+    fn has_progress(app: &App) -> bool {
+        !app.world()
+            .resource::<GameContext>()
+            .city
+            .building_tiers
+            .is_empty()
+    }
+
+    fn is_asking(app: &App) -> bool {
+        app.world().resource::<GameContext>().confirm_reset
+    }
+
+    #[test]
+    fn a_double_tap_on_new_saga_keeps_the_progress() {
+        let dir = SaveDir::new("double_tap");
+        let mut app = title_app(&dir);
+        tap_new_saga(&mut app, 0.0);
+        assert!(is_asking(&app));
+
+        tap_new_saga(&mut app, DOUBLE_TAP_SECS);
+
+        assert!(has_progress(&app));
+        assert!(is_asking(&app));
+    }
+
+    #[test]
+    fn a_later_tap_on_new_saga_resets_the_progress() {
+        let dir = SaveDir::new("later_tap");
+        let mut app = title_app(&dir);
+        tap_new_saga(&mut app, 0.0);
+
+        tap_new_saga(&mut app, DELIBERATE_SECS);
+
+        assert!(!has_progress(&app));
+        assert!(!is_asking(&app));
+    }
+
+    #[test]
+    fn escape_cancels_a_new_saga() {
+        let dir = SaveDir::new("escape");
+        let mut app = title_app(&dir);
+        tap_new_saga(&mut app, 0.0);
+
+        press_escape(&mut app);
+        assert!(!is_asking(&app));
+        tap_new_saga(&mut app, DELIBERATE_SECS);
+
+        assert!(has_progress(&app));
+        assert!(is_asking(&app));
+    }
+
+    #[test]
+    fn a_new_saga_asked_again_is_guarded_again() {
+        let dir = SaveDir::new("asked_again");
+        let mut app = title_app(&dir);
+        tap_new_saga(&mut app, 0.0);
+        frame(&mut app, DELIBERATE_SECS);
+        press_escape(&mut app);
+        tap_new_saga(&mut app, 0.0);
+
+        tap_new_saga(&mut app, DOUBLE_TAP_SECS);
+
+        assert!(has_progress(&app));
+        assert!(is_asking(&app));
+    }
 
     #[test]
     fn title_utility_button_text_color_ensures_wcag_contrast_on_teal() {
