@@ -19,7 +19,7 @@
 mod anim;
 mod hud;
 
-pub use anim::{animate_particles, secure_weekly_medal, tick_board_animation};
+pub use anim::{animate_board_toast, animate_particles, secure_weekly_medal, tick_board_animation};
 
 use crate::audio::{
     cycle_bgm_volume, cycle_sfx_volume, play_sfx, toggle_mute, BgmTrack, SfxKind, SoundBank,
@@ -70,6 +70,10 @@ pub(super) const BOARD_TOAST_PANEL_ALPHA: f32 = 0.85;
 pub(super) const BOARD_TOAST_BORDER_PX: f32 = 1.5;
 pub(super) const BOARD_TOAST_PADDING_X_PX: f32 = 14.0;
 pub(super) const BOARD_TOAST_PADDING_Y_PX: f32 = 8.0;
+/// On a landscape phone, a toast taller than this many lines is set in the body size.
+pub(super) const BOARD_TOAST_PHONE_MAX_LINES: f32 = 2.0;
+/// Line height of a text, as a multiple of its font size.
+pub(super) const BOARD_TOAST_LINE_HEIGHT: f32 = 1.2;
 /// Above the HUD root, so that the toast reads over the board.
 pub(super) const BOARD_TOAST_Z: i32 = 1;
 pub(super) const BOARD_TOAST_FONT_SIZE: f32 = 28.0;

@@ -238,6 +238,7 @@ pub fn run_app() {
             match3_scene::secure_weekly_medal,
             match3_scene::sync_match3_visuals,
             match3_scene::animate_particles,
+            match3_scene::animate_board_toast,
         )
             .chain()
             .run_if(in_state(AppState::Match3)),
@@ -394,6 +395,7 @@ mod system_param_tests {
         assert_system_valid(match3_scene::secure_weekly_medal);
         assert_system_valid(match3_scene::sync_match3_visuals);
         assert_system_valid(match3_scene::animate_particles);
+        assert_system_valid(match3_scene::animate_board_toast);
         assert_system_valid(match3_scene::cleanup_match3_scene);
 
         // Level Result systems

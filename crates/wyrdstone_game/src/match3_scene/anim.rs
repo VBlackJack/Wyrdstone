@@ -22,13 +22,14 @@ use super::{
     FloatingScore, FloatingScoreShadow, FlyingOrb, FuryReadyPulse, LowMovesPulse, Match3Backdrop,
     Match3Cleanup, Match3Entity, Match3InputState, Match3TimerText, SanctuaryEmber,
     SanctuaryTorchGlow, UndoSnapshot, BOARD_TOAST_BORDER_PX, BOARD_TOAST_FADE_START,
-    BOARD_TOAST_FONT_SIZE, BOARD_TOAST_LONG_CHARS, BOARD_TOAST_MAX_LIFETIME_SECS,
-    BOARD_TOAST_MAX_WIDTH_RATIO, BOARD_TOAST_MIN_LIFETIME_SECS, BOARD_TOAST_PADDING_X_PX,
-    BOARD_TOAST_PADDING_Y_PX, BOARD_TOAST_PANEL_ALPHA, BOARD_TOAST_RISE_PX,
-    BOARD_TOAST_SHORT_CHARS, BOARD_TOAST_Z, FLOATING_TEXT_LIFETIME_SECS,
-    FLOATING_TEXT_RISE_SPEED_PX, HINT_IDLE_SECS, PARTICLES_PER_CLEARED_TILE, PARTICLE_GRAVITY_PX,
-    PARTICLE_LIFETIME_SECS, PARTICLE_SIZE_PX, PARTICLE_SPEED_PX, SANCTUARY_EMBER_HALF_H_RATIO,
-    SANCTUARY_EMBER_HALF_W_RATIO, SHAKE_AMPLITUDE_PX, SHAKE_DURATION_SECS,
+    BOARD_TOAST_FONT_SIZE, BOARD_TOAST_LINE_HEIGHT, BOARD_TOAST_LONG_CHARS,
+    BOARD_TOAST_MAX_LIFETIME_SECS, BOARD_TOAST_MAX_WIDTH_RATIO, BOARD_TOAST_MIN_LIFETIME_SECS,
+    BOARD_TOAST_PADDING_X_PX, BOARD_TOAST_PADDING_Y_PX, BOARD_TOAST_PANEL_ALPHA,
+    BOARD_TOAST_PHONE_MAX_LINES, BOARD_TOAST_RISE_PX, BOARD_TOAST_SHORT_CHARS, BOARD_TOAST_Z,
+    FLOATING_TEXT_LIFETIME_SECS, FLOATING_TEXT_RISE_SPEED_PX, HINT_IDLE_SECS,
+    PARTICLES_PER_CLEARED_TILE, PARTICLE_GRAVITY_PX, PARTICLE_LIFETIME_SECS, PARTICLE_SIZE_PX,
+    PARTICLE_SPEED_PX, SANCTUARY_EMBER_HALF_H_RATIO, SANCTUARY_EMBER_HALF_W_RATIO,
+    SHAKE_AMPLITUDE_PX, SHAKE_DURATION_SECS,
 };
 use crate::audio::{play_sfx, SfxKind, SoundBank};
 use crate::platform::{HapticEvent, HapticKind, HudLayoutMode, SafeAreaInsets};
@@ -923,6 +924,8 @@ pub(super) fn spawn_board_toast(commands: &mut Commands, label: String, layout: 
                 ..default()
             },
             ZIndex(BOARD_TOAST_Z),
+            // Shown once the layout has measured the text.
+            Visibility::Hidden,
         ))
         .with_children(|line| {
             line.spawn((
@@ -988,21 +991,64 @@ pub struct BoardToasts<'w, 's> {
         (&'static mut BackgroundColor, &'static mut BorderColor),
         With<BoardToastPanel>,
     >,
-    texts: Query<'w, 's, &'static mut TextColor, With<BoardToastText>>,
+    texts: Query<
+        'w,
+        's,
+        (
+            &'static mut TextColor,
+            &'static mut TextFont,
+            Option<&'static ComputedNode>,
+        ),
+        With<BoardToastText>,
+    >,
 }
 
 /// Rises, fades and removes the board toast. A newer message replaces the one still up.
+/// Leaving the board removes it with the rest of the scene, through `Match3Cleanup`.
+pub fn animate_board_toast(
+    mut commands: Commands,
+    time: Res<Time>,
+    ctx: Res<GameContext>,
+    input_state: Res<Match3InputState>,
+    mut toasts: BoardToasts,
+) {
+    tick_board_toasts(
+        &mut commands,
+        &mut toasts,
+        time.delta_secs(),
+        ctx.active_modal != ActiveModal::None,
+        input_state.hud_mode.is_phone_landscape(),
+    );
+}
+
 fn tick_board_toasts(
     commands: &mut Commands,
     toasts: &mut BoardToasts,
     dt: f32,
     covered_by_modal: bool,
+    phone_landscape: bool,
 ) {
     let newest = toasts
         .lines
         .iter_mut()
         .filter_map(|(entity, toast, ..)| toast.is_added().then_some(entity))
         .last();
+    // Height of the text in logical pixels, once it has been laid out.
+    let mut text_height = 0.0;
+    for (_, font, computed) in &toasts.texts {
+        if let Some(node) = computed {
+            text_height = node.size().y * node.inverse_scale_factor();
+            let max_height =
+                font.font_size * BOARD_TOAST_LINE_HEIGHT * (BOARD_TOAST_PHONE_MAX_LINES + 0.5);
+            if phone_landscape && font.font_size > FONT_BODY && text_height > max_height {
+                for (_, mut font, _) in &mut toasts.texts {
+                    font.font_size = FONT_BODY;
+                }
+                break;
+            }
+        }
+    }
+    let measured = text_height > 0.0;
     for (entity, mut toast, mut node, mut visibility) in &mut toasts.lines {
         toast.elapsed += dt;
         if toast.elapsed >= toast.lifetime || newest.is_some_and(|keep| keep != entity) {
@@ -1012,37 +1058,29 @@ fn tick_board_toasts(
         let progress = toast.elapsed / toast.lifetime;
         let alpha = ((1.0 - progress) / (1.0 - BOARD_TOAST_FADE_START)).clamp(0.0, 1.0);
         node.margin.top = Val::Px(-toast.center_y - BOARD_TOAST_RISE_PX * progress);
-        *visibility = if covered_by_modal {
-            Visibility::Hidden
-        } else {
+        *visibility = if measured && !covered_by_modal {
             Visibility::Inherited
+        } else {
+            Visibility::Hidden
         };
         // Only one toast is up once the older ones are gone.
         for (mut background, mut border) in &mut toasts.panels {
             background.0 = background.0.with_alpha(alpha * BOARD_TOAST_PANEL_ALPHA);
             border.0 = border.0.with_alpha(alpha);
         }
-        for mut color in &mut toasts.texts {
+        for (mut color, ..) in &mut toasts.texts {
             color.0 = color.0.with_alpha(alpha);
         }
     }
 }
 
 /// Secures a Weekly medal the moment the score reaches it. The move that earned it can no
-/// longer be undone. Also animates the board toast, which this announcement goes through.
+/// longer be undone.
 pub fn secure_weekly_medal(
     mut commands: Commands,
     mut ctx: ResMut<GameContext>,
     mut input_state: ResMut<Match3InputState>,
-    time: Res<Time>,
-    mut toasts: BoardToasts,
 ) {
-    tick_board_toasts(
-        &mut commands,
-        &mut toasts,
-        time.delta_secs(),
-        ctx.active_modal != ActiveModal::None,
-    );
     // Bypassed so that an ordinary frame does not mark the context as changed.
     let Some(medal) = ctx.bypass_change_detection().secure_weekly_medal() else {
         return;
@@ -2930,6 +2968,7 @@ pub fn animate_particles(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::ecs::system::RunSystemOnce;
 
     fn tick_floating_popups(
         mut commands: Commands,
@@ -2973,9 +3012,23 @@ mod tests {
     }
 
     #[test]
+    fn leaving_the_board_removes_the_toast() {
+        let mut app = App::new();
+        let layout = Match3InputState::default();
+        spawn_board_toast(&mut app.world_mut().commands(), "up".to_string(), &layout);
+        app.update();
+        app.world_mut()
+            .run_system_once(crate::match3_scene::cleanup_match3_scene)
+            .expect("cleanup runs");
+        let world = app.world_mut();
+        let left = world.query::<&BoardToastText>().iter(world).count();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
     fn a_newer_board_toast_replaces_the_older_one() {
         fn tick(mut commands: Commands, mut toasts: BoardToasts) {
-            tick_board_toasts(&mut commands, &mut toasts, 0.1, false);
+            tick_board_toasts(&mut commands, &mut toasts, 0.1, false, false);
         }
         let mut app = App::new();
         app.add_systems(Update, tick);
