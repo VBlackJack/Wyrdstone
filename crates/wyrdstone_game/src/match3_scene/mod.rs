@@ -2510,6 +2510,16 @@ pub fn handle_board_pointer_input(
         }
         return;
     }
+    // A new click never continues an earlier drag, whose release may have gone unheard.
+    if mouse.just_pressed(MouseButton::Left) && input_state.board_finger.is_none() {
+        end_drag(
+            &mut commands,
+            &ctx,
+            &mut input_state,
+            &drag_highlights,
+            &mut tooltip_q,
+        );
+    }
     // A HUD button or HUD bar pressed this frame owns the mouse click. Fingers are told apart by
     // where they land, so one resting on the HUD does not silence the others.
     let hud_pressed = ui_buttons.iter().any(|i| *i == Interaction::Pressed)
@@ -2888,6 +2898,9 @@ pub fn handle_board_pointer_input(
                             &input_state,
                             &selection_markers,
                         );
+                        // Only a tap deselects: a drag from here still moves the rune.
+                        input_state.drag_origin_cell = Some(cell);
+                        input_state.drag_origin_screen = Some(screen_pos);
                         return;
                     }
                     if prev.is_adjacent(cell) {
@@ -2974,7 +2987,7 @@ pub fn handle_board_pointer_input(
         };
 
         if delta.length() >= swipe_threshold {
-            input_state.drag_cancelled = false;
+            input_state.drag_cancelled = candidate_target.is_none();
             input_state.drag_origin_cell = None;
             input_state.drag_origin_screen = None;
             input_state.drag_highlight_cell = None;

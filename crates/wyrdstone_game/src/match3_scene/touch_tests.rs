@@ -967,3 +967,134 @@ fn a_finger_taking_over_from_the_mouse_never_moves_its_rune() {
     board.idle();
     assert_eq!(board.swap(), None);
 }
+
+// One finger or the mouse: a move nobody asked for, or one swallowed.
+
+/// Picks where a click lands, after preparing the board for it.
+type Spot = fn(&mut Board) -> Vec2;
+
+/// The mouse presses A while the runes move, and its release is lost while the board is deaf.
+fn lose_a_mouse_release(board: &mut Board) {
+    let on_a = board.at(A);
+    board.move_runes();
+    board.move_cursor(on_a);
+    board.mouse(ButtonState::Pressed);
+    board.state().phase = BoardAnimPhase::Swapping {
+        a: RIGHT_OF_FAR,
+        b: FAR,
+        elapsed: 0.0,
+        duration: LONG_SECS,
+    };
+    board.mouse(ButtonState::Released);
+}
+
+#[test]
+fn a_click_after_a_lost_mouse_release_never_swaps() {
+    let mut board = Board::new();
+    let mut failures = Vec::new();
+    let spots: [(&str, Spot); 3] = [
+        ("empty", |_| EMPTY),
+        ("button", |_| ON_BUTTON),
+        ("blocked", |board| {
+            board.block(FAR);
+            board.at(FAR)
+        }),
+    ];
+    for (name, spot) in spots {
+        board.reopen();
+        lose_a_mouse_release(&mut board);
+        board.settle();
+        let spot = spot(&mut board);
+        board.move_cursor(spot);
+        board.mouse(ButtonState::Pressed);
+        board.idle();
+        expect(&mut failures, format!("{name}, swap"), board.swap(), None);
+        let origin = board.state().drag_origin_cell;
+        expect(&mut failures, format!("{name}, drag"), origin, None);
+        board.mouse(ButtonState::Released);
+    }
+    assert_no_failures(&failures);
+}
+
+#[test]
+fn a_click_after_a_lost_mouse_release_never_prepares_a_move() {
+    let mut board = Board::new();
+    lose_a_mouse_release(&mut board);
+    board.move_runes();
+    board.move_cursor(EMPTY);
+    board.mouse(ButtonState::Pressed);
+    board.idle();
+    assert_eq!(board.state().buffered_swap, None);
+}
+
+#[test]
+fn a_swipe_starting_on_the_selected_rune_moves_it() {
+    let mut board = Board::new();
+    let mut failures = Vec::new();
+
+    let (on_a, next) = (board.at(A), board.at(RIGHT_OF_A));
+    board.frame(&[(Started, 0, on_a)]);
+    board.frame(&[(Ended, 0, on_a)]);
+    board.swipe(0, A, RIGHT_OF_A);
+    let swap = Some((A, RIGHT_OF_A));
+    expect(&mut failures, "finger".to_string(), board.swap(), swap);
+
+    board.reopen();
+    board.move_cursor(on_a);
+    board.mouse(ButtonState::Pressed);
+    board.mouse(ButtonState::Released);
+    board.mouse(ButtonState::Pressed);
+    board.move_cursor(next);
+    board.frame(&[]);
+    expect(&mut failures, "mouse".to_string(), board.swap(), swap);
+    assert_no_failures(&failures);
+}
+
+#[test]
+fn a_wobbling_second_tap_still_deselects() {
+    let mut board = Board::new();
+    let on_a = board.at(A);
+    let wobble = on_a + Vec2::X * board.swipe_threshold() * 0.2;
+    board.frame(&[(Started, 0, on_a)]);
+    board.frame(&[(Ended, 0, on_a)]);
+    board.frame(&[(Started, 0, on_a)]);
+    board.frame(&[(Moved, 0, wobble)]);
+    board.frame(&[(Ended, 0, wobble)]);
+    board.idle();
+    assert_eq!(board.state().selected, None);
+    assert_eq!(board.swap(), None);
+}
+
+#[test]
+fn a_second_finger_beside_a_rune_being_deselected_never_moves_it() {
+    let mut board = Board::new();
+    let (on_a, next) = (board.at(A), board.at(RIGHT_OF_A));
+    board.frame(&[(Started, 0, on_a)]);
+    board.frame(&[(Ended, 0, on_a)]);
+    board.frame(&[(Started, 0, on_a)]);
+    board.frame(&[(Started, 1, next)]);
+    board.idle();
+    assert_eq!(board.swap(), None);
+}
+
+#[test]
+fn a_swipe_off_the_edge_leaves_no_rune_selected() {
+    let mut board = Board::new();
+    let mut failures = Vec::new();
+    let edge = CellPos::new(board.session().board.cols() - 1, A.row);
+    let below = CellPos::new(edge.col, edge.row + 1);
+    let (on_edge, on_below) = (board.at(edge), board.at(below));
+    let off = on_edge + Vec2::X * board.swipe_threshold() * 1.1;
+    board.frame(&[(Started, 0, on_edge)]);
+    board.frame(&[(Moved, 0, off)]);
+    board.frame(&[(Ended, 0, off)]);
+    expect(&mut failures, "swiped".to_string(), board.swap(), None);
+    let selected = board.state().selected;
+    expect(&mut failures, "swiped".to_string(), selected, None);
+
+    board.frame(&[(Started, 0, on_below)]);
+    expect(&mut failures, "next tap".to_string(), board.swap(), None);
+    let selected = board.state().selected;
+    expect(&mut failures, "next tap".to_string(), selected, Some(below));
+    assert_no_failures(&failures);
+}
