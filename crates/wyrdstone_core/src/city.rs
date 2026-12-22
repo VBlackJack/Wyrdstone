@@ -32,11 +32,9 @@ use crate::retention::{
     EndlessDecreeKind, EndlessDecreeState, OfflineVaultSummary, PaidDays, PlayMode, RealmTheme,
     SkaldPassState, ValhallaFlameTier, ValkyrieAidTier, WeeklyChallengeState, CLOCK_TOLERANCE_DAYS,
     LEGEND_RANK_GLORY_STEP, LEGEND_SPOILS_MAX_BONUS_PCT, LEGEND_SPOILS_PCT_PER_LEVEL,
-    MAX_PATRON_DEVOTION_TIER, MAX_VALKYRIE_FAIL_STREAK, OFFLINE_VAULT_BASE_MAX_HOURS,
-    OFFLINE_VAULT_CYCLE_SECS, OFFLINE_VAULT_EXTRA_HOURS_PER_HALL_TIER,
-    OFFLINE_VAULT_MIN_ABSENCE_SECS, REALM_ASCENSION_KEEP_RESOURCE_PCT, REALM_BOSS_DMG_PCT_PER_ERA,
-    REALM_BUILDING_COST_PCT_PER_ERA, REALM_MAX_SCALING_ERA, REALM_SCORE_PCT_PER_ERA,
-    REALM_SPOILS_PCT_PER_ERA, WONDER_MAX_STAGE,
+    MAX_PATRON_DEVOTION_TIER, MAX_VALKYRIE_FAIL_STREAK, REALM_ASCENSION_KEEP_RESOURCE_PCT,
+    REALM_BOSS_DMG_PCT_PER_ERA, REALM_BUILDING_COST_PCT_PER_ERA, REALM_MAX_SCALING_ERA,
+    REALM_SCORE_PCT_PER_ERA, REALM_SPOILS_PCT_PER_ERA, WONDER_MAX_STAGE,
 };
 use crate::trials::{TrialDef, TRIAL_PAR_BONUS_GLORY};
 use crate::turn::ClearStatsDelta;
@@ -1191,31 +1189,36 @@ impl CityState {
         )
     }
 
-    /// Returns the Offline Harvest Vault cap in hours (base 8h + 2h per Great Hall tier).
-    pub fn offline_vault_max_hours(&self) -> u64 {
-        OFFLINE_VAULT_BASE_MAX_HOURS.saturating_add(
+    /// Returns the Offline Harvest Vault cap in hours, raised by each Great Hall tier.
+    pub fn offline_vault_max_hours(&self, balance: &BalanceConfig) -> u64 {
+        let vault = &balance.offline_vault;
+        vault.base_max_hours.saturating_add(
             u64::from(self.building_tier(HUB_BUILDING_ID))
-                .saturating_mul(OFFLINE_VAULT_EXTRA_HOURS_PER_HALL_TIER),
+                .saturating_mul(vault.extra_hours_per_hall_tier),
         )
     }
 
-    /// Computes accumulated passive harvests earned while offline (`None` if < 30 min or no rebuilt buildings).
+    /// Computes accumulated passive harvests earned while offline (`None` if the absence is too
+    /// short or no building is rebuilt).
     pub fn compute_offline_vault(
         &self,
         buildings: &[BuildingDef],
         last_saved_unix_secs: u64,
         now_secs: u64,
+        balance: &BalanceConfig,
     ) -> Option<OfflineVaultSummary> {
         if last_saved_unix_secs == 0 || now_secs <= last_saved_unix_secs {
             return None;
         }
         let elapsed_secs = now_secs.saturating_sub(last_saved_unix_secs);
-        if elapsed_secs < OFFLINE_VAULT_MIN_ABSENCE_SECS {
+        if elapsed_secs < balance.offline_vault.min_absence_secs {
             return None;
         }
-        let max_hours = self.offline_vault_max_hours();
+        let max_hours = self.offline_vault_max_hours(balance);
         let capped_secs = elapsed_secs.min(max_hours.saturating_mul(3_600));
-        let cycles = (capped_secs / OFFLINE_VAULT_CYCLE_SECS) as u32;
+        let cycles = capped_secs
+            .checked_div(balance.offline_vault.cycle_secs)
+            .map_or(0, |cycles| u32::try_from(cycles).unwrap_or(u32::MAX));
         if cycles == 0 {
             return None;
         }

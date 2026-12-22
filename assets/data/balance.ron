@@ -41,7 +41,7 @@ BalanceConfig(
     amulet_glory: 20,
     daily_glory: 35,
     collection_glory: 40,
-    harvest_interval_seconds: 120,
+    harvest_interval_seconds: 900,
     watchtower_fury_pct_per_tier: 15,
     clan_rank_huscarl_glory: 100,
     clan_rank_jarl_glory: 280,
@@ -179,5 +179,11 @@ BalanceConfig(
         new_star_reward: ResourceBundle(wood: 10, stone: 10, gold: 15, mead: 3),
         new_star_glory: 3,
         curse_turns: 7,
+    ),
+    offline_vault: (
+        cycle_secs: 3600,
+        min_absence_secs: 3600,
+        base_max_hours: 8,
+        extra_hours_per_hall_tier: 2,
     ),
 )

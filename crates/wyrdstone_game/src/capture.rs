@@ -266,9 +266,12 @@ fn all_shots() -> Vec<Shot> {
         }),
         ("modal_welcome", |c| {
             let now = now_unix_secs();
-            c.pending_offline_vault =
-                c.city
-                    .compute_offline_vault(&c.data.buildings, now.saturating_sub(36_000), now);
+            c.pending_offline_vault = c.city.compute_offline_vault(
+                &c.data.buildings,
+                now.saturating_sub(36_000),
+                now,
+                &c.data.balance,
+            );
             c.active_modal = ActiveModal::WelcomeBack;
         }),
     ];

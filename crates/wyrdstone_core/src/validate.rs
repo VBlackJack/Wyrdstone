@@ -757,6 +757,15 @@ fn check_balance(bal: &BalanceConfig, b: &GameDataBundle, problems: &mut Vec<Str
         }
     }
 
+    // Offline vault.
+    if bal.offline_vault.cycle_secs == 0 {
+        problems.push("balance.offline_vault.cycle_secs: must be above 0".to_string());
+    }
+    if bal.offline_vault.min_absence_secs < bal.offline_vault.cycle_secs {
+        problems
+            .push("balance.offline_vault.min_absence_secs: must be at least one cycle".to_string());
+    }
+
     // Login tribute.
     if bal.login_tribute_rewards.len() != usize::from(LOGIN_TRIBUTE_DAYS) {
         problems.push(format!(

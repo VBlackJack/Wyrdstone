@@ -30,15 +30,6 @@ pub const LAST_STAND_GOLD_COST: u32 = 60;
 /// Mead cost of invoking Last Stand.
 pub const LAST_STAND_MEAD_COST: u32 = 10;
 
-/// Minimum offline absence before the Fjord Vault offers a welcome-back chest (30 minutes).
-pub const OFFLINE_VAULT_MIN_ABSENCE_SECS: u64 = 1_800;
-/// Duration of one passive offline harvest cycle (30 minutes).
-pub const OFFLINE_VAULT_CYCLE_SECS: u64 = 1_800;
-/// Base maximum hours accumulated by the Offline Harvest Vault.
-pub const OFFLINE_VAULT_BASE_MAX_HOURS: u64 = 8;
-/// Additional offline cap hours unlocked per Great Hall tier.
-pub const OFFLINE_VAULT_EXTRA_HOURS_PER_HALL_TIER: u64 = 2;
-
 /// Number of tiers in the free seasonal Skald's Path track.
 pub const SKALD_PASS_TIERS: u8 = 10;
 /// Skald XP required per tier.

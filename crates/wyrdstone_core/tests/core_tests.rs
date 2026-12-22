@@ -3049,16 +3049,16 @@ fn retention_valhalla_flame_last_stand_offline_vault_and_bounties_work() {
     trial_session.outcome = LevelOutcome::Defeat;
     assert!(!trial_session.can_use_last_stand());
 
-    // 3. Offline Harvest Vault scales cap by Great Hall tier and ignores <30 min absences.
+    // 3. Offline Harvest Vault scales cap by Great Hall tier and ignores short absences.
     city.building_tiers.insert("great_hall".to_string(), 2);
-    assert_eq!(city.offline_vault_max_hours(), 12);
+    assert_eq!(city.offline_vault_max_hours(&data.balance), 12);
     assert!(city
-        .compute_offline_vault(&data.buildings, 1_000, 2_000)
+        .compute_offline_vault(&data.buildings, 1_000, 2_000, &data.balance)
         .is_none());
     let vault = city
-        .compute_offline_vault(&data.buildings, 10_000, 10_000 + 20 * 3_600)
+        .compute_offline_vault(&data.buildings, 10_000, 10_000 + 20 * 3_600, &data.balance)
         .expect("vault available");
-    assert_eq!(vault.cycles, 24, "capped at 12h = 24 cycles of 30m");
+    assert_eq!(vault.cycles, 12, "capped at 12h = 12 cycles of 1h");
     let gold_before = city.resources.gold;
     city.claim_offline_vault(&vault, &data.buildings, 10_000 + 20 * 3_600);
     assert!(city.resources.gold > gold_before);
@@ -3871,4 +3871,33 @@ fn nine_realms_ascension_preserves_permanent_unlocks_and_scales_era() {
     let loaded: SaveData =
         serde_json::from_str(&serde_json::to_string(&val).expect("str")).expect("compat load");
     assert_eq!(loaded.city.realm_era, 0);
+}
+
+#[test]
+fn an_offline_cycle_is_one_hour() {
+    let data = GameDataBundle::load_bundled(Language::En).expect("data");
+    let mut city = CityState::new(&data.balance);
+    city.building_tiers.insert("great_hall".to_string(), 1);
+    let vault = |secs: u64| city.compute_offline_vault(&data.buildings, 1, 1 + secs, &data.balance);
+
+    assert!(vault(59 * 60).is_none());
+    assert_eq!(vault(60 * 60).expect("one cycle").cycles, 1);
+}
+
+#[test]
+fn a_running_harvest_never_waits_longer_than_the_interval() {
+    let data = GameDataBundle::load_bundled(Language::En).expect("data");
+    let mut city = CityState::new(&data.balance);
+    city.building_tiers.insert("great_hall".to_string(), 1);
+    let interval = data.balance.harvest_interval_seconds;
+
+    // Collected under the former interval, just now, or by a clock that ran ahead.
+    for last in [0, 9_880, 10_000, 50_000] {
+        city.last_harvest_unix_secs
+            .insert("great_hall".to_string(), last);
+        let left = city
+            .harvest_remaining_secs("great_hall", 10_000, &data.balance)
+            .expect("rebuilt");
+        assert!(left <= interval, "collected at {last}: {left}s left");
+    }
 }
