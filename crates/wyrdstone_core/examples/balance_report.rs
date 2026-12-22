@@ -17,19 +17,23 @@
 //! Plays every bundled level with four bots and two player profiles and prints win rates.
 //!
 //! Usage: `cargo run --release -p wyrdstone_core --example balance_report -- [runs] [filter]
-//! [--patron thor|freya|loki|odin] [--no-fury]`
+//! [--patron thor|freya|loki|odin] [--no-fury] [--bosses]`
 //!
 //! Bots cast Divine Fury as soon as it is ready (never with `--no-fury`; the `nofury` column is
 //! the mixed bot that never casts it) and use no tool. Sessions get the village Fury gauge. On timed levels every move costs
 //! them a fixed thinking time, the clock being stopped while the board animates, as in the game.
 //! `new` has no building, amulet or win streak; `veteran` has every building at tier 3. Moves
 //! left and star shares are those of the `mixed` bot, our model of an average player.
+//!
+//! `--bosses` plays the boss raids instead, without amulet and at the standard gauge, and prints
+//! the win rates of the `casual` and `mixed` bots under each patron, then the median moves the
+//! `mixed` bot has left when it wins, as bosses fall often enough to saturate the win rate.
 
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::thread;
 use wyrdstone_core::{
-    BalanceConfig, CellPos, CityBonuses, CityState, GameDataBundle, Language, LevelDef,
+    BalanceConfig, BossDef, CellPos, CityBonuses, CityState, GameDataBundle, Language, LevelDef,
     LevelOutcome, LevelSession, Objective, PatronGod, ResourceBundle,
 };
 
@@ -254,6 +258,86 @@ fn play(
     tally
 }
 
+/// Win rate and median moves left of `bot` on a boss raid, casting Divine Fury when ready.
+fn boss_result(
+    boss: &BossDef,
+    profile: &Profile,
+    patron: PatronGod,
+    bot: Bot,
+    balance: &BalanceConfig,
+    runs: u64,
+) -> (f64, u32) {
+    let mut left = Vec::new();
+    for seed in 0..runs {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut session = LevelSession::start_boss_with(
+            boss.clone(),
+            None,
+            profile.bonuses,
+            patron,
+            balance,
+            &mut rng,
+        );
+        session.apply_session_tuning(&balance.session);
+        while session.outcome == LevelOutcome::InProgress && session.moves_left > 0 {
+            if session.can_trigger_fury() {
+                cast_fury(&mut session, balance, &mut rng);
+                if session.outcome != LevelOutcome::InProgress {
+                    break;
+                }
+            }
+            let Some((a, b)) = choose(bot, &session, balance, &mut rng) else {
+                break;
+            };
+            session.play_swap(a, b, balance, &mut rng);
+        }
+        if session.outcome == LevelOutcome::Victory {
+            left.push(session.moves_left);
+        }
+    }
+    left.sort_unstable();
+    let win_rate = left.len() as f64 * 100.0 / runs.max(1) as f64;
+    (win_rate, quantile(&left, 50))
+}
+
+fn boss_report(data: &GameDataBundle, runs: u64) {
+    for profile in [new_profile(data), veteran_profile(data)] {
+        println!(
+            "\nbosses, profile {} ({runs} runs, hint/mixed)",
+            profile.name
+        );
+        print!("{:<20}{:>6}", "boss", "moves");
+        for god in PatronGod::ALL {
+            print!(" | {:>13}", format!("{god:?}"));
+        }
+        println!();
+        for boss in &data.bosses {
+            let cells: Vec<[(f64, u32); 2]> = thread::scope(|scope| {
+                let profile = &profile;
+                let handles: Vec<_> = PatronGod::ALL
+                    .into_iter()
+                    .map(|god| {
+                        scope.spawn(move || {
+                            [Bot::Casual, Bot::Mixed].map(|bot| {
+                                boss_result(boss, profile, god, bot, &data.balance, runs)
+                            })
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("bot thread must not panic"))
+                    .collect()
+            });
+            print!("{:<20}{:>6}", boss.id, boss.max_moves);
+            for [(casual, _), (mixed, left)] in cells {
+                print!(" | {casual:>3.0}%/{mixed:>3.0}% {left:>2}");
+            }
+            println!();
+        }
+    }
+}
+
 fn quantile(sorted: &[u32], percent: usize) -> u32 {
     sorted
         .get(sorted.len().saturating_sub(1) * percent / 100)
@@ -304,11 +388,13 @@ fn row(
 fn main() {
     let mut positional = Vec::new();
     let mut casts = true;
+    let mut bosses = false;
     let mut patron = None;
     let mut raw = std::env::args().skip(1);
     while let Some(arg) = raw.next() {
         match arg.as_str() {
             "--no-fury" => casts = false,
+            "--bosses" => bosses = true,
             "--patron" => {
                 let name = raw.next().unwrap_or_default();
                 patron = Some(parse_patron(&name).expect("patron is thor, freya, loki or odin"));
@@ -323,6 +409,10 @@ fn main() {
         .unwrap_or(DEFAULT_RUNS);
     let filter = args.next().unwrap_or_default();
     let data = GameDataBundle::load_bundled(Language::En).expect("bundled data must load");
+    if bosses {
+        boss_report(&data, runs);
+        return;
+    }
     let balance = &data.balance;
     let levels: Vec<&LevelDef> = data
         .levels

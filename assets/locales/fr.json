@@ -228,11 +228,11 @@
   "patron.thor.name": "Thor, Tonnerre",
   "patron.thor.desc": "Fureur Divine : Foudroie jusqu'à {cells} obstacles ou cases prioritaires.",
   "patron.freya.name": "Freya, Vanadis",
-  "patron.freya.desc": "Fureur Divine : Vide la couleur la plus nombreuse et donne +{pct}% de butin.",
+  "patron.freya.desc": "Fureur Divine : Détruit jusqu'à {count} runes de la couleur la plus nombreuse, obstacles d'abord, et donne +{pct}% de butin.",
   "patron.loki.name": "Loki, Trompeur",
   "patron.loki.desc": "Fureur Divine : Fait apparaître {count} boosters Éclair ou Bombe sur le plateau.",
   "patron.odin.name": "Odin, Père de Tout",
-  "patron.odin.desc": "Fureur Divine : Accorde +{moves} coups et pose une Bombe de Surtr sur le plateau.",
+  "patron.odin.desc": "Fureur Divine : Coups en plus : +{moves}. Pose une Bombe de Surtr sur le plateau.",
 
   "city.panel.raids.button": "Raids Boss",
   "city.panel.raids.title": "Raids de Boss Mythologiques",

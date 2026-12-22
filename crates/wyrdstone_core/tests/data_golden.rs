@@ -928,7 +928,7 @@ fn golden_patron_fury_odin_adds_moves_and_one_bomb() {
     let bombs_before = count_boosters(&session.board, Booster::Bomb);
     let (clear, spawned) = session.trigger_patron_fury_detailed(&mut rng);
     assert!(clear.is_none());
-    assert_eq!(session.moves_left, moves_before + 2);
+    assert_eq!(session.moves_left, moves_before + 1);
     assert_eq!(spawned.len(), 1);
     assert_eq!(
         count_boosters(&session.board, Booster::Bomb),
