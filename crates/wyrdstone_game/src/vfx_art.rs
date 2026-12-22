@@ -47,7 +47,6 @@ pub struct VfxTextures {
     pub icon_mead: Handle<Image>,
     pub icon_energy: Handle<Image>,
     pub icon_star: Handle<Image>,
-    pub ruin_cairn: Handle<Image>,
     pub yggdrasil_wonder: Handle<Image>,
 }
 
@@ -71,7 +70,6 @@ pub fn init_vfx_textures(mut commands: Commands, mut images: ResMut<Assets<Image
         icon_mead: images.add(build_mead_icon_image(ICON_TEX_SIZE)),
         icon_energy: images.add(build_energy_icon_image(ICON_TEX_SIZE)),
         icon_star: images.add(build_star_icon_image(ICON_TEX_SIZE)),
-        ruin_cairn: images.add(build_ruin_cairn_image(128, 84)),
         yggdrasil_wonder: images.add(build_yggdrasil_wonder_image(128, 128)),
     };
     commands.insert_resource(textures);
@@ -709,70 +707,6 @@ fn build_star_icon_image(size: usize) -> Image {
         }
     }
     finish_linear_image(size, size, px)
-}
-
-/// Low mossy Viking stone foundation / ruined cairn shown on unbuilt (Tier 0) Fjord plots
-/// so constructing Tier 1 visibly transforms the landscape.
-fn build_ruin_cairn_image(width: usize, height: usize) -> Image {
-    let mut px = vec![0u8; width * height * 4];
-    let stones: &[(f32, f32, f32, f32, f32)] = &[
-        (0.28, 0.72, 0.16, 0.12, 0.92),
-        (0.46, 0.76, 0.20, 0.13, 1.05),
-        (0.68, 0.72, 0.17, 0.12, 0.88),
-        (0.36, 0.58, 0.15, 0.11, 1.08),
-        (0.56, 0.60, 0.16, 0.12, 0.96),
-        (0.47, 0.44, 0.11, 0.14, 1.12),
-    ];
-
-    for y in 0..height {
-        let ny = y as f32 / height as f32;
-        for x in 0..width {
-            let nx = x as f32 / width as f32;
-            // Soft elliptical dirt/shadow patch under the ruined stones.
-            let gx = (nx - 0.5) / 0.44;
-            let gy = (ny - 0.76) / 0.20;
-            let gd = gx.hypot(gy);
-            if gd < 1.0 {
-                let ga = (1.0 - gd * gd).powf(1.5) * 145.0;
-                let idx = (y * width + x) * 4;
-                px[idx..idx + 4].copy_from_slice(&[20, 28, 36, ga as u8]);
-            }
-
-            for &(cx, cy, rx, ry, shade) in stones {
-                let dx = (nx - cx) / rx;
-                let dy = (ny - cy) / ry;
-                let d = dx.hypot(dy);
-                if d < 1.05 {
-                    let aa = ((1.05 - d) / 0.14).clamp(0.0, 1.0);
-                    let top_lit = (1.0 - dy * 0.45).clamp(0.55, 1.35);
-                    let snow_cap = dy < -0.35 && d < 0.92;
-                    let (r, g, b) = if snow_cap {
-                        (188.0, 212.0, 232.0)
-                    } else {
-                        (
-                            92.0 * shade * top_lit,
-                            104.0 * shade * top_lit,
-                            120.0 * shade * top_lit,
-                        )
-                    };
-                    let idx = (y * width + x) * 4;
-                    let sa = aa;
-                    let da = px[idx + 3] as f32 / 255.0;
-                    let oa = sa + da * (1.0 - sa);
-                    if oa > 0.001 {
-                        px[idx] = ((r * sa + px[idx] as f32 * da * (1.0 - sa)) / oa)
-                            .clamp(0.0, 255.0) as u8;
-                        px[idx + 1] = ((g * sa + px[idx + 1] as f32 * da * (1.0 - sa)) / oa)
-                            .clamp(0.0, 255.0) as u8;
-                        px[idx + 2] = ((b * sa + px[idx + 2] as f32 * da * (1.0 - sa)) / oa)
-                            .clamp(0.0, 255.0) as u8;
-                        px[idx + 3] = (oa * 255.0).clamp(0.0, 255.0) as u8;
-                    }
-                }
-            }
-        }
-    }
-    finish_linear_image(width, height, px)
 }
 
 /// Luminous Yggdrasil World-Tree emblem with runic golden-emerald canopy and gnarled roots.

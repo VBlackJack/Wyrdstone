@@ -1232,6 +1232,15 @@ impl LevelSession {
         }
     }
 
+    /// Resizes the Divine Fury gauge, keeping the share already charged. Call it after the flat
+    /// starting bonuses, which are expressed for the default gauge.
+    pub fn set_fury_cost(&mut self, cost: u32) {
+        let cost = cost.max(1);
+        let scaled = u64::from(self.fury) * u64::from(cost) / u64::from(self.fury_max.max(1));
+        self.fury = scaled.min(u64::from(cost)) as u32;
+        self.fury_max = cost;
+    }
+
     /// Adds charge toward Ragnarok Overdrive, igniting Overdrive when reaching `overdrive_max`.
     pub fn add_overdrive_charge(&mut self, amount: u32) {
         if amount == 0

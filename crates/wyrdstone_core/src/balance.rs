@@ -585,6 +585,9 @@ fn default_harvest_interval_seconds() -> u64 {
 fn default_watchtower_fury_pct_per_tier() -> u32 {
     15
 }
+fn default_puzzle_fury_cost() -> u32 {
+    250
+}
 fn default_clan_rank_huscarl_glory() -> u32 {
     DEFAULT_CLAN_RANK_HUSCARL_GLORY
 }
@@ -721,6 +724,9 @@ pub struct BalanceConfig {
     /// Consolation paid when a solved trial is replayed without earning anything new.
     #[serde(default = "default_trial_replay_reward")]
     pub trial_replay_reward: ResourceBundle,
+    /// Fury needed to fill the gauge on village levels; other modes keep `FURY_CHARGE_MAX`.
+    #[serde(default = "default_puzzle_fury_cost")]
+    pub puzzle_fury_cost: u32,
     #[serde(default)]
     pub session: SessionTuning,
     #[serde(default)]

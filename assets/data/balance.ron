@@ -81,6 +81,7 @@ BalanceConfig(
         (min_streak: 7, tool: DrakkarCharge),
     ],
     expedition_glory_per_wave: 5,
+    puzzle_fury_cost: 250,
     session: (
         blessing_odin_fury_pct: 20,
         blessing_njord_resource_pct: 15,
