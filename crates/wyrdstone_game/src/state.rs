@@ -30,7 +30,8 @@ use wyrdstone_core::{
     last_stand_cost, ActiveTool, BalanceConfig, CityState, DailyBlessing, DailyBountyKind,
     EndlessDecreeKind, ExpeditionRun, GameDataBundle, GauntletRun, Language, LevelOutcome,
     LevelSession, OfflineVaultSummary, PlayMode, ResourceBundle, SaveData, VoyageRealmDef,
-    HUB_BUILDING_ID,
+    HUB_BUILDING_ID, SKALD_XP_BOARD_WIN, SKALD_XP_BOSS_WIN, SKALD_XP_DAILY_WIN,
+    VICTORY_SKIP_MAX_DETONATIONS,
 };
 
 /// File name of the primary save inside the platform data directory.
@@ -134,8 +135,26 @@ pub struct WeeklyReceipt {
     pub medal_before: u8,
 }
 
+/// What recording a finished board leaves the scene to do.
+pub enum BoardRecord {
+    /// No finished board.
+    Nothing,
+    /// The Gauntlet goes on: its next stage is running.
+    NextGauntletStage {
+        stage_num: usize,
+        total_stages: usize,
+        cols: usize,
+        rows: usize,
+        boss_name_key: String,
+    },
+    /// A won Expedition wave: its boons are offered in the city.
+    ExpeditionBoons,
+    /// The result screen is due.
+    ResultScreen,
+}
+
 /// Shared mutable state across all Wyrdstone scenes.
-#[derive(Resource)]
+#[derive(Resource, Clone)]
 pub struct GameContext {
     pub data: GameDataBundle,
     pub city: CityState,
@@ -227,6 +246,10 @@ pub struct GameContext {
     /// True once a newer-version `.bak` was preserved by `prepare_replace` this session.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     newer_backup_preserved: bool,
+    /// True from the start of a victory celebration until the board is recorded.
+    won_board_unrecorded: bool,
+    /// True on a copy made to settle a snapshot, which never writes anything.
+    detached: bool,
     pub rng: StdRng,
 }
 
@@ -457,6 +480,8 @@ impl GameContext {
             save_file_verified,
             primary_copied_aside,
             newer_backup_preserved,
+            won_board_unrecorded: false,
+            detached: false,
             rng: StdRng::from_entropy(),
         };
         ctx.observe_wall_clock(now);
@@ -521,6 +546,7 @@ impl GameContext {
 
     /// Settles what the previous board left behind before another one is launched.
     fn prepare_launch(&mut self) {
+        self.won_board_unrecorded = false;
         self.bank_active_weekly_run();
         self.forfeit_gauntlet();
         self.defeated_expedition = None;
@@ -695,6 +721,7 @@ impl GameContext {
 
     /// Retreats from the running board. Returns what a forfeited Gauntlet paid.
     pub fn abandon_active_session(&mut self) -> Option<(ResourceBundle, u32)> {
+        self.won_board_unrecorded = false;
         if let Some(session) = self.active_session.take() {
             if session.level.building_id == wyrdstone_core::EXPEDITION_BUILDING_ID {
                 self.active_expedition = None;
@@ -784,6 +811,10 @@ impl GameContext {
     /// While the existing save is unreadable (`save_read_only`), nothing is written until the
     /// unreadable file has been copied aside.
     pub fn persist(&mut self) {
+        // Checked first: on the web, a write does not depend on `save_path`.
+        if self.detached {
+            return;
+        }
         self.observe_wall_clock(now_unix_secs());
         if let Err(err) = self.persist_checked() {
             warn!("Wyrdstone save write skipped or failed: {err}");
@@ -936,9 +967,17 @@ impl GameContext {
     }
 
     fn build_save_snapshot(&self) -> SaveData {
-        // Neither a Gauntlet run nor a board is saved. The file holds what a retreat would pay,
-        // so closing the game keeps it. The win streak stays: closing is not a retreat. The live
-        // run goes on and the next save replaces this one, so nothing is paid twice.
+        // Neither a Gauntlet run nor a board is saved: the file holds the settled result while
+        // the live board goes on, and the next save replaces it, so nothing is paid twice. A
+        // board in its victory celebration is saved as recorded. A Gauntlet or Weekly run is
+        // saved with what a retreat would pay, keeping the win streak: closing is not a retreat.
+        if self.holds_unrecorded_win() {
+            let mut settled = self.clone();
+            settled.detached = true;
+            settled.flush_remaining_bonus_boosters();
+            settled.record_finished_board();
+            return settled.build_save_snapshot();
+        }
         let mut city = self.city.clone();
         if let Some(run) = &self.active_gauntlet {
             forfeit_payout(&mut city, run);
@@ -1013,6 +1052,7 @@ impl GameContext {
 
     fn apply_imported_save(&mut self, saved: SaveData) -> Result<(), &'static str> {
         self.lift_save_read_only()?;
+        self.won_board_unrecorded = false;
         self.data.i18n.set_language(saved.language);
         self.audio_muted = saved.muted;
         self.bgm_volume = if saved.bgm_volume.is_finite() {
@@ -1102,6 +1142,7 @@ impl GameContext {
         if self.lift_save_read_only().is_err() {
             return false;
         }
+        self.won_board_unrecorded = false;
         self.city = CityState::new(&self.data.balance);
         self.selected_building_id = self
             .data
@@ -1703,6 +1744,270 @@ impl GameContext {
         Ok(())
     }
 
+    /// Marks the start of a victory celebration and saves, so that the win survives a game that
+    /// ends before the board is recorded.
+    pub fn save_won_board(&mut self) {
+        self.won_board_unrecorded = true;
+        self.persist();
+    }
+
+    fn holds_unrecorded_win(&self) -> bool {
+        self.won_board_unrecorded
+            && self
+                .active_session
+                .as_ref()
+                .is_some_and(|s| s.outcome == LevelOutcome::Victory)
+    }
+
+    /// Detonates the boosters a victory celebration has not reached yet.
+    pub fn flush_remaining_bonus_boosters(&mut self) {
+        let Some(session) = self.active_session.as_mut() else {
+            return;
+        };
+        let blasts = session.detonate_bonus_boosters_detailed(
+            &self.data.balance,
+            &mut self.rng,
+            VICTORY_SKIP_MAX_DETONATIONS,
+        );
+        for blast in blasts {
+            self.city.stats.record_clear(blast.stats);
+        }
+    }
+
+    /// Records the finished board on the city and saves. Touches neither the scene nor the
+    /// sound: the returned value says what is left for the caller to do.
+    pub fn record_finished_board(&mut self) -> BoardRecord {
+        // First, even with nothing to record: a save made below must see the live state.
+        self.won_board_unrecorded = false;
+        let finished = self.active_session.as_ref().and_then(|s| match s.outcome {
+            LevelOutcome::InProgress => None,
+            outcome => Some((
+                outcome,
+                s.level.id.clone(),
+                s.level.building_id.clone(),
+                s.earned_rewards(&self.data.balance),
+                s.score,
+                s.earned_stars_with(&self.data.balance.session),
+                s.boss.as_ref().map(|b| b.def.clone()),
+                s.time_left_secs == Some(0.0),
+                s.moves_left,
+                s.fury,
+                s.overdrive_turns_left,
+                s.trial_moves_used(),
+                s.last_stand_used,
+            )),
+        });
+
+        if let Some((
+            outcome,
+            level_id,
+            building_id,
+            rewards,
+            score,
+            stars,
+            boss_def,
+            timed_out,
+            moves_left,
+            fury,
+            overdrive_turns,
+            trial_moves_used,
+            last_stand_used,
+        )) = finished
+        {
+            let aid_eligible = building_id == wyrdstone_core::BOSS_RAID_BUILDING_ID
+                || building_id == wyrdstone_core::VOYAGE_BUILDING_ID
+                || self.data.level_by_id(&level_id).is_some();
+            self.last_outcome = Some(outcome);
+            self.last_rewards = rewards;
+            self.last_score = score;
+            self.last_stars = stars;
+            self.last_daily_streak = None;
+            self.last_glory_reward = 0;
+            self.last_blitz_medal = None;
+            self.last_blitz_new_best = false;
+            self.last_weekly_medal = None;
+            self.last_weekly_new_best = false;
+            self.last_trial_par = None;
+            self.last_trial_first_clear = false;
+            self.last_gauntlet_stages = None;
+            self.last_defeat_out_of_time = outcome == LevelOutcome::Defeat && timed_out;
+            self.city.stats.best_score = self.city.stats.best_score.max(score);
+            self.last_unlocked_modes.clear();
+            self.last_mastery_rank_up = None;
+            if outcome == LevelOutcome::Victory {
+                let before_modes_mask = self.city.unlocked_modes_mask();
+                let mut glory_before = self.city.glory;
+                // A solved Trial replayed for nothing new earns its consolation and no progression.
+                let mut trial_replay = false;
+                if self.tutorial_step == 1 {
+                    self.tutorial_step = 2;
+                }
+                if building_id == wyrdstone_core::GAUNTLET_BUILDING_ID {
+                    let has_next = self.active_gauntlet.as_mut().is_some_and(|run| {
+                        run.advance_after_stage(moves_left, fury, overdrive_turns, score, rewards)
+                    });
+                    if has_next {
+                        self.city.record_endless_decree_progress(
+                            &self.data.quests,
+                            EndlessDecreeKind::DefeatBosses,
+                            1,
+                        );
+                        if let Ok(next_boss_key) = self.advance_gauntlet_stage() {
+                            return BoardRecord::NextGauntletStage {
+                                stage_num: self
+                                    .active_gauntlet
+                                    .as_ref()
+                                    .map_or(1, |r| r.stage_index + 1),
+                                total_stages: self
+                                    .active_gauntlet
+                                    .as_ref()
+                                    .map_or(4, |r| r.total_stages),
+                                cols: self.active_session.as_ref().map_or(8, |s| s.board.cols()),
+                                rows: self.active_session.as_ref().map_or(8, |s| s.board.rows()),
+                                boss_name_key: next_boss_key,
+                            };
+                        }
+                    }
+                    if let Some(run) = self.active_gauntlet.take() {
+                        let total = run.total_stages as u32;
+                        let glory =
+                            self.city
+                                .record_gauntlet_result(total, true, &run.total_rewards);
+                        self.last_rewards = run.total_rewards;
+                        self.last_score = run.cumulative_score;
+                        self.last_glory_reward = glory;
+                        self.last_gauntlet_stages = Some((total, total));
+                    }
+                } else if building_id == wyrdstone_core::TRIAL_BUILDING_ID {
+                    if let Some(trial) = self.data.trial_by_id(&level_id).cloned() {
+                        let s = &mut *self;
+                        let victory =
+                            s.city
+                                .record_trial_victory(&trial, trial_moves_used, &s.data.balance);
+                        trial_replay = !victory.first_clear && !victory.first_par;
+                        self.last_rewards = victory.resources;
+                        self.last_trial_par = Some(victory.hit_par);
+                        self.last_trial_first_clear = victory.first_clear;
+                        self.last_stars = if victory.hit_par { 3 } else { 2 };
+                    }
+                } else if building_id == wyrdstone_core::expedition::EXPEDITION_BUILDING_ID {
+                    self.record_expedition_win(&rewards, boss_def.is_some());
+                    self.last_unlocked_modes = wyrdstone_core::newly_unlocked_modes(
+                        before_modes_mask,
+                        self.city.unlocked_modes_mask(),
+                    );
+                    self.active_modal = ActiveModal::ExpeditionBoons;
+                    self.persist();
+                    return BoardRecord::ExpeditionBoons;
+                } else if building_id == wyrdstone_core::VOYAGE_BUILDING_ID {
+                    // Ahead of the boss branch: a voyage boss never pays raid rewards.
+                    self.record_voyage_win(&level_id, stars, &rewards);
+                } else if let Some(ref boss) = boss_def {
+                    self.city.record_boss_victory_with_rewards(boss, &rewards);
+                    self.last_rewards = rewards;
+                } else if building_id == wyrdstone_core::BLITZ_BUILDING_ID {
+                    let (medal, _, is_new_best) =
+                        self.city
+                            .record_blitz_run(score, &rewards, &self.data.balance);
+                    self.last_blitz_medal = Some(medal);
+                    self.last_blitz_new_best = is_new_best;
+                } else if building_id == wyrdstone_core::WEEKLY_CHALLENGE_BUILDING_ID {
+                    let receipt = self.record_weekly_run(&level_id, score, &rewards);
+                    self.last_weekly_medal = Some(receipt.medal);
+                    self.last_weekly_new_best = receipt.is_new_best;
+                    self.last_rewards = receipt.rewards;
+                    // Count the medal Glory already paid as earned by this board.
+                    glory_before = glory_before.saturating_sub(receipt.glory_paid_early);
+                } else if building_id == wyrdstone_core::level::DAILY_TRIAL_BUILDING_ID {
+                    let day = wyrdstone_core::daily_day_from_level_id(&level_id)
+                        .unwrap_or_else(today_day_index);
+                    let streak = self
+                        .city
+                        .record_daily_victory(day, &rewards, &self.data.balance);
+                    self.last_rewards = wyrdstone_core::CityState::scale_daily_rewards_with(
+                        &rewards,
+                        streak,
+                        &self.data.balance,
+                    );
+                    self.last_daily_streak = Some(streak);
+                } else {
+                    let prev_stars = self.city.building_mastery_stars(&building_id);
+                    self.city.record_level_victory(
+                        &building_id,
+                        &level_id,
+                        stars,
+                        &rewards,
+                        &self.data.balance,
+                    );
+                    let new_stars = self.city.building_mastery_stars(&building_id);
+                    if new_stars > prev_stars {
+                        let ladder = &self.data.balance.mastery_star_tools;
+                        let rung = usize::from(new_stars).saturating_sub(1);
+                        let tool = ladder.get(rung).or_else(|| ladder.last()).copied();
+                        self.last_mastery_rank_up = Some((building_id.clone(), new_stars, tool));
+                    }
+                }
+                self.last_discovered_relic_key = None;
+                self.last_skald_xp_gained = 0;
+                if !trial_replay {
+                    let beats_boss =
+                        boss_def.is_some() || building_id == wyrdstone_core::GAUNTLET_BUILDING_ID;
+                    let skald_xp = if building_id == wyrdstone_core::GAUNTLET_BUILDING_ID
+                        || building_id == wyrdstone_core::BOSS_RAID_BUILDING_ID
+                    {
+                        SKALD_XP_BOSS_WIN
+                    } else if building_id == wyrdstone_core::level::DAILY_TRIAL_BUILDING_ID
+                        || building_id == wyrdstone_core::WEEKLY_CHALLENGE_BUILDING_ID
+                    {
+                        SKALD_XP_DAILY_WIN
+                    } else {
+                        SKALD_XP_BOARD_WIN
+                    };
+                    self.record_board_progress(&building_id, beats_boss, skald_xp);
+                }
+                self.last_glory_reward = self.city.glory.saturating_sub(glory_before);
+                self.last_unlocked_modes = wyrdstone_core::newly_unlocked_modes(
+                    before_modes_mask,
+                    self.city.unlocked_modes_mask(),
+                );
+                if aid_eligible {
+                    self.city.clear_level_fail_streak(&level_id);
+                }
+            } else {
+                self.last_skald_xp_gained = 0;
+                if aid_eligible && !last_stand_used {
+                    self.city.record_level_defeat(&level_id);
+                }
+                if building_id == wyrdstone_core::expedition::EXPEDITION_BUILDING_ID {
+                    self.fail_expedition();
+                }
+                if building_id == wyrdstone_core::GAUNTLET_BUILDING_ID {
+                    if let Some(run) = self.active_gauntlet.take() {
+                        let cleared = run.stages_cleared();
+                        let total = run.total_stages as u32;
+                        let glory =
+                            self.city
+                                .record_gauntlet_result(cleared, false, &run.total_rewards);
+                        self.last_rewards = run.total_rewards;
+                        self.last_score = run.cumulative_score;
+                        self.last_glory_reward = glory;
+                        self.last_gauntlet_stages = Some((cleared, total));
+                    }
+                }
+                self.last_stand_pre_defeat_streak = self.city.stats.win_streak;
+                if building_id != wyrdstone_core::TRIAL_BUILDING_ID {
+                    self.city.reset_win_streak();
+                }
+                self.last_discovered_relic_key = None;
+            }
+            self.restore_entropy_rng();
+            self.active_modal = ActiveModal::None;
+            self.persist();
+            return BoardRecord::ResultScreen;
+        }
+        BoardRecord::Nothing
+    }
+
     /// Launches the next boss stage of an active Ragnarok Gauntlet without leaving Match-3.
     pub fn advance_gauntlet_stage(&mut self) -> Result<String, &'static str> {
         let Some(run) = self.active_gauntlet.as_ref() else {
@@ -2137,6 +2442,8 @@ impl GameContext {
             save_file_verified: false,
             primary_copied_aside: false,
             newer_backup_preserved: false,
+            won_board_unrecorded: false,
+            detached: false,
             rng: StdRng::seed_from_u64(42),
         }
     }
@@ -2907,6 +3214,191 @@ mod defect_tests {
 }
 
 #[cfg(test)]
+mod won_board_tests {
+    use super::read_only_notice_tests::TempSaveDir;
+    use super::*;
+
+    /// A village board just won, in a context that saves under `dir`.
+    fn won_village_board(dir: &TempSaveDir) -> GameContext {
+        let mut ctx = saving_context(dir);
+        let level_id = ctx.data.levels[0].id.clone();
+        ctx.start_level(&level_id).expect("level starts");
+        win(&mut ctx);
+        ctx
+    }
+
+    fn saving_context(dir: &TempSaveDir) -> GameContext {
+        let mut ctx = GameContext::for_tests();
+        ctx.save_path = Some(dir.path.join("save.json"));
+        let hub = ctx.data.buildings[0].id.clone();
+        ctx.city.building_tiers.insert(hub, 1);
+        ctx.city.energy = 40;
+        ctx
+    }
+
+    fn win(ctx: &mut GameContext) {
+        let session = ctx.active_session.as_mut().expect("a board");
+        session.outcome = LevelOutcome::Victory;
+    }
+
+    fn save_file(dir: &TempSaveDir) -> PathBuf {
+        dir.path.join("save.json")
+    }
+
+    fn read_save(dir: &TempSaveDir) -> SaveData {
+        let json = std::fs::read_to_string(save_file(dir)).expect("saved");
+        SaveData::from_json(&json).expect("readable")
+    }
+
+    fn assert_same_pay(saved: &CityState, live: &CityState) {
+        assert_eq!(saved.resources, live.resources);
+        assert_eq!(saved.glory, live.glory);
+        assert_eq!(saved.energy, live.energy);
+        assert_eq!(saved.stats.total_victories, live.stats.total_victories);
+        assert_eq!(saved.completed_levels, live.completed_levels);
+        assert_eq!(saved.building_wins, live.building_wins);
+    }
+
+    #[test]
+    fn recording_after_the_entry_save_counts_the_win_once() {
+        let dir = TempSaveDir::new("won_once");
+        let mut ctx = won_village_board(&dir);
+        ctx.save_won_board();
+        assert_eq!(read_save(&dir).city.stats.total_victories, 1);
+        assert_eq!(ctx.city.stats.total_victories, 0, "recorded too early");
+
+        ctx.record_finished_board();
+        ctx.persist();
+        assert_eq!(ctx.city.stats.total_victories, 1);
+        assert_same_pay(&read_save(&dir).city, &ctx.city);
+    }
+
+    #[test]
+    fn a_medal_secured_during_the_celebration_keeps_the_board_reward_in_the_file() {
+        let dir = TempSaveDir::new("won_gold");
+        let mut ctx = saving_context(&dir);
+        ctx.start_weekly_challenge().expect("weekly starts");
+        ctx.active_session.as_mut().expect("a board").score =
+            wyrdstone_core::WEEKLY_MEDAL_THRESHOLDS[2];
+        win(&mut ctx);
+        let mut recorded = ctx.clone();
+        recorded.save_path = None;
+        recorded.record_finished_board();
+
+        ctx.save_won_board();
+        assert_eq!(ctx.secure_weekly_medal(), Some(3));
+        let saved = read_save(&dir).city;
+        assert_eq!(saved.resources, recorded.city.resources);
+        assert_eq!(saved.glory, recorded.city.glory);
+        assert_eq!(saved.stats.total_victories, 1);
+    }
+
+    #[test]
+    fn a_snapshot_of_a_middle_gauntlet_stage_writes_no_file() {
+        let dir = TempSaveDir::new("won_gauntlet");
+        let mut ctx = saving_context(&dir);
+        ctx.city.glory = wyrdstone_core::GAUNTLET_UNLOCK_GLORY;
+        ctx.start_gauntlet().expect("gauntlet starts");
+        win(&mut ctx);
+        ctx.save_won_board();
+        std::fs::remove_file(save_file(&dir)).expect("delete the save");
+
+        let snapshot = ctx.build_save_snapshot();
+        assert!(!save_file(&dir).exists(), "the copy wrote the save");
+        assert!(snapshot.city.glory > ctx.city.glory, "nothing was settled");
+        assert_eq!(ctx.active_gauntlet.as_ref().map(|r| r.stage_index), Some(0));
+    }
+
+    #[test]
+    fn a_snapshot_leaves_the_running_game_alone() {
+        let dir = TempSaveDir::new("won_live");
+        let mut ctx = saving_context(&dir);
+        ctx.start_weekly_challenge().expect("weekly starts");
+        ctx.active_session.as_mut().expect("a board").score =
+            wyrdstone_core::WEEKLY_MEDAL_THRESHOLDS[2];
+        assert_eq!(ctx.secure_weekly_medal(), Some(3));
+        win(&mut ctx);
+        ctx.save_won_board();
+        let rng = ctx.rng.clone();
+        let glory = ctx.city.glory;
+        let resources = ctx.city.resources;
+
+        let snapshot = ctx.build_save_snapshot();
+        assert_eq!(snapshot.city.stats.total_victories, 1);
+        assert_eq!(ctx.rng, rng);
+        assert_eq!(ctx.city.glory, glory);
+        assert_eq!(ctx.city.resources, resources);
+        assert_eq!(ctx.city.stats.total_victories, 0);
+        assert_eq!(
+            ctx.active_session.as_ref().map(|s| s.score),
+            Some(wyrdstone_core::WEEKLY_MEDAL_THRESHOLDS[2])
+        );
+        assert!(ctx.weekly_run.is_some(), "the receipt was consumed");
+        assert!(ctx.banked_weekly.is_none());
+        assert_eq!(ctx.last_outcome, None);
+        assert!(ctx.holds_unrecorded_win());
+    }
+
+    #[test]
+    fn muting_during_the_celebration_saves_both_the_mute_and_the_win() {
+        let dir = TempSaveDir::new("won_mute");
+        let mut ctx = won_village_board(&dir);
+        ctx.save_won_board();
+        ctx.audio_muted = true;
+        ctx.persist();
+        let saved = read_save(&dir);
+        assert!(saved.muted);
+        assert_eq!(saved.city.stats.total_victories, 1);
+    }
+
+    #[test]
+    fn a_dropped_celebration_is_not_paid_by_a_later_save() {
+        type Drop = fn(&mut GameContext);
+        let drops: [(&str, Drop); 4] = [
+            ("abandon", |ctx| {
+                ctx.abandon_active_session();
+            }),
+            ("import", |ctx| {
+                ctx.import_backup().expect("import");
+            }),
+            ("reset", |ctx| assert!(ctx.reset_saga())),
+            ("launch", |ctx| {
+                let level_id = ctx.data.levels[0].id.clone();
+                ctx.start_level(&level_id).expect("level starts");
+            }),
+        ];
+        for (name, drop_board) in drops {
+            let dir = TempSaveDir::new(name);
+            let mut ctx = won_village_board(&dir);
+            ctx.export_backup().expect("a backup from before the win");
+            ctx.save_won_board();
+            let board = ctx.active_session.clone();
+
+            drop_board(&mut ctx);
+            // A board that turns out won without a celebration, as a banked run does.
+            if ctx.active_session.is_none() {
+                ctx.active_session = board;
+            }
+            win(&mut ctx);
+            ctx.persist();
+            assert_eq!(read_save(&dir).city.stats.total_victories, 0, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_newer_version_save_is_untouched_by_a_won_board() {
+        let dir = TempSaveDir::new("won_newer");
+        let mut ctx = won_village_board(&dir);
+        std::fs::write(save_file(&dir), "from a newer version").expect("write");
+        ctx.save_read_only = true;
+        ctx.save_read_only_cause = Some(ReadOnlyCause::NewerVersion);
+        ctx.save_won_board();
+        let kept = std::fs::read_to_string(save_file(&dir)).expect("read");
+        assert_eq!(kept, "from a newer version");
+    }
+}
+
+#[cfg(test)]
 mod progress_tests {
     use super::*;
 
@@ -3069,6 +3561,8 @@ mod read_only_notice_tests {
             save_file_verified: false,
             primary_copied_aside: false,
             newer_backup_preserved: false,
+            won_board_unrecorded: false,
+            detached: false,
             rng: StdRng::seed_from_u64(42),
         };
 

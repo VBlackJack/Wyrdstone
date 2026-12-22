@@ -34,7 +34,7 @@ use super::{
 use crate::audio::{play_sfx, SfxKind, SoundBank};
 use crate::platform::{HapticEvent, HapticKind, HudLayoutMode, SafeAreaInsets};
 use crate::runes_art::RuneTextures;
-use crate::state::{ActiveModal, AppState, GameContext};
+use crate::state::{ActiveModal, AppState, BoardRecord, GameContext};
 use crate::theme::*;
 use crate::vfx_art::VfxTextures;
 use bevy::ecs::system::SystemParam;
@@ -43,8 +43,7 @@ use bevy::window::{AppLifecycle, PrimaryWindow, WindowCloseRequested, WindowResi
 use std::collections::{HashMap, HashSet};
 use wyrdstone_core::{
     weekly_medal_name_key, ActiveTool, Booster, CellPos, DailyBountyKind, LevelOutcome, PatronGod,
-    TurnStep, SKALD_XP_BOARD_WIN, SKALD_XP_BOSS_WIN, SKALD_XP_DAILY_WIN,
-    VICTORY_SKIP_MAX_DETONATIONS,
+    TurnStep,
 };
 
 type BackdropQuery<'w, 's> = Query<
@@ -1161,6 +1160,7 @@ pub fn tick_board_animation(
                         next_burst_at: ctx.anim_duration(VICTORY_FIRST_BURST_DELAY_SECS),
                         burst_index: 0,
                     };
+                    ctx.save_won_board();
                     return;
                 }
                 Some(LevelOutcome::Defeat) => {
@@ -2048,6 +2048,7 @@ pub fn tick_board_animation(
                                         .anim_duration(VICTORY_FIRST_BURST_DELAY_SECS),
                                     burst_index: 0,
                                 };
+                                ctx.save_won_board();
                             }
                             LevelOutcome::Defeat => {
                                 enter_defeat_beat(
@@ -2100,7 +2101,7 @@ pub fn tick_board_animation(
         } => {
             if input_state.skip_valhalla {
                 input_state.skip_valhalla = false;
-                flush_remaining_bonus_boosters(ctx.as_mut());
+                ctx.flush_remaining_bonus_boosters();
                 if !finalize_level_transition(
                     &mut commands,
                     &mut ctx,
@@ -2278,7 +2279,7 @@ pub fn tick_board_animation(
             }
 
             if elapsed >= duration {
-                flush_remaining_bonus_boosters(ctx.as_mut());
+                ctx.flush_remaining_bonus_boosters();
                 if !finalize_level_transition(
                     &mut commands,
                     &mut ctx,
@@ -2339,20 +2340,6 @@ pub fn tick_board_animation(
                 };
             }
         }
-    }
-}
-
-fn flush_remaining_bonus_boosters(ctx: &mut GameContext) {
-    let Some(session) = ctx.active_session.as_mut() else {
-        return;
-    };
-    let blasts = session.detonate_bonus_boosters_detailed(
-        &ctx.data.balance,
-        &mut ctx.rng,
-        VICTORY_SKIP_MAX_DETONATIONS,
-    );
-    for blast in blasts {
-        ctx.city.stats.record_clear(blast.stats);
     }
 }
 
@@ -2425,8 +2412,11 @@ fn enter_defeat_beat(
 }
 
 /// When the window closes or the app is suspended, records a board still in its celebration, as
-/// a tap skipping it would, and saves. A close saves even with no celebration running, so that a
-/// Weekly or Gauntlet run is settled with its latest score. A read-only session writes nothing.
+/// a tap skipping it would, and saves. A won board is already in the file since its celebration
+/// started (see [`GameContext::save_won_board`]): recording it here brings the running game in
+/// line. A lost one reaches the file only once recorded. A close saves even with no celebration
+/// running, so that a Weekly or Gauntlet run is settled with its latest score. A read-only
+/// session writes nothing.
 ///
 /// Bevy runs one more frame for both: the window is despawned the frame after its close request,
 /// and `bevy_winit` forces an update when it suspends.
@@ -2452,7 +2442,7 @@ pub fn settle_on_exit(
         let won = matches!(input_state.phase, BoardAnimPhase::VictoryCelebration { .. });
         if won || matches!(input_state.phase, BoardAnimPhase::DefeatBeat { .. }) {
             if won {
-                flush_remaining_bonus_boosters(ctx.as_mut());
+                ctx.flush_remaining_bonus_boosters();
             }
             // Recording saves. The phase is left, so a second event records nothing.
             if !finalize_level_transition(
@@ -2481,264 +2471,55 @@ pub(super) fn finalize_level_transition(
     input_state: &mut Match3InputState,
     next_state: &mut NextState<AppState>,
 ) -> bool {
-    let finished = ctx.active_session.as_ref().and_then(|s| match s.outcome {
-        LevelOutcome::InProgress => None,
-        outcome => Some((
-            outcome,
-            s.level.id.clone(),
-            s.level.building_id.clone(),
-            s.earned_rewards(&ctx.data.balance),
-            s.score,
-            s.earned_stars_with(&ctx.data.balance.session),
-            s.boss.as_ref().map(|b| b.def.clone()),
-            s.time_left_secs == Some(0.0),
-            s.moves_left,
-            s.fury,
-            s.overdrive_turns_left,
-            s.trial_moves_used(),
-            s.last_stand_used,
-        )),
-    });
-
-    if let Some((
-        outcome,
-        level_id,
-        building_id,
-        rewards,
-        score,
-        stars,
-        boss_def,
-        timed_out,
-        moves_left,
-        fury,
-        overdrive_turns,
-        trial_moves_used,
-        last_stand_used,
-    )) = finished
-    {
-        let aid_eligible = building_id == wyrdstone_core::BOSS_RAID_BUILDING_ID
-            || building_id == wyrdstone_core::VOYAGE_BUILDING_ID
-            || ctx.data.level_by_id(&level_id).is_some();
-        ctx.last_outcome = Some(outcome);
-        ctx.last_rewards = rewards;
-        ctx.last_score = score;
-        ctx.last_stars = stars;
-        ctx.last_daily_streak = None;
-        ctx.last_glory_reward = 0;
-        ctx.last_blitz_medal = None;
-        ctx.last_blitz_new_best = false;
-        ctx.last_weekly_medal = None;
-        ctx.last_weekly_new_best = false;
-        ctx.last_trial_par = None;
-        ctx.last_trial_first_clear = false;
-        ctx.last_gauntlet_stages = None;
-        ctx.last_defeat_out_of_time = outcome == LevelOutcome::Defeat && timed_out;
-        ctx.city.stats.best_score = ctx.city.stats.best_score.max(score);
-        ctx.last_unlocked_modes.clear();
-        ctx.last_mastery_rank_up = None;
-        if outcome == LevelOutcome::Victory {
-            let before_modes_mask = ctx.city.unlocked_modes_mask();
-            let mut glory_before = ctx.city.glory;
-            // A solved Trial replayed for nothing new earns its consolation and no progression.
-            let mut trial_replay = false;
-            if ctx.tutorial_step == 1 {
-                ctx.tutorial_step = 2;
-            }
-            if building_id == wyrdstone_core::GAUNTLET_BUILDING_ID {
-                let has_next = ctx.active_gauntlet.as_mut().is_some_and(|run| {
-                    run.advance_after_stage(moves_left, fury, overdrive_turns, score, rewards)
-                });
-                if has_next {
-                    ctx.city.record_endless_decree_progress(
-                        &ctx.data.quests,
-                        wyrdstone_core::EndlessDecreeKind::DefeatBosses,
-                        1,
-                    );
-                    if let Ok(next_boss_key) = ctx.advance_gauntlet_stage() {
-                        let (stage_num, total_stages, cols, rows) = (
-                            ctx.active_gauntlet
-                                .as_ref()
-                                .map_or(1, |r| r.stage_index + 1),
-                            ctx.active_gauntlet.as_ref().map_or(4, |r| r.total_stages),
-                            ctx.active_session.as_ref().map_or(8, |s| s.board.cols()),
-                            ctx.active_session.as_ref().map_or(8, |s| s.board.rows()),
-                        );
-                        *input_state = Match3InputState {
-                            reduced_motion: ctx.reduced_motion,
-                            hud_mode: input_state.hud_mode,
-                            side_rail_width_px: input_state.side_rail_width_px,
-                            last_fullscreen: input_state.last_fullscreen,
-                            measured_top_hud_px: input_state.measured_top_hud_px,
-                            measured_bottom_hud_px: input_state.measured_bottom_hud_px,
-                            tile_size: input_state.tile_size,
-                            cell_step: input_state.cell_step,
-                            board_origin: input_state.board_origin,
-                            board_center_y: input_state.board_center_y,
-                            dirty_static_board: true,
-                            dirty_board: true,
-                            dirty_hud: true,
-                            ..default()
-                        };
-                        play_sfx(commands, sound_bank, SfxKind::BossRiposte);
-                        spawn_floating_score(
-                            commands,
-                            &[CellPos::new(cols / 2, rows / 2)],
-                            ctx.data.i18n.t_fmt(
-                                "match3.callout.gauntlet_next",
-                                &[
-                                    ("stage", stage_num.to_string()),
-                                    ("total", total_stages.to_string()),
-                                    ("boss", ctx.data.i18n.t(&next_boss_key).to_string()),
-                                    (
-                                        "bonus",
-                                        wyrdstone_core::GAUNTLET_STAGE_BONUS_MOVES.to_string(),
-                                    ),
-                                ],
-                            ),
-                            COLOR_ACCENT_GOLD,
-                            30.0,
-                            input_state,
-                        );
-                        return true;
-                    }
-                }
-                if let Some(run) = ctx.active_gauntlet.take() {
-                    let total = run.total_stages as u32;
-                    let glory = ctx
-                        .city
-                        .record_gauntlet_result(total, true, &run.total_rewards);
-                    ctx.last_rewards = run.total_rewards;
-                    ctx.last_score = run.cumulative_score;
-                    ctx.last_glory_reward = glory;
-                    ctx.last_gauntlet_stages = Some((total, total));
-                }
-            } else if building_id == wyrdstone_core::TRIAL_BUILDING_ID {
-                if let Some(trial) = ctx.data.trial_by_id(&level_id).cloned() {
-                    let s = &mut *ctx;
-                    let victory =
-                        s.city
-                            .record_trial_victory(&trial, trial_moves_used, &s.data.balance);
-                    trial_replay = !victory.first_clear && !victory.first_par;
-                    ctx.last_rewards = victory.resources;
-                    ctx.last_trial_par = Some(victory.hit_par);
-                    ctx.last_trial_first_clear = victory.first_clear;
-                    ctx.last_stars = if victory.hit_par { 3 } else { 2 };
-                }
-            } else if building_id == wyrdstone_core::expedition::EXPEDITION_BUILDING_ID {
-                ctx.record_expedition_win(&rewards, boss_def.is_some());
-                ctx.last_unlocked_modes = wyrdstone_core::newly_unlocked_modes(
-                    before_modes_mask,
-                    ctx.city.unlocked_modes_mask(),
-                );
-                ctx.active_modal = ActiveModal::ExpeditionBoons;
-                ctx.persist();
-                next_state.set(AppState::FjordCity);
-                return false;
-            } else if building_id == wyrdstone_core::VOYAGE_BUILDING_ID {
-                // Ahead of the boss branch: a voyage boss never pays raid rewards.
-                ctx.record_voyage_win(&level_id, stars, &rewards);
-            } else if let Some(ref boss) = boss_def {
-                ctx.city.record_boss_victory_with_rewards(boss, &rewards);
-                ctx.last_rewards = rewards;
-            } else if building_id == wyrdstone_core::BLITZ_BUILDING_ID {
-                let (medal, _, is_new_best) =
-                    ctx.city
-                        .record_blitz_run(score, &rewards, &ctx.data.balance);
-                ctx.last_blitz_medal = Some(medal);
-                ctx.last_blitz_new_best = is_new_best;
-            } else if building_id == wyrdstone_core::WEEKLY_CHALLENGE_BUILDING_ID {
-                let receipt = ctx.record_weekly_run(&level_id, score, &rewards);
-                ctx.last_weekly_medal = Some(receipt.medal);
-                ctx.last_weekly_new_best = receipt.is_new_best;
-                ctx.last_rewards = receipt.rewards;
-                // Count the medal Glory already paid as earned by this board.
-                glory_before = glory_before.saturating_sub(receipt.glory_paid_early);
-            } else if building_id == wyrdstone_core::level::DAILY_TRIAL_BUILDING_ID {
-                let day = wyrdstone_core::daily_day_from_level_id(&level_id)
-                    .unwrap_or_else(crate::state::today_day_index);
-                let streak = ctx
-                    .city
-                    .record_daily_victory(day, &rewards, &ctx.data.balance);
-                ctx.last_rewards = wyrdstone_core::CityState::scale_daily_rewards_with(
-                    &rewards,
-                    streak,
-                    &ctx.data.balance,
-                );
-                ctx.last_daily_streak = Some(streak);
-            } else {
-                let prev_stars = ctx.city.building_mastery_stars(&building_id);
-                ctx.city.record_level_victory(
-                    &building_id,
-                    &level_id,
-                    stars,
-                    &rewards,
-                    &ctx.data.balance,
-                );
-                let new_stars = ctx.city.building_mastery_stars(&building_id);
-                if new_stars > prev_stars {
-                    let ladder = &ctx.data.balance.mastery_star_tools;
-                    let rung = usize::from(new_stars).saturating_sub(1);
-                    let tool = ladder.get(rung).or_else(|| ladder.last()).copied();
-                    ctx.last_mastery_rank_up = Some((building_id.clone(), new_stars, tool));
-                }
-            }
-            ctx.last_discovered_relic_key = None;
-            ctx.last_skald_xp_gained = 0;
-            if !trial_replay {
-                let beats_boss =
-                    boss_def.is_some() || building_id == wyrdstone_core::GAUNTLET_BUILDING_ID;
-                let skald_xp = if building_id == wyrdstone_core::GAUNTLET_BUILDING_ID
-                    || building_id == wyrdstone_core::BOSS_RAID_BUILDING_ID
-                {
-                    SKALD_XP_BOSS_WIN
-                } else if building_id == wyrdstone_core::level::DAILY_TRIAL_BUILDING_ID
-                    || building_id == wyrdstone_core::WEEKLY_CHALLENGE_BUILDING_ID
-                {
-                    SKALD_XP_DAILY_WIN
-                } else {
-                    SKALD_XP_BOARD_WIN
-                };
-                ctx.record_board_progress(&building_id, beats_boss, skald_xp);
-            }
-            ctx.last_glory_reward = ctx.city.glory.saturating_sub(glory_before);
-            ctx.last_unlocked_modes = wyrdstone_core::newly_unlocked_modes(
-                before_modes_mask,
-                ctx.city.unlocked_modes_mask(),
+    match ctx.record_finished_board() {
+        BoardRecord::Nothing => {}
+        BoardRecord::NextGauntletStage {
+            stage_num,
+            total_stages,
+            cols,
+            rows,
+            boss_name_key,
+        } => {
+            *input_state = Match3InputState {
+                reduced_motion: ctx.reduced_motion,
+                hud_mode: input_state.hud_mode,
+                side_rail_width_px: input_state.side_rail_width_px,
+                last_fullscreen: input_state.last_fullscreen,
+                measured_top_hud_px: input_state.measured_top_hud_px,
+                measured_bottom_hud_px: input_state.measured_bottom_hud_px,
+                tile_size: input_state.tile_size,
+                cell_step: input_state.cell_step,
+                board_origin: input_state.board_origin,
+                board_center_y: input_state.board_center_y,
+                dirty_static_board: true,
+                dirty_board: true,
+                dirty_hud: true,
+                ..default()
+            };
+            play_sfx(commands, sound_bank, SfxKind::BossRiposte);
+            spawn_floating_score(
+                commands,
+                &[CellPos::new(cols / 2, rows / 2)],
+                ctx.data.i18n.t_fmt(
+                    "match3.callout.gauntlet_next",
+                    &[
+                        ("stage", stage_num.to_string()),
+                        ("total", total_stages.to_string()),
+                        ("boss", ctx.data.i18n.t(&boss_name_key).to_string()),
+                        (
+                            "bonus",
+                            wyrdstone_core::GAUNTLET_STAGE_BONUS_MOVES.to_string(),
+                        ),
+                    ],
+                ),
+                COLOR_ACCENT_GOLD,
+                30.0,
+                input_state,
             );
-            if aid_eligible {
-                ctx.city.clear_level_fail_streak(&level_id);
-            }
-        } else {
-            ctx.last_skald_xp_gained = 0;
-            if aid_eligible && !last_stand_used {
-                ctx.city.record_level_defeat(&level_id);
-            }
-            if building_id == wyrdstone_core::expedition::EXPEDITION_BUILDING_ID {
-                ctx.fail_expedition();
-            }
-            if building_id == wyrdstone_core::GAUNTLET_BUILDING_ID {
-                if let Some(run) = ctx.active_gauntlet.take() {
-                    let cleared = run.stages_cleared();
-                    let total = run.total_stages as u32;
-                    let glory = ctx
-                        .city
-                        .record_gauntlet_result(cleared, false, &run.total_rewards);
-                    ctx.last_rewards = run.total_rewards;
-                    ctx.last_score = run.cumulative_score;
-                    ctx.last_glory_reward = glory;
-                    ctx.last_gauntlet_stages = Some((cleared, total));
-                }
-            }
-            ctx.last_stand_pre_defeat_streak = ctx.city.stats.win_streak;
-            if building_id != wyrdstone_core::TRIAL_BUILDING_ID {
-                ctx.city.reset_win_streak();
-            }
-            ctx.last_discovered_relic_key = None;
+            return true;
         }
-        ctx.restore_entropy_rng();
-        ctx.active_modal = ActiveModal::None;
-        ctx.persist();
-        next_state.set(AppState::LevelResult);
+        BoardRecord::ExpeditionBoons => next_state.set(AppState::FjordCity),
+        BoardRecord::ResultScreen => next_state.set(AppState::LevelResult),
     }
     false
 }
@@ -3452,5 +3233,227 @@ mod exit_tests {
         );
         let ctx = app.world().resource::<GameContext>();
         assert!(!ctx.city.completed_levels.contains(&level_id));
+    }
+
+    /// What the file holds, timestamps aside and with the unordered sets sorted.
+    fn normalized(path: &std::path::Path) -> serde_json::Value {
+        fn settle(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Array(items) => {
+                    items.iter_mut().for_each(settle);
+                    items.sort_by_key(ToString::to_string);
+                }
+                serde_json::Value::Object(map) => {
+                    map.remove("last_saved_unix_secs");
+                    map.remove("last_harvest_unix_secs");
+                    map.values_mut().for_each(settle);
+                }
+                _ => {}
+            }
+        }
+        let json = std::fs::read_to_string(path).expect("saved");
+        let mut value = serde_json::from_str(&json).expect("json");
+        settle(&mut value);
+        value
+    }
+
+    fn win(ctx: &mut GameContext) {
+        let session = ctx.active_session.as_mut().expect("a board");
+        session.outcome = LevelOutcome::Victory;
+        session.score = session.score.max(1_000_000);
+    }
+
+    fn voyage_board(ctx: &mut GameContext, boss: bool) {
+        let ids: Vec<(String, bool)> = wyrdstone_core::voyage_stages(&ctx.data.voyage)
+            .map(|(_, stage)| (stage.id.clone(), stage.boss_id.is_some()))
+            .collect();
+        let at = ids.iter().position(|(_, b)| *b == boss).expect("a stage");
+        let before = ids[..at].iter().map(|(id, _)| id.clone());
+        ctx.city.completed_levels.extend(before);
+        ctx.start_voyage_stage(&ids[at].0).expect("stage starts");
+    }
+
+    fn gauntlet_board(ctx: &mut GameContext, cleared: u32) {
+        ctx.start_gauntlet().expect("gauntlet starts");
+        for _ in 0..cleared {
+            win(ctx);
+            ctx.record_finished_board();
+        }
+    }
+
+    fn expedition_board(ctx: &mut GameContext, boss: bool) {
+        ctx.start_expedition().expect("expedition starts");
+        while ctx
+            .active_session
+            .as_ref()
+            .is_some_and(|s| s.boss.is_some())
+            != boss
+        {
+            win(ctx);
+            ctx.record_finished_board();
+            ctx.continue_expedition_with_boon(0).expect("next wave");
+        }
+    }
+
+    type Launch = fn(&mut GameContext);
+
+    const MODES: [(&str, Launch); 13] = [
+        ("village", |ctx| {
+            let id = ctx.data.levels[0].id.clone();
+            ctx.start_level(&id).expect("level starts");
+        }),
+        ("voyage", |ctx| voyage_board(ctx, false)),
+        ("voyage_boss", |ctx| voyage_board(ctx, true)),
+        ("raid", |ctx| {
+            let id = ctx.data.bosses[0].id.clone();
+            ctx.start_boss_raid(&id).expect("raid starts");
+        }),
+        ("gauntlet_first", |ctx| gauntlet_board(ctx, 0)),
+        ("gauntlet_last", |ctx| {
+            let stages = wyrdstone_core::GauntletRun::new(&ctx.data.bosses).total_stages;
+            gauntlet_board(ctx, stages as u32 - 1);
+        }),
+        ("expedition", |ctx| expedition_board(ctx, false)),
+        ("expedition_boss", |ctx| expedition_board(ctx, true)),
+        ("weekly", |ctx| {
+            ctx.start_weekly_challenge().expect("weekly starts")
+        }),
+        ("daily", |ctx| {
+            ctx.start_daily_trial().expect("daily starts")
+        }),
+        ("blitz", |ctx| {
+            ctx.start_valhalla_blitz().expect("blitz starts")
+        }),
+        ("trial", |ctx| {
+            let id = ctx.data.trials[0].id.clone();
+            ctx.start_trial(&id).expect("trial starts");
+        }),
+        ("tutorial", |ctx| {
+            ctx.tutorial_step = 1;
+            let id = ctx.data.levels[0].id.clone();
+            ctx.start_level(&id).expect("level starts");
+        }),
+    ];
+
+    #[test]
+    fn the_save_on_entry_matches_what_closing_would_save_in_every_mode() {
+        for (name, launch) in MODES {
+            let dir = SaveDir::new(&format!("entry_{name}"));
+            let mut ctx = context(&dir);
+            ctx.city.energy = 99;
+            ctx.city.glory = 1_000_000;
+            launch(&mut ctx);
+            ctx.persist();
+            let before = normalized(&dir.file());
+            win(&mut ctx);
+
+            let closing_dir = SaveDir::new(&format!("closing_{name}"));
+            let mut closing = ctx.clone();
+            closing.save_path = Some(closing_dir.file());
+            close(&mut board_app(
+                closing,
+                LevelOutcome::Victory,
+                celebrating(),
+            ));
+
+            ctx.save_won_board();
+            let entry = normalized(&dir.file());
+            assert_ne!(entry, before, "{name}: the win is not in the file");
+            assert_eq!(entry, normalized(&closing_dir.file()), "{name}");
+        }
+    }
+
+    /// An app running the board animation on `ctx`, starting from `phase`.
+    fn scene_app(ctx: GameContext, phase: BoardAnimPhase) -> App {
+        let mut app = App::new();
+        app.init_resource::<Assets<AudioSource>>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<Time>()
+            .init_resource::<SafeAreaInsets>()
+            .insert_resource(ctx)
+            .insert_resource(Match3InputState { phase, ..default() })
+            .insert_resource(NextState::<AppState>::default())
+            .add_event::<HapticEvent>()
+            .add_systems(Update, tick_board_animation);
+        app.world_mut().spawn((Window::default(), PrimaryWindow));
+        let world = app.world_mut();
+        world
+            .run_system_once(crate::audio::init_sound_bank)
+            .expect("sounds build");
+        world
+            .run_system_once(crate::vfx_art::init_vfx_textures)
+            .expect("effects build");
+        world
+            .run_system_once(crate::runes_art::init_rune_textures)
+            .expect("runes build");
+        app
+    }
+
+    fn step(app: &mut App, secs: f32) {
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs_f32(secs));
+        app.update();
+    }
+
+    /// Ticks into the celebration, then checks that the win was saved on entry and only then.
+    fn assert_saved_on_entry_only(app: &mut App, dir: &SaveDir) {
+        let in_celebration = |app: &App| {
+            matches!(
+                app.world().resource::<Match3InputState>().phase,
+                BoardAnimPhase::VictoryCelebration { .. }
+            )
+        };
+        for _ in 0..200 {
+            if in_celebration(app) {
+                break;
+            }
+            step(app, 1.0);
+        }
+        assert!(in_celebration(app), "the board was not won");
+        assert_eq!(dir.saved_city().stats.total_victories, 1);
+        std::fs::remove_file(dir.file()).expect("delete the save");
+        for _ in 0..5 {
+            step(app, 0.05);
+        }
+        assert!(in_celebration(app), "the celebration ended too soon");
+        assert!(!dir.file().exists(), "saved again during the celebration");
+    }
+
+    #[test]
+    fn a_blitz_won_on_the_clock_is_saved_as_its_celebration_starts() {
+        let dir = SaveDir::new("entry_clock");
+        let mut ctx = context(&dir);
+        ctx.start_valhalla_blitz().expect("blitz starts");
+        let session = ctx.active_session.as_mut().expect("a board");
+        session.score = 100;
+        session.time_left_secs = Some(0.5);
+        let mut app = scene_app(ctx, BoardAnimPhase::Idle);
+        assert_saved_on_entry_only(&mut app, &dir);
+    }
+
+    #[test]
+    fn a_board_won_by_a_swap_is_saved_as_its_celebration_starts() {
+        let dir = SaveDir::new("entry_swap");
+        let mut ctx = context(&dir);
+        let level_id = ctx.data.levels[0].id.clone();
+        ctx.start_level(&level_id).expect("level starts");
+        let session = ctx.active_session.as_mut().expect("a board");
+        let goal = wyrdstone_core::Objective::ReachScore { target: 1 };
+        session.level.objectives = vec![goal.clone()];
+        session.objectives = vec![wyrdstone_core::ObjectiveProgress {
+            objective: goal,
+            done: 0,
+            target: 1,
+        }];
+        let (a, b) = session.board.find_hint_move().expect("a move");
+        let swap = BoardAnimPhase::Swapping {
+            a,
+            b,
+            elapsed: 0.0,
+            duration: 0.1,
+        };
+        let mut app = scene_app(ctx, swap);
+        assert_saved_on_entry_only(&mut app, &dir);
     }
 }
