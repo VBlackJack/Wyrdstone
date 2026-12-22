@@ -21,9 +21,9 @@ use super::{
     BoosterPulse, BoosterShimmer, BurstParticle, FloatingScore, FloatingScoreShadow, FlyingOrb,
     FuryReadyPulse, LowMovesPulse, Match3Backdrop, Match3Cleanup, Match3Entity, Match3InputState,
     Match3TimerText, SanctuaryEmber, SanctuaryTorchGlow, UndoSnapshot, BOARD_TOAST_FONT_SIZE,
-    BOARD_TOAST_LIFETIME_SECS, FLOATING_TEXT_LIFETIME_SECS, FLOATING_TEXT_RISE_SPEED_PX,
-    HINT_IDLE_SECS, PARTICLES_PER_CLEARED_TILE, PARTICLE_GRAVITY_PX, PARTICLE_LIFETIME_SECS,
-    PARTICLE_SIZE_PX, PARTICLE_SPEED_PX, SANCTUARY_EMBER_HALF_H_RATIO,
+    BOARD_TOAST_LIFETIME_SECS, BOARD_TOAST_MAX_WIDTH_RATIO, FLOATING_TEXT_LIFETIME_SECS,
+    FLOATING_TEXT_RISE_SPEED_PX, HINT_IDLE_SECS, PARTICLES_PER_CLEARED_TILE, PARTICLE_GRAVITY_PX,
+    PARTICLE_LIFETIME_SECS, PARTICLE_SIZE_PX, PARTICLE_SPEED_PX, SANCTUARY_EMBER_HALF_H_RATIO,
     SANCTUARY_EMBER_HALF_W_RATIO, SHAKE_AMPLITUDE_PX, SHAKE_DURATION_SECS,
 };
 use crate::audio::{play_sfx, SfxKind, SoundBank};
@@ -33,6 +33,7 @@ use crate::state::{ActiveModal, AppState, GameContext};
 use crate::theme::*;
 use crate::vfx_art::VfxTextures;
 use bevy::prelude::*;
+use bevy::text::TextBounds;
 use bevy::window::{PrimaryWindow, WindowResized};
 use std::collections::{HashMap, HashSet};
 use wyrdstone_core::{
@@ -897,6 +898,8 @@ pub(super) fn spawn_floating_score(
 
 /// Text popup held over the middle of the board.
 pub(super) fn spawn_board_toast(commands: &mut Commands, label: String, layout: &Match3InputState) {
+    let wrap = TextLayout::new_with_justify(JustifyText::Center);
+    let bounds = TextBounds::new_horizontal(layout.window_width * BOARD_TOAST_MAX_WIDTH_RATIO);
     commands
         .spawn((
             Match3Cleanup,
@@ -909,6 +912,8 @@ pub(super) fn spawn_board_toast(commands: &mut Commands, label: String, layout: 
                 font_size: BOARD_TOAST_FONT_SIZE,
                 ..default()
             },
+            wrap,
+            bounds,
             TextColor(COLOR_ACCENT_GOLD),
             Transform::from_xyz(0.0, layout.board_center_y, Z_SELECTION_RING + 3.0),
         ))
@@ -920,6 +925,8 @@ pub(super) fn spawn_board_toast(commands: &mut Commands, label: String, layout: 
                     font_size: BOARD_TOAST_FONT_SIZE,
                     ..default()
                 },
+                wrap,
+                bounds,
                 TextColor(Color::srgba(0.03, 0.04, 0.08, 0.90)),
                 Transform::from_xyz(1.8, -1.8, -0.05),
             ));
