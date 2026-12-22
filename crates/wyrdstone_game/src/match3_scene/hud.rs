@@ -2707,16 +2707,6 @@ pub(super) fn spawn_match3_hud(
                                     },
                                 ))
                                 .with_children(|body| {
-                                    if session.time_left_secs.is_some() {
-                                        body.spawn((
-                                            Text::new(i18n.t("match3.hud.paused_banner")),
-                                            TextFont {
-                                                font_size: FONT_BODY,
-                                                ..default()
-                                            },
-                                            TextColor(COLOR_ACCENT_TEAL_TEXT),
-                                        ));
-                                    }
                                     let is_daily = session.level.building_id
                                         == wyrdstone_core::level::DAILY_TRIAL_BUILDING_ID;
                                     let is_exp = session.level.building_id

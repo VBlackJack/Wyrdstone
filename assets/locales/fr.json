@@ -356,7 +356,6 @@
   "match3.hud.undo_ready": "Annuler [Ret.Arr]",
   "match3.hud.undo_used": "Annul. utilisée",
   "match3.hud.pause": "Pause [Échap]",
-  "match3.hud.paused_banner": "RAID EN PAUSE",
   "match3.hud.restart": "Recommencer",
   "match3.hud.restart_cost": "Recommencer (-{cost} End.)",
   "match3.pause.title": "Raid en pause",

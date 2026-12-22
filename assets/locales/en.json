@@ -356,7 +356,6 @@
   "match3.hud.undo_ready": "Undo [Bksp]",
   "match3.hud.undo_used": "Undo Used",
   "match3.hud.pause": "Pause [Esc]",
-  "match3.hud.paused_banner": "RAID PAUSED",
   "match3.hud.restart": "Restart Raid",
   "match3.hud.restart_cost": "Restart Raid (-{cost} End.)",
   "match3.pause.title": "Raid Paused",

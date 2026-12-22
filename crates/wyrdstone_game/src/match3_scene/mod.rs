@@ -57,8 +57,21 @@ pub(super) const HINT_IDLE_SECS: f32 = 5.0;
 pub(super) const LOW_MOVES_THRESHOLD: u32 = 3;
 pub(super) const FLOATING_TEXT_LIFETIME_SECS: f32 = 0.85;
 pub(super) const FLOATING_TEXT_RISE_SPEED_PX: f32 = 58.0;
-/// Longer than a score popup: a medal line has to be read.
-pub(super) const BOARD_TOAST_LIFETIME_SECS: f32 = 2.4;
+/// Time a short board toast stays up, and the time the longest one gets.
+pub(super) const BOARD_TOAST_MIN_LIFETIME_SECS: f32 = 2.4;
+pub(super) const BOARD_TOAST_MAX_LIFETIME_SECS: f32 = 5.0;
+/// Message lengths, in characters, at which those two times apply.
+pub(super) const BOARD_TOAST_SHORT_CHARS: usize = 40;
+pub(super) const BOARD_TOAST_LONG_CHARS: usize = 120;
+/// Share of the lifetime after which a board toast starts fading.
+pub(super) const BOARD_TOAST_FADE_START: f32 = 0.75;
+pub(super) const BOARD_TOAST_RISE_PX: f32 = 40.0;
+pub(super) const BOARD_TOAST_PANEL_ALPHA: f32 = 0.85;
+pub(super) const BOARD_TOAST_BORDER_PX: f32 = 1.5;
+pub(super) const BOARD_TOAST_PADDING_X_PX: f32 = 14.0;
+pub(super) const BOARD_TOAST_PADDING_Y_PX: f32 = 8.0;
+/// Above the HUD root, so that the toast reads over the board.
+pub(super) const BOARD_TOAST_Z: i32 = 1;
 pub(super) const BOARD_TOAST_FONT_SIZE: f32 = 28.0;
 /// Widest a board toast may be, as a share of the window width. It also stays within the board,
 /// which the side panels of a landscape screen never cover.
@@ -270,6 +283,22 @@ pub struct FloatingScore {
 pub struct FloatingScoreShadow {
     pub base_alpha: f32,
 }
+
+/// A message laid over the board. It is plain UI without `Interaction`, so taps go through.
+#[derive(Component)]
+pub struct BoardToast {
+    pub elapsed: f32,
+    pub lifetime: f32,
+    /// Offset of the board centre from the screen centre, positive upwards.
+    pub center_y: f32,
+}
+
+/// The dark panel behind the text of a `BoardToast`.
+#[derive(Component)]
+pub struct BoardToastPanel;
+
+#[derive(Component)]
+pub struct BoardToastText;
 
 /// Expanding lightning beam, shockwave ring, or runic mandala VFX for boosters and active tools.
 #[derive(Component)]
