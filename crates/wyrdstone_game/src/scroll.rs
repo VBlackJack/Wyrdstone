@@ -150,10 +150,18 @@ impl UiScrollMemory {
 ///
 /// On touch screens Bevy reports `Interaction::Pressed` the moment a finger lands, before
 /// any scroll gesture is recognised. Handlers feed their `Changed<Interaction>` items to
-/// [`PressArm::completed_taps`] and act only on the entities it returns.
+/// [`PressArm::completed_taps`], on every frame, and act only on the entities it returns.
+///
+/// The armed buttons have one owner, the finger or the mouse that pressed them. Bevy resets
+/// pressed buttons when any finger lifts and presses them again when any finger lands, so
+/// for a finger the arm follows the finger itself rather than the `Interaction` values.
 #[derive(Default)]
 pub struct PressArm {
     armed: Vec<Entity>,
+    /// The touch that pressed the armed buttons, `None` for the mouse.
+    finger: Option<u64>,
+    /// The other touches already down when that press began.
+    earlier: Vec<u64>,
 }
 
 impl PressArm {
@@ -164,10 +172,13 @@ impl PressArm {
 
     /// Returns the entities whose press was released as a genuine tap this frame.
     ///
-    /// A press arms its entity without firing. The next change of an armed entity away from
-    /// `Pressed` fires it only if no touch scroll happened and every just-released touch
-    /// stayed within [`TAP_SLOP_PX`]. A new press disarms any earlier armed entity. A mouse
-    /// release outside the button (`None` without a touch release) cancels the action.
+    /// A press arms its entity without firing, and a new press replaces the arm. A release
+    /// fires only if no touch scroll happened and every just-released touch stayed within
+    /// [`TAP_SLOP_PX`].
+    ///
+    /// A finger press fires when that finger lifts. It is dropped if the touch is cancelled,
+    /// or if a finger that landed after it lifts first. A mouse press fires when the button
+    /// reports `Hovered`, and `None` (released outside) cancels it.
     ///
     /// A touch that starts and ends within one frame is already released when its press is
     /// seen, and nothing reports the release later: such a press fires at once, or is
@@ -178,34 +189,106 @@ impl PressArm {
         touches: &Touches,
         scroll: &UiScrollMemory,
     ) -> Vec<Entity> {
-        let mut fired = Vec::new();
-        let mut new_presses = Vec::new();
-        let touch_released = touches.iter_just_released().next().is_some();
+        let changes: Vec<(Entity, Interaction)> = changes.into_iter().collect();
         let tap_ok = !scroll.is_touch_scrolling() && released_within_slop(touches);
-        let quick = is_quick_tap(touches);
-        let mut pressed = false;
-        for (entity, interaction) in changes {
+        let mut fired = match self.finger {
+            _ if self.armed.is_empty() => Vec::new(),
+            Some(id) => self.follow_finger(id, &changes, touches, tap_ok),
+            None => self.follow_mouse(&changes, tap_ok),
+        };
+        self.take_presses(&changes, touches, tap_ok, &mut fired);
+        fired
+    }
+
+    /// Advances an arm owned by touch `id`.
+    fn follow_finger(
+        &mut self,
+        id: u64,
+        changes: &[(Entity, Interaction)],
+        touches: &Touches,
+        tap_ok: bool,
+    ) -> Vec<Entity> {
+        if touches.just_released(id) {
+            let mut released = std::mem::take(&mut self.armed);
+            released.retain(|armed| tap_ok && changes.iter().any(|(e, _)| e == armed));
+            return released;
+        }
+        let held = touches.get_pressed(id).is_some() && !touches.just_pressed(id);
+        let overtaken = touches
+            .iter_just_released()
+            .any(|t| !self.earlier.contains(&t.id()));
+        if held && !overtaken {
+            self.earlier.retain(|&other| {
+                touches.get_pressed(other).is_some() && !touches.just_pressed(other)
+            });
+        } else {
+            self.armed.clear();
+        }
+        Vec::new()
+    }
+
+    /// Advances an arm owned by the mouse.
+    fn follow_mouse(&mut self, changes: &[(Entity, Interaction)], tap_ok: bool) -> Vec<Entity> {
+        let mut fired = Vec::new();
+        for &(entity, interaction) in changes {
             if interaction == Interaction::Pressed {
-                pressed = true;
-                if !quick {
-                    new_presses.push(entity);
-                } else if tap_ok {
-                    fired.push(entity);
-                }
-            } else if let Some(idx) = self.armed.iter().position(|e| *e == entity) {
+                continue;
+            }
+            if let Some(idx) = self.armed.iter().position(|e| *e == entity) {
                 self.armed.swap_remove(idx);
-                let released_on_target =
-                    interaction == Interaction::Hovered || (touch_released && tap_ok);
-                if tap_ok && released_on_target {
+                if tap_ok && interaction == Interaction::Hovered {
                     fired.push(entity);
                 }
             }
         }
-        // Any press replaces the armed list, emptying it on a quick tap: nothing fires twice.
-        if pressed {
-            self.armed = new_presses;
-        }
         fired
+    }
+
+    /// Gives the arm to whoever pressed the entities reported `Pressed` this frame.
+    fn take_presses(
+        &mut self,
+        changes: &[(Entity, Interaction)],
+        touches: &Touches,
+        tap_ok: bool,
+        fired: &mut Vec<Entity>,
+    ) {
+        let pressed: Vec<Entity> = changes
+            .iter()
+            .filter(|(_, interaction)| *interaction == Interaction::Pressed)
+            .map(|(entity, _)| *entity)
+            .collect();
+        if pressed.is_empty() {
+            return;
+        }
+        if touches.iter_just_pressed().next().is_none() {
+            self.armed = pressed;
+            self.finger = None;
+            return;
+        }
+        // Bevy takes the first touch in iteration order as the cursor, not the first to land.
+        match touches.iter().next().map(|t| t.id()) {
+            Some(id) if touches.just_pressed(id) => {
+                self.armed = pressed;
+                self.finger = Some(id);
+                self.earlier = touches
+                    .iter()
+                    .map(|t| t.id())
+                    .filter(|&o| o != id)
+                    .collect();
+            }
+            // Another finger landed and Bevy pressed the node under a resting one again.
+            Some(_) => {}
+            None => {
+                self.armed.clear();
+                if tap_ok && is_quick_tap(touches) {
+                    for entity in pressed {
+                        if !fired.contains(&entity) {
+                            fired.push(entity);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -702,5 +785,565 @@ mod tests {
         send_touch(&mut app, TouchPhase::Ended, 2, 50.0);
         app.update();
         assert!(taps(&app, &mut arm, Interaction::Pressed).is_empty());
+    }
+}
+
+/// Taps measured through the real `ui_focus_system`, with one or two fingers.
+#[cfg(test)]
+mod two_finger_tests {
+    use super::*;
+    use bevy::input::mouse::MouseButtonInput;
+    use bevy::input::touch::{TouchInput, TouchPhase};
+    use bevy::input::{ButtonState, InputPlugin};
+    use bevy::reflect::ReflectMut;
+    use bevy::render::view::ViewVisibility;
+    use bevy::ui::{ui_focus_system, UiStack};
+    use bevy::window::PrimaryWindow;
+
+    const BUTTON_SIZE: Vec2 = Vec2::new(200.0, 80.0);
+    const ON_A: Vec2 = Vec2::new(200.0, 200.0);
+    const ON_B: Vec2 = Vec2::new(600.0, 200.0);
+    const EMPTY: Vec2 = Vec2::new(400.0, 500.0);
+    const PANEL_SIZE: Vec2 = Vec2::new(300.0, 200.0);
+    /// Still inside A from its centre, but farther than a tap may travel.
+    const DRAGGED_ON_A: Vec2 = Vec2::new(ON_A.x + TAP_SLOP_PX * 4.0, ON_A.y);
+    /// (first finger, second finger): the ids decide which one Bevy takes as the cursor.
+    const ID_PAIRS: [(u64, u64); 7] = [(1, 2), (2, 1), (0, 1), (1, 0), (5, 9), (9, 5), (100, 3)];
+    const IDLE_FRAMES: usize = 2;
+
+    #[derive(Resource, Default)]
+    struct Taps {
+        arm: PressArm,
+        fired: Vec<Entity>,
+    }
+
+    /// Written like the game's button handlers.
+    fn collect_taps(
+        buttons: Query<(Entity, &Interaction), Changed<Interaction>>,
+        touches: Res<Touches>,
+        scroll: Res<UiScrollMemory>,
+        mut taps: ResMut<Taps>,
+    ) {
+        let tapped = taps.arm.completed_taps(
+            buttons.iter().map(|(entity, i)| (entity, *i)),
+            &touches,
+            &scroll,
+        );
+        for (entity, _) in &buttons {
+            if tapped.contains(&entity) {
+                taps.fired.push(entity);
+            }
+        }
+    }
+
+    struct Ui {
+        app: App,
+        window: Entity,
+        a: Entity,
+    }
+
+    /// Gives a node the place and size that the absent UI layout would.
+    fn lay_out(app: &mut App, entity: Entity, centre: Vec2, size: Vec2) {
+        let mut laid = app.world_mut().entity_mut(entity);
+        laid.insert(GlobalTransform::from_translation(centre.extend(0.0)));
+        let mut node = laid.get_mut::<ComputedNode>().expect("a node");
+        let ReflectMut::Struct(fields) = node.reflect_mut() else {
+            panic!("ComputedNode is a struct");
+        };
+        fields.field_mut("size").expect("a size").apply(&size);
+        fields
+            .field_mut("inverse_scale_factor")
+            .expect("a scale factor")
+            .apply(&1.0f32);
+    }
+
+    fn spawn_button(app: &mut App, centre: Vec2) -> Entity {
+        let entity = app.world_mut().spawn(Button).id();
+        app.world_mut()
+            .get_mut::<ViewVisibility>(entity)
+            .expect("a view visibility")
+            .set();
+        lay_out(app, entity, centre, BUTTON_SIZE);
+        entity
+    }
+
+    impl Ui {
+        fn new() -> Self {
+            let mut app = App::new();
+            app.add_plugins(InputPlugin)
+                .init_resource::<UiScrollMemory>()
+                .init_resource::<Taps>()
+                .add_systems(PreUpdate, ui_focus_system.after(bevy::input::InputSystem))
+                .add_systems(Update, (handle_ui_scroll, collect_taps).chain());
+            let window = app
+                .world_mut()
+                .spawn((Window::default(), PrimaryWindow))
+                .id();
+            app.world_mut().spawn(Camera::default());
+            let a = spawn_button(&mut app, ON_A);
+            let b = spawn_button(&mut app, ON_B);
+            app.insert_resource(UiStack {
+                uinodes: vec![a, b],
+            });
+            app.update();
+            Self { app, window, a }
+        }
+
+        /// Sends all the events, then advances one frame.
+        fn frame(&mut self, events: &[(TouchPhase, u64, Vec2)]) {
+            for &(phase, id, position) in events {
+                self.app.world_mut().send_event(TouchInput {
+                    phase,
+                    position,
+                    window: self.window,
+                    force: None,
+                    id,
+                });
+            }
+            self.app.update();
+        }
+
+        fn idle(&mut self) {
+            for _ in 0..IDLE_FRAMES {
+                self.frame(&[]);
+            }
+        }
+
+        fn move_cursor(&mut self, position: Vec2) {
+            self.app
+                .world_mut()
+                .get_mut::<Window>(self.window)
+                .expect("a window")
+                .set_cursor_position(Some(position));
+        }
+
+        fn mouse(&mut self, state: ButtonState) {
+            self.app.world_mut().send_event(MouseButtonInput {
+                button: MouseButton::Left,
+                state,
+                window: self.window,
+            });
+            self.app.update();
+        }
+
+        fn interaction_of_a(&self) -> Interaction {
+            *self
+                .app
+                .world()
+                .get::<Interaction>(self.a)
+                .expect("an interaction")
+        }
+
+        fn fired(&self) -> &[Entity] {
+            &self.app.world().resource::<Taps>().fired
+        }
+
+        fn is_armed(&self) -> bool {
+            self.app.world().resource::<Taps>().arm.is_armed()
+        }
+    }
+
+    /// Records a mismatch so that every id pair is measured before the test fails.
+    fn check(failures: &mut Vec<String>, ui: &Ui, expected: &[Entity], step: String) {
+        if ui.fired() != expected {
+            failures.push(format!(
+                "{step}: expected {expected:?}, fired {:?}",
+                ui.fired()
+            ));
+        }
+    }
+
+    fn assert_no_failures(failures: &[String]) {
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    fn held_on_a(ui: &mut Ui, id: u64) {
+        ui.frame(&[(TouchPhase::Started, id, ON_A)]);
+        assert_eq!(
+            ui.interaction_of_a(),
+            Interaction::Pressed,
+            "A after finger {id} lands"
+        );
+        assert!(ui.is_armed(), "armed by finger {id}");
+    }
+
+    fn a_held_thumb_and_another_finger_elsewhere(within_one_frame: bool) {
+        let mut failures = Vec::new();
+        for (thumb, other) in ID_PAIRS {
+            let ids = format!("thumb={thumb} other={other}");
+            let mut ui = Ui::new();
+            held_on_a(&mut ui, thumb);
+            let lands = (TouchPhase::Started, other, EMPTY);
+            let lifts = (TouchPhase::Ended, other, EMPTY);
+            if within_one_frame {
+                ui.frame(&[lands, lifts]);
+            } else {
+                ui.frame(&[lands]);
+                ui.frame(&[]);
+                ui.frame(&[lifts]);
+            }
+            // A finger that lifts inside another press turns that press into no tap at all.
+            if ui.is_armed() {
+                failures.push(format!("{ids}: still armed after the other finger"));
+            }
+            ui.idle();
+            check(&mut failures, &ui, &[], format!("{ids}, thumb still down"));
+            ui.frame(&[(TouchPhase::Ended, thumb, ON_A)]);
+            ui.idle();
+            check(&mut failures, &ui, &[], format!("{ids}, thumb lifted"));
+        }
+        assert_no_failures(&failures);
+    }
+
+    #[test]
+    fn a_held_button_ignores_another_finger_tapping_elsewhere() {
+        a_held_thumb_and_another_finger_elsewhere(false);
+    }
+
+    #[test]
+    fn a_held_button_ignores_a_one_frame_tap_elsewhere() {
+        a_held_thumb_and_another_finger_elsewhere(true);
+    }
+
+    /// The first finger leaves the empty area in the frame the second one lands on A.
+    fn a_press_replacing_a_finger_elsewhere(pairs: &[(u64, u64)]) {
+        let mut failures = Vec::new();
+        for &(first, second) in pairs {
+            let ids = format!("first={first} second={second}");
+            let mut ui = Ui::new();
+            let a = ui.a;
+            ui.frame(&[(TouchPhase::Started, first, EMPTY)]);
+            ui.frame(&[
+                (TouchPhase::Ended, first, EMPTY),
+                (TouchPhase::Started, second, ON_A),
+            ]);
+            assert_eq!(
+                ui.interaction_of_a(),
+                Interaction::Pressed,
+                "{ids}: A after the swap"
+            );
+            for held in 1..=3 {
+                ui.frame(&[]);
+                check(&mut failures, &ui, &[], format!("{ids}, held frame {held}"));
+            }
+            ui.frame(&[(TouchPhase::Ended, second, ON_A)]);
+            ui.idle();
+            check(&mut failures, &ui, &[a], format!("{ids}, lifted"));
+        }
+        assert_no_failures(&failures);
+    }
+
+    #[test]
+    fn a_press_taken_as_another_finger_lifts_fires_on_release() {
+        a_press_replacing_a_finger_elsewhere(&ID_PAIRS);
+    }
+
+    #[test]
+    fn a_press_reusing_a_lifted_id_fires_on_release() {
+        a_press_replacing_a_finger_elsewhere(&[(0, 0), (1, 1), (2, 2), (9, 9)]);
+    }
+
+    #[test]
+    fn a_tap_landing_as_another_lifts_also_fires() {
+        let mut failures = Vec::new();
+        for (first, second) in ID_PAIRS {
+            let ids = format!("first={first} second={second}");
+            let mut ui = Ui::new();
+            let a = ui.a;
+            held_on_a(&mut ui, first);
+            ui.frame(&[
+                (TouchPhase::Ended, first, ON_A),
+                (TouchPhase::Started, second, ON_A),
+            ]);
+            check(&mut failures, &ui, &[a], format!("{ids}, first lifted"));
+            ui.frame(&[]);
+            ui.frame(&[(TouchPhase::Ended, second, ON_A)]);
+            ui.idle();
+            check(&mut failures, &ui, &[a, a], format!("{ids}, second lifted"));
+        }
+        assert_no_failures(&failures);
+    }
+
+    #[test]
+    fn a_single_finger_tap_fires_on_release() {
+        let mut ui = Ui::new();
+        let a = ui.a;
+        held_on_a(&mut ui, 1);
+        ui.idle();
+        assert!(ui.fired().is_empty(), "finger 1 still down");
+        ui.frame(&[(TouchPhase::Ended, 1, ON_A)]);
+        assert_eq!(ui.fired(), [a], "finger 1 lifted");
+        ui.idle();
+        assert_eq!(ui.fired(), [a], "after finger 1");
+    }
+
+    #[test]
+    fn a_mouse_click_fires_on_release() {
+        let mut ui = Ui::new();
+        let a = ui.a;
+        ui.move_cursor(ON_A);
+        ui.mouse(ButtonState::Pressed);
+        assert_eq!(ui.interaction_of_a(), Interaction::Pressed);
+        ui.idle();
+        assert!(ui.fired().is_empty(), "button still down");
+        ui.mouse(ButtonState::Released);
+        assert_eq!(ui.fired(), [a], "button released");
+        ui.idle();
+        assert_eq!(ui.fired(), [a], "after the click");
+    }
+
+    #[test]
+    fn a_mouse_released_outside_never_fires() {
+        let mut ui = Ui::new();
+        ui.move_cursor(ON_A);
+        ui.mouse(ButtonState::Pressed);
+        assert_eq!(ui.interaction_of_a(), Interaction::Pressed);
+        ui.move_cursor(EMPTY);
+        ui.frame(&[]);
+        ui.mouse(ButtonState::Released);
+        ui.idle();
+        assert!(ui.fired().is_empty());
+        assert!(!ui.is_armed());
+    }
+
+    #[test]
+    fn a_one_frame_touch_fires_once_through_focus() {
+        let mut ui = Ui::new();
+        let a = ui.a;
+        ui.frame(&[(TouchPhase::Started, 1, ON_A), (TouchPhase::Ended, 1, ON_A)]);
+        ui.idle();
+        assert_eq!(ui.fired(), [a]);
+    }
+
+    #[test]
+    fn a_drag_from_a_button_never_fires() {
+        let mut ui = Ui::new();
+        held_on_a(&mut ui, 1);
+        ui.frame(&[(TouchPhase::Moved, 1, DRAGGED_ON_A)]);
+        ui.frame(&[(TouchPhase::Ended, 1, DRAGGED_ON_A)]);
+        ui.idle();
+        assert!(ui.fired().is_empty());
+        assert!(!ui.is_armed());
+    }
+
+    #[test]
+    fn a_cancelled_touch_never_fires() {
+        let mut ui = Ui::new();
+        held_on_a(&mut ui, 1);
+        ui.frame(&[(TouchPhase::Canceled, 1, ON_A)]);
+        ui.idle();
+        assert!(ui.fired().is_empty());
+        assert!(!ui.is_armed());
+    }
+
+    #[test]
+    fn a_cancelled_touch_is_forgotten_while_another_finger_stays() {
+        let mut failures = Vec::new();
+        for (thumb, other) in ID_PAIRS {
+            let ids = format!("thumb={thumb} other={other}");
+            let mut ui = Ui::new();
+            held_on_a(&mut ui, thumb);
+            ui.frame(&[(TouchPhase::Started, other, EMPTY)]);
+            ui.frame(&[(TouchPhase::Canceled, thumb, ON_A)]);
+            ui.idle();
+            if ui.is_armed() {
+                failures.push(format!(
+                    "{ids}: still armed, A is {:?}",
+                    ui.interaction_of_a()
+                ));
+            }
+            check(&mut failures, &ui, &[], format!("{ids}, other still down"));
+            ui.frame(&[(TouchPhase::Ended, other, EMPTY)]);
+            ui.idle();
+            check(&mut failures, &ui, &[], format!("{ids}, other lifted"));
+        }
+        assert_no_failures(&failures);
+    }
+
+    #[test]
+    fn repeated_taps_elsewhere_never_fire_a_held_button() {
+        let mut failures = Vec::new();
+        let mut pressed_again = false;
+        for (thumb, other) in ID_PAIRS {
+            let ids = format!("thumb={thumb} other={other}");
+            let mut ui = Ui::new();
+            held_on_a(&mut ui, thumb);
+            for tap in 1..=3 {
+                ui.frame(&[(TouchPhase::Started, other, EMPTY)]);
+                pressed_again |= tap > 1 && ui.interaction_of_a() == Interaction::Pressed;
+                check(&mut failures, &ui, &[], format!("{ids}, tap {tap} lands"));
+                ui.frame(&[(TouchPhase::Ended, other, EMPTY)]);
+                check(&mut failures, &ui, &[], format!("{ids}, tap {tap} lifts"));
+            }
+            ui.frame(&[(TouchPhase::Ended, thumb, ON_A)]);
+            ui.idle();
+            check(&mut failures, &ui, &[], format!("{ids}, thumb lifted"));
+        }
+        assert!(pressed_again, "no pair had A pressed again by a landing");
+        assert_no_failures(&failures);
+    }
+
+    #[test]
+    fn a_swipe_elsewhere_drops_a_held_button() {
+        let mut failures = Vec::new();
+        let swiped = EMPTY + Vec2::X * TAP_SLOP_PX * 4.0;
+        for (thumb, other) in ID_PAIRS {
+            let ids = format!("thumb={thumb} other={other}");
+            let mut ui = Ui::new();
+            held_on_a(&mut ui, thumb);
+            ui.frame(&[(TouchPhase::Started, other, EMPTY)]);
+            ui.frame(&[(TouchPhase::Moved, other, swiped)]);
+            ui.frame(&[(TouchPhase::Ended, other, swiped)]);
+            ui.idle();
+            check(&mut failures, &ui, &[], format!("{ids}, swiped"));
+            ui.frame(&[(TouchPhase::Ended, thumb, ON_A)]);
+            ui.idle();
+            check(&mut failures, &ui, &[], format!("{ids}, thumb lifted"));
+        }
+        assert_no_failures(&failures);
+    }
+
+    #[test]
+    fn rolling_taps_fire_the_button_lifted_first() {
+        let mut failures = Vec::new();
+        for (thumb, other) in ID_PAIRS {
+            let ids = format!("thumb={thumb} other={other}");
+            let mut ui = Ui::new();
+            let a = ui.a;
+            held_on_a(&mut ui, thumb);
+            ui.frame(&[(TouchPhase::Started, other, EMPTY)]);
+            ui.idle();
+            ui.frame(&[(TouchPhase::Ended, thumb, ON_A)]);
+            ui.idle();
+            check(&mut failures, &ui, &[a], format!("{ids}, thumb lifted"));
+            ui.frame(&[(TouchPhase::Ended, other, EMPTY)]);
+            ui.idle();
+            check(&mut failures, &ui, &[a], format!("{ids}, both lifted"));
+        }
+        assert_no_failures(&failures);
+    }
+
+    #[test]
+    fn a_finger_resting_first_may_lift_under_a_held_button() {
+        let mut failures = Vec::new();
+        let mut measured = 0;
+        for (rest, thumb) in ID_PAIRS {
+            let ids = format!("rest={rest} thumb={thumb}");
+            let mut ui = Ui::new();
+            let a = ui.a;
+            ui.frame(&[(TouchPhase::Started, rest, EMPTY)]);
+            ui.frame(&[(TouchPhase::Started, thumb, ON_A)]);
+            // Bevy presses A only when it takes the thumb as the cursor.
+            if ui.interaction_of_a() != Interaction::Pressed {
+                continue;
+            }
+            measured += 1;
+            ui.frame(&[(TouchPhase::Ended, rest, EMPTY)]);
+            ui.idle();
+            check(&mut failures, &ui, &[], format!("{ids}, rest lifted"));
+            if !ui.is_armed() {
+                failures.push(format!("{ids}: disarmed by the resting finger"));
+            }
+            ui.frame(&[(TouchPhase::Ended, thumb, ON_A)]);
+            ui.idle();
+            check(&mut failures, &ui, &[a], format!("{ids}, thumb lifted"));
+        }
+        assert!(measured > 0, "no pair pressed A");
+        assert_no_failures(&failures);
+    }
+
+    #[test]
+    fn a_resting_finger_that_returns_drops_a_held_button() {
+        let mut failures = Vec::new();
+        let mut measured = 0;
+        for (rest, thumb) in ID_PAIRS {
+            let ids = format!("rest={rest} thumb={thumb}");
+            let mut ui = Ui::new();
+            ui.frame(&[(TouchPhase::Started, rest, EMPTY)]);
+            ui.frame(&[(TouchPhase::Started, thumb, ON_A)]);
+            // Bevy presses A only when it takes the thumb as the cursor.
+            if ui.interaction_of_a() != Interaction::Pressed {
+                continue;
+            }
+            measured += 1;
+            ui.frame(&[(TouchPhase::Ended, rest, EMPTY)]);
+            ui.idle();
+            if !ui.is_armed() {
+                failures.push(format!("{ids}: disarmed by the resting finger"));
+            }
+            // The same id lands again: it is now a finger that came after the press.
+            ui.frame(&[(TouchPhase::Started, rest, EMPTY)]);
+            ui.frame(&[(TouchPhase::Ended, rest, EMPTY)]);
+            if ui.is_armed() {
+                failures.push(format!("{ids}: still armed after the second lift"));
+            }
+            ui.frame(&[(TouchPhase::Ended, thumb, ON_A)]);
+            ui.idle();
+            check(&mut failures, &ui, &[], format!("{ids}, thumb lifted"));
+        }
+        assert!(measured > 0, "no pair pressed A");
+        assert_no_failures(&failures);
+    }
+
+    #[test]
+    fn a_short_scroll_from_a_button_never_fires() {
+        let mut ui = Ui::new();
+        let panel = ui
+            .app
+            .world_mut()
+            .spawn((
+                ScrollablePanel {
+                    kind: ScrollPanelKind::Modal,
+                },
+                Node::default(),
+                RelativeCursorPosition::default(),
+            ))
+            .id();
+        lay_out(&mut ui.app, panel, ON_A, PANEL_SIZE);
+        let content = ui
+            .app
+            .world_mut()
+            .spawn(Node::default())
+            .set_parent(panel)
+            .id();
+        let below = ON_A + Vec2::Y * PANEL_SIZE.y * 0.5;
+        lay_out(&mut ui.app, content, below, PANEL_SIZE * 2.0);
+        // Far enough to scroll, not far enough to count as a drag.
+        let travel = (TOUCH_SCROLL_DEADZONE_PX + TAP_SLOP_PX) * 0.5;
+        let scrolled = ON_A - Vec2::Y * travel;
+
+        held_on_a(&mut ui, 1);
+        ui.frame(&[(TouchPhase::Moved, 1, scrolled)]);
+        ui.frame(&[(TouchPhase::Ended, 1, scrolled)]);
+        ui.idle();
+
+        let offset = ui
+            .app
+            .world()
+            .get::<ScrollPosition>(panel)
+            .expect("a scroll position")
+            .offset_y;
+        assert!(offset > 0.0, "the panel did not scroll");
+        assert!(ui.fired().is_empty(), "fired {:?}", ui.fired());
+        assert!(!ui.is_armed());
+    }
+
+    #[test]
+    fn the_id_pairs_cover_both_cursor_orders() {
+        let (mut first_leads, mut second_leads) = (false, false);
+        for (first, second) in ID_PAIRS {
+            let mut ui = Ui::new();
+            ui.frame(&[(TouchPhase::Started, first, EMPTY)]);
+            ui.frame(&[(TouchPhase::Started, second, ON_A)]);
+            let cursor = ui.app.world().resource::<Touches>().iter().next();
+            let cursor = cursor.expect("two fingers down").id();
+            first_leads |= cursor == first;
+            second_leads |= cursor == second;
+        }
+        assert!(first_leads, "no pair takes the first finger as the cursor");
+        assert!(
+            second_leads,
+            "no pair takes the second finger as the cursor"
+        );
     }
 }
