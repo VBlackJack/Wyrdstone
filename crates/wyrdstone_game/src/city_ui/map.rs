@@ -21,14 +21,16 @@ use super::{
     FjordBeaconGlow, FjordEmber, FjordMapBackdrop, FjordMapContainer, FjordSmokePuff,
     QuestBeaconPin,
 };
-use crate::fjord_art::{FjordTextures, MapSprite};
+use crate::fjord_art::{FjordTextures, MapSprite, CAMPAIGN_PIN_PCT};
 use crate::state::{ActiveModal, GameContext};
 use crate::theme::*;
 use crate::vfx_art::VfxTextures;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::text::LineBreak;
-use wyrdstone_core::{format_building_bonus, BuildingDef, ResourceBundle, WONDER_MAX_STAGE};
+use wyrdstone_core::{
+    format_building_bonus, BuildingDef, PlayMode, ResourceBundle, WONDER_MAX_STAGE,
+};
 
 /// Base of the Yggdrasil sprite on the left headland, in map percentages.
 const WONDER_MAP_X_PCT: f32 = 33.2;
@@ -343,13 +345,16 @@ pub(super) fn spawn_map_pins(map: &mut ChildBuilder, view: &MapView) {
         .collect();
     entries.push((WONDER_MAP_Y_PCT, None));
     entries.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let overlays: Vec<PinOverlay> = entries
+    // The voyage gate floats out on the bay, behind every building.
+    let gate = spawn_voyage_pin(map, view);
+    let mut overlays: Vec<PinOverlay> = entries
         .into_iter()
         .filter_map(|(_, entry)| match entry {
             Some(building) => spawn_building_pin(map, view, building),
             None => Some(spawn_wonder_pin(map, view)),
         })
         .collect();
+    overlays.push(gate);
     for overlay in overlays {
         spawn_overlay(map, view, overlay);
     }
@@ -949,6 +954,85 @@ fn spawn_wonder_pin(map: &mut ChildBuilder, view: &MapView) -> PinOverlay<'stati
     }
 }
 
+/// Keeps the plate of the voyage gate clear of the longship dock.
+const VOYAGE_PLATE_NUDGE_PCT: f32 = -3.5;
+
+fn voyage_anchor(sprite: &MapSprite) -> MapBuildingPin {
+    let (map_x_pct, map_y_pct, _) = CAMPAIGN_PIN_PCT;
+    MapBuildingPin {
+        map_x_pct,
+        map_y_pct,
+        width_pct: sprite.width_pct,
+        aspect: sprite.aspect,
+        plate_nudge_pct: VOYAGE_PLATE_NUDGE_PCT,
+    }
+}
+
+/// The Bifrost gate, glowing while a stage or a star chest waits.
+fn spawn_voyage_pin(map: &mut ChildBuilder, view: &MapView) -> PinOverlay<'static> {
+    let ctx = view.ctx;
+    let i18n = &ctx.data.i18n;
+    let unlocked = ctx.city.is_mode_unlocked(PlayMode::Voyage);
+    let waiting = unlocked
+        && (ctx.city.voyage_next_stage(&ctx.data.voyage).is_some()
+            || !ctx
+                .city
+                .claimable_voyage_chests(&ctx.data.voyage)
+                .is_empty());
+    let sprite = &view.art.bifrost_gate;
+    let anchor = voyage_anchor(sprite);
+    let layout = compute_pin_layout(&anchor, view.map_w, view.map_h);
+    let (action, tip) = if unlocked {
+        (CityAction::OpenVoyage, i18n.t("voyage.ui.pin_tooltip"))
+    } else {
+        (
+            CityAction::ShowVoyageHint,
+            i18n.t(PlayMode::Voyage.unlock_hint_key()),
+        )
+    };
+    let tip = tip.to_string();
+    map.spawn((
+        anchor,
+        Button,
+        action.clone(),
+        CityTooltipTarget(tip.clone()),
+        pin_node(layout),
+        BackgroundColor(Color::NONE),
+    ))
+    .with_children(|pin| {
+        pin.spawn((MapBuildingStage, stage_node(layout)))
+            .with_children(|stage| {
+                if waiting {
+                    spawn_halo(stage, view.vfx, Color::srgba(0.98, 0.84, 0.46, 0.62), 96.0);
+                }
+                let tint = if unlocked { Color::WHITE } else { DIMMED_TINT };
+                spawn_sprite(stage, sprite, tint, false, |_| {});
+            });
+    });
+    PinOverlay {
+        anchor,
+        action,
+        tooltip: tip,
+        harvest: None,
+        style: PlateStyle {
+            full: i18n.t("voyage.ui.pin").to_string(),
+            short: i18n.t("voyage.ui.pin_short").to_string(),
+            text_color: if unlocked {
+                COLOR_ACCENT_GOLD
+            } else {
+                COLOR_TEXT_MUTED
+            },
+            border: if waiting {
+                COLOR_ACCENT_GOLD
+            } else {
+                Color::NONE
+            },
+            pips: None,
+            beacon: false,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1131,6 +1215,18 @@ mod tests {
             anchor,
             sprite,
             (&full, &short, 0),
+            map,
+        ));
+        let gate = &art.bifrost_gate;
+        placed.push(place(
+            "voyage".to_string(),
+            voyage_anchor(gate),
+            gate,
+            (
+                data.i18n.t("voyage.ui.pin"),
+                data.i18n.t("voyage.ui.pin_short"),
+                0,
+            ),
             map,
         ));
         placed

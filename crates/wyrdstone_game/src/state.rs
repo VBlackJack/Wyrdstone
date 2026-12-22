@@ -29,8 +29,8 @@ use wyrdstone_core::save::{DEFAULT_BGM_VOLUME, DEFAULT_SFX_VOLUME};
 use wyrdstone_core::{
     last_stand_cost, ActiveTool, BalanceConfig, CityState, DailyBlessing, DailyBountyKind,
     EndlessDecreeKind, ExpeditionRun, GameDataBundle, GauntletRun, Language, LevelOutcome,
-    LevelSession, OfflineVaultSummary, ResourceBundle, SaveData, HUB_BUILDING_ID,
-    OFFLINE_VAULT_MIN_ABSENCE_SECS,
+    LevelSession, OfflineVaultSummary, ResourceBundle, SaveData, VoyageRealmDef, VoyageVictory,
+    HUB_BUILDING_ID, OFFLINE_VAULT_MIN_ABSENCE_SECS,
 };
 
 /// File name of the primary save inside the platform data directory.
@@ -73,6 +73,7 @@ pub enum AppState {
     Boot,
     Title,
     FjordCity,
+    Voyage,
     Match3,
     LevelResult,
 }
@@ -148,6 +149,12 @@ pub struct GameContext {
     pub last_trial_par: Option<bool>,
     pub last_trial_first_clear: bool,
     pub last_gauntlet_stages: Option<(u32, u32)>,
+    /// Index of the realm shown on the voyage screen.
+    pub voyage_realm: usize,
+    /// Stage whose card is open on the voyage screen.
+    pub voyage_card: Option<String>,
+    /// What the last voyage victory earned, for the result screen.
+    pub last_voyage: Option<VoyageVictory>,
     pub last_defeat_out_of_time: bool,
     pub open_inspector_on_city_enter: bool,
     pub open_inspector_upgrade_tab: bool,
@@ -391,6 +398,9 @@ impl GameContext {
             last_trial_par: None,
             last_trial_first_clear: false,
             last_gauntlet_stages: None,
+            voyage_realm: 0,
+            voyage_card: None,
+            last_voyage: None,
             last_defeat_out_of_time: false,
             open_inspector_on_city_enter: false,
             open_inspector_upgrade_tab: false,
@@ -948,6 +958,8 @@ impl GameContext {
         self.last_trial_par = None;
         self.last_trial_first_clear = false;
         self.last_gauntlet_stages = None;
+        self.voyage_card = None;
+        self.last_voyage = None;
         self.last_defeat_out_of_time = false;
         self.open_inspector_on_city_enter = false;
         self.open_inspector_upgrade_tab = false;
@@ -1020,6 +1032,8 @@ impl GameContext {
         self.last_trial_par = None;
         self.last_trial_first_clear = false;
         self.last_gauntlet_stages = None;
+        self.voyage_card = None;
+        self.last_voyage = None;
         self.last_defeat_out_of_time = false;
         self.open_inspector_on_city_enter = false;
         self.open_inspector_upgrade_tab = false;
@@ -1240,6 +1254,109 @@ impl GameContext {
         Ok(())
     }
 
+    /// Shows the realm of the next stage to sail, or the last realm once all are cleared.
+    pub fn open_voyage(&mut self) {
+        let next = self.city.voyage_next_stage(&self.data.voyage);
+        self.voyage_realm = next
+            .and_then(|stage| self.voyage_realm_of(&stage.id))
+            .unwrap_or_else(|| self.data.voyage.len().saturating_sub(1));
+        self.voyage_card = None;
+    }
+
+    fn voyage_realm_of(&self, stage_id: &str) -> Option<usize> {
+        self.data
+            .voyage
+            .iter()
+            .position(|realm| realm.stages.iter().any(|stage| stage.id == stage_id))
+    }
+
+    /// Realm of the voyage board last launched, `None` after any other board.
+    pub fn voyage_result_realm(&self) -> Option<&VoyageRealmDef> {
+        let index = self.voyage_realm_of(self.active_level_id.as_deref()?)?;
+        self.data.voyage.get(index)
+    }
+
+    /// Stage that follows the voyage board just won, within its realm. `None` after the last
+    /// stage of a realm, which leads back to the voyage screen for the outro.
+    pub fn voyage_following_stage(&self) -> Option<String> {
+        let current = self.active_level_id.as_deref()?;
+        let stages = &self.voyage_result_realm()?.stages;
+        let index = stages.iter().position(|stage| stage.id == current)?;
+        let next = &stages.get(index + 1)?.id;
+        self.city
+            .is_voyage_stage_unlocked(&self.data.voyage, next)
+            .then(|| next.clone())
+    }
+
+    /// Launches a voyage board, costing Endurance like a village level. Voyage boards never
+    /// receive the Realm Ascension scaling.
+    pub fn start_voyage_stage(&mut self, stage_id: &str) -> Result<(), &'static str> {
+        let stage = wyrdstone_core::voyage_stage_by_id(&self.data.voyage, stage_id)
+            .filter(|stage| {
+                self.city
+                    .is_voyage_stage_unlocked(&self.data.voyage, &stage.id)
+            })
+            .cloned()
+            .ok_or("city.error.level_not_found")?;
+        if self.city.energy < self.data.balance.energy_cost_per_level {
+            return Err("city.error.not_enough_energy");
+        }
+        let amulet = self.city.active_amulet_effect(&self.data.amulets);
+        let city_bonuses = self.city.compute_bonuses(&self.data.balance);
+        let mut session = LevelSession::start_voyage(
+            &stage,
+            &self.data.bosses,
+            &self.data.balance,
+            amulet,
+            city_bonuses,
+            self.city.selected_patron,
+            &mut self.rng,
+        )
+        .map_err(|err| {
+            error!("Voyage board could not start: {err}");
+            "city.error.level_not_found"
+        })?;
+        if !self.city.try_spend_energy(&self.data.balance) {
+            return Err("city.error.not_enough_energy");
+        }
+        self.prepare_launch();
+        session.apply_daily_blessing_with(self.today_blessing(), &self.data.balance.session);
+        self.apply_loadout_extras(&mut session);
+        let aid = self.city.valkyrie_aid_for_level(stage_id);
+        session.apply_valkyrie_aid(aid, &mut self.rng);
+        // After every flat starting bonus, as on a village level. Bosses keep their gauge.
+        if session.boss.is_none() {
+            session.set_fury_cost(self.data.balance.puzzle_fury_cost);
+        }
+        self.voyage_realm = self.voyage_realm_of(stage_id).unwrap_or(0);
+        self.voyage_card = None;
+        self.last_voyage = None;
+        self.active_gauntlet = None;
+        self.active_level_id = Some(stage_id.to_string());
+        self.active_session = Some(session);
+        self.active_modal = ActiveModal::None;
+        self.armed_tool = None;
+        self.status_notice_key = None;
+        self.shortage_guidance = None;
+        self.last_unlocked_modes.clear();
+        self.persist();
+        Ok(())
+    }
+
+    /// Records the victory of a voyage board and keeps what it granted for the result screen.
+    pub fn record_voyage_win(&mut self, stage_id: &str, stars: u8, rewards: &ResourceBundle) {
+        self.last_voyage = self.city.record_voyage_victory(
+            &self.data.voyage,
+            stage_id,
+            stars,
+            rewards,
+            &self.data.balance,
+        );
+        if let Some(victory) = self.last_voyage {
+            self.last_rewards = victory.rewards;
+        }
+    }
+
     /// Launches a Mythological Boss Raid encounter by boss ID.
     pub fn start_boss_raid(&mut self, boss_id: &str) -> Result<(), &'static str> {
         let Some(boss_def) = self.data.boss_by_id(boss_id).cloned() else {
@@ -1417,6 +1534,8 @@ impl GameContext {
             }
         } else if level_id.starts_with("weekly_") {
             self.start_weekly_challenge()
+        } else if level_id.starts_with(wyrdstone_core::VOYAGE_BUILDING_ID) {
+            self.start_voyage_stage(&level_id)
         } else if level_id.starts_with("trial_") {
             self.start_trial(&level_id)
         } else if level_id.starts_with("gauntlet_") {
@@ -1793,7 +1912,7 @@ pub fn tick_energy_regen(mut ctx: ResMut<GameContext>) {
 #[cfg(test)]
 impl GameContext {
     /// A fresh in-memory context that never touches a save file.
-    fn for_tests() -> Self {
+    pub(crate) fn for_tests() -> Self {
         let data = GameDataBundle::load_bundled(Language::En).expect("bundled data loads");
         let city = CityState::new(&data.balance);
         Self {
@@ -1832,6 +1951,9 @@ impl GameContext {
             last_trial_par: None,
             last_trial_first_clear: false,
             last_gauntlet_stages: None,
+            voyage_realm: 0,
+            voyage_card: None,
+            last_voyage: None,
             last_defeat_out_of_time: false,
             open_inspector_on_city_enter: false,
             open_inspector_upgrade_tab: false,
@@ -1861,6 +1983,95 @@ impl GameContext {
             newer_backup_preserved: false,
             rng: StdRng::seed_from_u64(42),
         }
+    }
+}
+
+#[cfg(test)]
+mod voyage_state_tests {
+    use super::*;
+
+    const TEST_ENERGY: u32 = 20;
+
+    fn open_voyage() -> GameContext {
+        let mut ctx = GameContext::for_tests();
+        let hub = ctx.data.buildings[0].id.clone();
+        ctx.city.building_tiers.insert(hub, 1);
+        ctx.city.energy = TEST_ENERGY;
+        ctx
+    }
+
+    fn clear_midgard_up_to(ctx: &mut GameContext, last: usize) {
+        for number in 1..=last {
+            ctx.city
+                .completed_levels
+                .insert(wyrdstone_core::voyage_stage_id("midgard", number));
+        }
+    }
+
+    #[test]
+    fn a_voyage_win_records_the_stage_and_chains_to_the_next_one() {
+        let mut ctx = open_voyage();
+        ctx.start_voyage_stage("voyage_midgard_1")
+            .expect("the first stage starts");
+        assert_eq!(
+            ctx.city.energy,
+            TEST_ENERGY - ctx.data.balance.energy_cost_per_level
+        );
+        ctx.record_voyage_win("voyage_midgard_1", 2, &ResourceBundle::default());
+        assert!(ctx.city.completed_levels.contains("voyage_midgard_1"));
+        assert_eq!(
+            ctx.voyage_following_stage().as_deref(),
+            Some("voyage_midgard_2")
+        );
+        ctx.restart_active_level().expect("replay starts");
+        assert_eq!(ctx.active_level_id.as_deref(), Some("voyage_midgard_1"));
+    }
+
+    #[test]
+    fn a_locked_stage_costs_nothing() {
+        let mut ctx = open_voyage();
+        assert!(ctx.start_voyage_stage("voyage_midgard_3").is_err());
+        assert_eq!(ctx.city.energy, TEST_ENERGY);
+    }
+
+    #[test]
+    fn the_last_stage_of_a_realm_leads_back_to_the_voyage() {
+        let mut ctx = open_voyage();
+        clear_midgard_up_to(&mut ctx, 5);
+        ctx.start_voyage_stage("voyage_midgard_6")
+            .expect("the last stage starts");
+        ctx.record_voyage_win("voyage_midgard_6", 3, &ResourceBundle::default());
+        assert_eq!(ctx.voyage_following_stage(), None);
+        ctx.open_voyage();
+        assert_eq!(ctx.voyage_realm, 1);
+    }
+
+    #[test]
+    fn voyage_puzzles_use_the_bigger_fury_gauge_and_bosses_keep_theirs() {
+        let mut ctx = open_voyage();
+        ctx.start_voyage_stage("voyage_midgard_1")
+            .expect("puzzle stage starts");
+        let session = ctx.active_session.as_ref().expect("session");
+        assert_eq!(session.fury_max, ctx.data.balance.puzzle_fury_cost);
+
+        let boss = ctx
+            .data
+            .voyage
+            .iter()
+            .flat_map(|realm| &realm.stages)
+            .find(|stage| stage.boss_id.is_some())
+            .map(|stage| stage.id.clone())
+            .expect("a boss stage");
+        let before: Vec<String> = wyrdstone_core::voyage_stages(&ctx.data.voyage)
+            .map(|(_, stage)| stage.id.clone())
+            .take_while(|id| *id != boss)
+            .collect();
+        ctx.city.completed_levels.extend(before);
+        ctx.city.energy = TEST_ENERGY;
+        ctx.start_voyage_stage(&boss).expect("boss stage starts");
+        let session = ctx.active_session.as_ref().expect("session");
+        assert!(session.boss.is_some());
+        assert_ne!(session.fury_max, ctx.data.balance.puzzle_fury_cost);
     }
 }
 
@@ -2270,6 +2481,9 @@ mod read_only_notice_tests {
             last_trial_par: None,
             last_trial_first_clear: false,
             last_gauntlet_stages: None,
+            voyage_realm: 0,
+            voyage_card: None,
+            last_voyage: None,
             last_defeat_out_of_time: false,
             open_inspector_on_city_enter: false,
             open_inspector_upgrade_tab: false,

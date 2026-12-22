@@ -135,6 +135,30 @@ fn spawn_drawer_shell<F>(
         });
 }
 
+/// Realm and stage the voyage stands at, such as "Alfheim 3/6".
+pub(super) fn voyage_progress_label(ctx: &GameContext) -> String {
+    let voyage = &ctx.data.voyage;
+    let next = ctx.city.voyage_next_stage(voyage);
+    let realm = voyage
+        .iter()
+        .find(|realm| next.is_some_and(|stage| realm.stages.iter().any(|s| s.id == stage.id)))
+        .or_else(|| voyage.last());
+    let Some(realm) = realm else {
+        return ctx.data.i18n.t("voyage.ui.pin_short").to_string();
+    };
+    let number = next
+        .and_then(|stage| realm.stages.iter().position(|s| s.id == stage.id))
+        .map_or(realm.stages.len(), |idx| idx + 1);
+    ctx.data.i18n.t_fmt(
+        "voyage.ui.dock",
+        &[
+            ("realm", ctx.data.i18n.t(&realm.name_key).to_string()),
+            ("n", number.to_string()),
+            ("total", realm.stages.len().to_string()),
+        ],
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_drawer_action_card(
     parent: &mut ChildBuilder,
@@ -334,8 +358,38 @@ pub(super) fn spawn_modes_drawer(
                     i18n.t(mode.name_key()).to_string()
                 };
                 match mode {
-                    // The voyage opens from its own screen, not from this drawer yet.
-                    PlayMode::Voyage => {}
+                    PlayMode::Voyage => {
+                        let unlocked = ctx.city.is_mode_unlocked(mode);
+                        let desc = if unlocked {
+                            i18n.t("voyage.ui.card_desc")
+                        } else {
+                            i18n.t(mode.unlock_hint_key())
+                        };
+                        let button = if unlocked {
+                            voyage_progress_label(ctx)
+                        } else {
+                            i18n.t("mode.locked.button").to_string()
+                        };
+                        spawn_drawer_action_card(
+                            body,
+                            &title,
+                            desc,
+                            &button,
+                            CityAction::OpenVoyage,
+                            if unlocked {
+                                COLOR_ACCENT_GOLD
+                            } else {
+                                COLOR_BUTTON_DISABLED
+                            },
+                            if unlocked {
+                                COLOR_TEXT_DARK
+                            } else {
+                                COLOR_TEXT_MUTED
+                            },
+                            COLOR_ACCENT_GOLD,
+                            unlocked,
+                        );
+                    }
                     PlayMode::DailyTrial => {
                         let daily_btn = if !daily_unlocked {
                             i18n.t("mode.locked.button").to_string()
@@ -634,13 +688,18 @@ pub(super) fn spawn_modes_drawer(
                 }
             };
 
-            // Render unlocked modes first, then only the single next locked mode milestone.
+            // The voyage always leads; then the unlocked modes and the single next milestone.
+            render_mode_card(body, PlayMode::Voyage, false);
             for mode in PlayMode::ALL {
-                if ctx.city.is_mode_unlocked(mode) {
+                if mode != PlayMode::Voyage && ctx.city.is_mode_unlocked(mode) {
                     render_mode_card(body, mode, false);
                 }
             }
-            if let Some(next_locked) = ctx.city.next_locked_mode() {
+            let next_locked = ctx
+                .city
+                .next_locked_mode()
+                .filter(|&mode| mode != PlayMode::Voyage);
+            if let Some(next_locked) = next_locked {
                 render_mode_card(body, next_locked, true);
                 let remaining = PlayMode::ALL
                     .len()

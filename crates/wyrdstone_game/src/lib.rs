@@ -32,6 +32,7 @@ mod theme;
 mod title_ui;
 mod ui_style;
 mod vfx_art;
+mod voyage_ui;
 
 use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::{ButtonState, InputSystem};
@@ -135,6 +136,8 @@ pub fn run_app() {
         .init_resource::<platform::SafeAreaInsets>()
         .add_event::<platform::HapticEvent>()
         .init_resource::<scroll::UiScrollMemory>()
+        .init_resource::<voyage_ui::RealmBackdrops>()
+        .init_resource::<voyage_ui::VoyageScreen>()
         .init_state::<AppState>();
     ui_style::install_box_shadow_cull_guard(&mut app);
 
@@ -145,6 +148,7 @@ pub fn run_app() {
             runes_art::init_rune_textures,
             vfx_art::init_vfx_textures,
             fjord_art::init_fjord_textures,
+            voyage_ui::init_voyage_textures,
             audio::init_sound_bank,
         ),
     )
@@ -178,7 +182,11 @@ pub fn run_app() {
     // Title screen
     .add_systems(
         OnEnter(AppState::Title),
-        (title_ui::setup_title_ui, ui_style::spawn_screen_fade),
+        (
+            title_ui::setup_title_ui,
+            ui_style::spawn_screen_fade,
+            voyage_ui::release_realm_backdrops,
+        ),
     )
     .add_systems(
         Update,
@@ -195,7 +203,11 @@ pub fn run_app() {
     // Fjord City hub
     .add_systems(
         OnEnter(AppState::FjordCity),
-        (city_ui::setup_city_ui, ui_style::spawn_screen_fade),
+        (
+            city_ui::setup_city_ui,
+            ui_style::spawn_screen_fade,
+            voyage_ui::release_realm_backdrops,
+        ),
     )
     .add_systems(
         Update,
@@ -217,6 +229,23 @@ pub fn run_app() {
             .run_if(in_state(AppState::FjordCity)),
     )
     .add_systems(OnExit(AppState::FjordCity), city_ui::cleanup_city_ui)
+    // Great Voyage
+    .add_systems(
+        OnEnter(AppState::Voyage),
+        (voyage_ui::setup_voyage, ui_style::spawn_screen_fade),
+    )
+    .add_systems(
+        Update,
+        voyage_ui::handle_voyage.run_if(in_state(AppState::Voyage)),
+    )
+    .add_systems(
+        PostUpdate,
+        voyage_ui::animate_voyage
+            .after(bevy::ui::UiSystem::Layout)
+            .before(bevy::transform::TransformSystem::TransformPropagate)
+            .run_if(in_state(AppState::Voyage)),
+    )
+    .add_systems(OnExit(AppState::Voyage), voyage_ui::cleanup_voyage)
     // Match-3 board scene
     .add_systems(
         OnEnter(AppState::Match3),
@@ -255,6 +284,7 @@ pub fn run_app() {
         (
             result_ui::handle_result_buttons,
             result_ui::animate_result_stars,
+            voyage_ui::paint_result_backdrop,
         )
             .run_if(in_state(AppState::LevelResult)),
     )
@@ -396,5 +426,14 @@ mod system_param_tests {
         assert_system_valid(result_ui::handle_result_buttons);
         assert_system_valid(result_ui::animate_result_stars);
         assert_system_valid(result_ui::cleanup_result_ui);
+
+        // Great Voyage systems
+        assert_system_valid(voyage_ui::init_voyage_textures);
+        assert_system_valid(voyage_ui::setup_voyage);
+        assert_system_valid(voyage_ui::handle_voyage);
+        assert_system_valid(voyage_ui::animate_voyage);
+        assert_system_valid(voyage_ui::cleanup_voyage);
+        assert_system_valid(voyage_ui::paint_result_backdrop);
+        assert_system_valid(voyage_ui::release_realm_backdrops);
     }
 }

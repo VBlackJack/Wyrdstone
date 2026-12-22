@@ -77,6 +77,7 @@ pub struct RollUpNumber {
 #[derive(Component, Clone)]
 pub enum ResultAction {
     ReturnToFjord,
+    ReturnToVoyage,
     NextLevel(String),
     Replay,
     UseLastStand,
@@ -113,6 +114,9 @@ pub(crate) fn star_threshold_hint_args(
 
 fn find_next_level_id(ctx: &GameContext) -> Option<String> {
     let cur_id = ctx.active_level_id.as_deref()?;
+    if ctx.voyage_result_realm().is_some() {
+        return ctx.voyage_following_stage();
+    }
     if cur_id.starts_with("trial_") {
         let cur_idx = ctx.data.trials.iter().position(|t| t.id == cur_id)?;
         return ctx
@@ -1539,7 +1543,9 @@ fn spawn_result_ui(
                                             });
                                         }
                                         let aid_eligible = session.level.building_id
-                                            == wyrdstone_core::BOSS_RAID_BUILDING_ID
+                                            == wyrdstone_core::VOYAGE_BUILDING_ID
+                                            || session.level.building_id
+                                                == wyrdstone_core::BOSS_RAID_BUILDING_ID
                                             || ctx.data.level_by_id(&session.level.id).is_some();
                                         if aid_eligible {
                                             if let Some(aid_key) = ctx
@@ -1803,7 +1809,12 @@ fn spawn_result_ui(
                                 .with_children(|row| {
                                     if let Some(next_id) = next_level_id {
                                         let next_ok = is_trial || has_energy;
-                                        let next_lbl = if is_trial {
+                                        let next_lbl = if ctx.voyage_result_realm().is_some() {
+                                            i18n.t_fmt(
+                                                "result.button.next_stage",
+                                                &[("cost", energy_cost.to_string())],
+                                            )
+                                        } else if is_trial {
                                             i18n.t("result.button.next_trial").to_string()
                                         } else {
                                             i18n.t_fmt(
@@ -1828,10 +1839,16 @@ fn spawn_result_ui(
                                             primary_is_next && next_ok,
                                         );
                                     }
+                                    let (back_key, back_action) =
+                                        if ctx.voyage_result_realm().is_some() {
+                                            ("result.button.voyage", ResultAction::ReturnToVoyage)
+                                        } else {
+                                            ("result.button.fjord", ResultAction::ReturnToFjord)
+                                        };
                                     spawn_result_btn(
                                         row,
-                                        i18n.t("result.button.fjord"),
-                                        Some(ResultAction::ReturnToFjord),
+                                        i18n.t(back_key),
+                                        Some(back_action),
                                         COLOR_ACCENT_GOLD,
                                         COLOR_TEXT_DARK,
                                         primary_is_fjord,
@@ -1994,6 +2011,15 @@ pub fn cleanup_result_ui(mut commands: Commands, roots: Query<Entity, With<Resul
     }
 }
 
+/// Screen a finished board was launched from.
+fn origin_state(ctx: &GameContext) -> AppState {
+    if ctx.voyage_result_realm().is_some() {
+        AppState::Voyage
+    } else {
+        AppState::FjordCity
+    }
+}
+
 fn try_replay_active_level(ctx: &mut GameContext) -> Result<(), &'static str> {
     ctx.restart_active_level()
 }
@@ -2010,8 +2036,14 @@ fn execute_result_action(
             next_state.set(AppState::FjordCity);
             false
         }
+        ResultAction::ReturnToVoyage => {
+            next_state.set(AppState::Voyage);
+            false
+        }
         ResultAction::NextLevel(next_id) => {
-            let res = if next_id.starts_with("trial_") {
+            let res = if next_id.starts_with(wyrdstone_core::VOYAGE_BUILDING_ID) {
+                ctx.start_voyage_stage(next_id)
+            } else if next_id.starts_with("trial_") {
                 ctx.start_trial(next_id)
             } else {
                 ctx.start_level(next_id)
@@ -2146,7 +2178,7 @@ pub fn handle_result_buttons(
     }
     if keys.just_pressed(KeyCode::Escape) {
         *focus_idx = None;
-        next_state.set(AppState::FjordCity);
+        next_state.set(origin_state(&ctx));
         return;
     }
 
@@ -2257,7 +2289,7 @@ pub fn handle_result_buttons(
                 return;
             }
         }
-        next_state.set(AppState::FjordCity);
+        next_state.set(origin_state(&ctx));
         return;
     }
 

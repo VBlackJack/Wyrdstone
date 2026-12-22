@@ -293,6 +293,8 @@ pub enum CityAction {
     CyclePatron,
     CycleAmulet,
     ShowWonderHint,
+    OpenVoyage,
+    ShowVoyageHint,
     ClaimLoginTribute,
     CollectHarvest(String),
     CollectAllHarvests,
@@ -1761,6 +1763,8 @@ fn spawn_city_tree(
                         ZIndex(45),
                     ))
                     .with_children(|nav| {
+                        let (label, action, bg, fg) = voyage_entry(ctx);
+                        spawn_portrait_nav_button(nav, &label, action, bg, fg);
                         spawn_portrait_nav_button(
                             nav,
                             i18n.t("city.nav.fjord"),
@@ -2220,6 +2224,25 @@ fn spawn_supply_buttons(
     }
 }
 
+/// Label, action and colors of the voyage button that leads the dock and the bottom bar.
+fn voyage_entry(ctx: &GameContext) -> (String, CityAction, Color, Color) {
+    if ctx.city.is_mode_unlocked(PlayMode::Voyage) {
+        (
+            drawers::voyage_progress_label(ctx),
+            CityAction::OpenVoyage,
+            COLOR_ACCENT_GOLD,
+            COLOR_TEXT_DARK,
+        )
+    } else {
+        (
+            ctx.data.i18n.t("voyage.ui.dock_locked").to_string(),
+            CityAction::ShowVoyageHint,
+            COLOR_BUTTON_DISABLED,
+            COLOR_TEXT_MUTED,
+        )
+    }
+}
+
 /// Bottom-right tray in landscape; a column beside the map on phones.
 fn spawn_action_dock(
     viewport: &mut ChildBuilder,
@@ -2277,6 +2300,17 @@ fn spawn_action_dock(
             ZIndex(39),
         ))
         .with_children(|dock| {
+            let (label, action, bg, fg) = voyage_entry(ctx);
+            spawn_hub_button(
+                dock,
+                hud_mode,
+                &label,
+                action,
+                bg,
+                fg,
+                true,
+                Some(i18n.t("voyage.ui.pin_tooltip")),
+            );
             spawn_supply_buttons(dock, ctx, ready_harvests, hud_mode);
             let mut drawer_button =
                 |drawer: CityDrawer, key: &str, badge: usize, ready_bg: Color, tip: &str| {
@@ -4586,6 +4620,17 @@ pub fn handle_city_buttons(
                     haptics.send(HapticEvent(HapticKind::Victory));
                     rebuild = true;
                 }
+            }
+            CityAction::OpenVoyage => {
+                ctx.open_voyage();
+                play_sfx(&mut commands, &sound_bank, SfxKind::Upgrade);
+                next_state.set(AppState::Voyage);
+                return;
+            }
+            CityAction::ShowVoyageHint => {
+                ctx.status_notice_key = Some(PlayMode::Voyage.unlock_hint_key().to_string());
+                play_sfx(&mut commands, &sound_bank, SfxKind::Invalid);
+                rebuild = true;
             }
             CityAction::ShowWonderHint => {
                 ctx.status_notice_key = Some("city.wonder.locked".to_string());
