@@ -132,7 +132,8 @@ pub fn update_fury_tip(
         .active_session
         .as_ref()
         .is_some_and(|s| wants_tip(ctx.city.seen_fury_tip, still, s));
-    if !wanted || tapped || button.is_none() {
+    // A waiting redraw would drop the bubble, which is shown only once.
+    if !wanted || tapped || button.is_none() || input_state.stale_hud {
         return;
     }
     spawn_bubble(&mut commands, ctx.data.i18n.t("match3.ftue.fury_tip"));
