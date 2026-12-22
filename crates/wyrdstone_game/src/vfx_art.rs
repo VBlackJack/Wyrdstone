@@ -16,8 +16,9 @@
 
 //! High-resolution procedural SDF textures for Match-3 VFX, sanctuary ambience, and Fjord weather.
 
+use crate::art_util::with_mipmaps;
 use crate::theme::{VFX_LARGE_TEX_SIZE, VFX_TEX_SIZE};
-use bevy::image::ImageSampler;
+use bevy::image::{CompressedImageFormats, ImageSampler, ImageType};
 use bevy::prelude::*;
 use bevy::render::render_asset::RenderAssetUsages;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
@@ -26,6 +27,18 @@ const AURORA_TEX_W: usize = 256;
 const AURORA_TEX_H: usize = 64;
 const ICON_TEX_SIZE: usize = 64;
 const SLICE_TEX_SIZE: usize = 128;
+const BOARD_FRAME_TEX_SIZE: usize = 64;
+/// Depths from the outer edge, in texels drawn 1:1 on screen. The whole band stays within half
+/// the smallest board frame pad, so it never slides under the tiles.
+const BOARD_FRAME_RIM_PX: f32 = 2.0;
+const BOARD_FRAME_GOLD_PX: f32 = 6.0;
+const BOARD_FRAME_BEVEL_PX: f32 = 8.0;
+const BOARD_FRAME_CORNER_PX: f32 = 10.0;
+/// Fixed border of the board frame 9-slice; covers the corner radius.
+pub const BOARD_FRAME_SLICE_PX: f32 = 12.0;
+
+const ICON_STAR_PNG: &[u8] = include_bytes!("../../../assets/sprites/icon_star.png");
+const ICON_STAR_EMPTY_PNG: &[u8] = include_bytes!("../../../assets/sprites/icon_star_empty.png");
 
 /// Handles to all procedural VFX, ambient sprite, 9-slice UI frame, and resource icon textures.
 #[derive(Resource)]
@@ -47,6 +60,7 @@ pub struct VfxTextures {
     pub icon_mead: Handle<Image>,
     pub icon_energy: Handle<Image>,
     pub icon_star: Handle<Image>,
+    pub icon_star_empty: Handle<Image>,
     pub yggdrasil_wonder: Handle<Image>,
 }
 
@@ -59,7 +73,7 @@ pub fn init_vfx_textures(mut commands: Commands, mut images: ResMut<Assets<Image
         lightning_beam: images.add(build_lightning_beam_image(VFX_TEX_SIZE, VFX_LARGE_TEX_SIZE)),
         runic_vortex: images.add(build_runic_vortex_image(VFX_LARGE_TEX_SIZE)),
         aurora_ribbon: images.add(build_aurora_ribbon_image(AURORA_TEX_W, AURORA_TEX_H)),
-        board_frame: images.add(build_board_frame_image(VFX_LARGE_TEX_SIZE)),
+        board_frame: images.add(build_board_frame_image(BOARD_FRAME_TEX_SIZE)),
         shimmer_band: images.add(build_shimmer_band_image(VFX_TEX_SIZE)),
         water_glint: images.add(build_water_glint_image(AURORA_TEX_W, AURORA_TEX_H)),
         panel_frame_9slice: images.add(build_panel_9slice_image(SLICE_TEX_SIZE)),
@@ -69,7 +83,8 @@ pub fn init_vfx_textures(mut commands: Commands, mut images: ResMut<Assets<Image
         icon_gold: images.add(build_gold_icon_image(ICON_TEX_SIZE)),
         icon_mead: images.add(build_mead_icon_image(ICON_TEX_SIZE)),
         icon_energy: images.add(build_energy_icon_image(ICON_TEX_SIZE)),
-        icon_star: images.add(build_star_icon_image(ICON_TEX_SIZE)),
+        icon_star: images.add(decode_icon(ICON_STAR_PNG)),
+        icon_star_empty: images.add(decode_icon(ICON_STAR_EMPTY_PNG)),
         yggdrasil_wonder: images.add(build_yggdrasil_wonder_image(128, 128)),
     };
     commands.insert_resource(textures);
@@ -256,10 +271,10 @@ fn build_aurora_ribbon_image(width: usize, height: usize) -> Image {
 fn build_board_frame_image(size: usize) -> Image {
     let mut px = vec![0u8; size * size * 4];
     let s = size as f32;
-    let border_outer = 6.0;
-    let border_gold = 10.0;
-    let border_inner = 15.0;
-    let corner_r = 16.0;
+    let border_outer = BOARD_FRAME_RIM_PX;
+    let border_gold = BOARD_FRAME_GOLD_PX;
+    let border_inner = BOARD_FRAME_BEVEL_PX;
+    let corner_r = BOARD_FRAME_CORNER_PX;
 
     for y in 0..size {
         for x in 0..size {
@@ -323,7 +338,10 @@ fn build_board_frame_image(size: usize) -> Image {
             ]);
         }
     }
-    finish_linear_image(size, size, px)
+    let mut frame = finish_linear_image(size, size, px);
+    // Sprite 9-slicing is computed on the CPU, so this image must stay in the main world.
+    frame.asset_usage = RenderAssetUsages::default();
+    frame
 }
 
 /// Tilted diagonal specular sheen band that sweeps smoothly across boosters and special runes.
@@ -678,35 +696,18 @@ fn build_energy_icon_image(size: usize) -> Image {
     finish_linear_image(size, size, px)
 }
 
-/// Five-pointed sculpted golden Norse mastery star for Victory/Defeat celebrations.
-fn build_star_icon_image(size: usize) -> Image {
-    let mut px = vec![0u8; size * size * 4];
-    let s = size as f32;
-    let c = s * 0.5;
-    for y in 0..size {
-        for x in 0..size {
-            let nx = (x as f32 + 0.5 - c) / (s * 0.44);
-            let ny = (y as f32 + 0.5 - c) / (s * 0.44);
-            let r = nx.hypot(ny);
-            // Polar 5-pointed star boundary oriented with top point straight up (-PI/2).
-            let theta = ny.atan2(nx) + std::f32::consts::FRAC_PI_2;
-            let sector = std::f32::consts::TAU / 5.0;
-            let local = ((theta.rem_euclid(sector)) - sector * 0.5).abs();
-            let k = (local / (sector * 0.5)).clamp(0.0, 1.0);
-            let boundary = 0.42 + (1.0 - k) * 0.54;
-            let d = r - boundary;
-            if d < 0.08 {
-                let aa = ((0.08 - d) / 0.10).clamp(0.0, 1.0);
-                let ridge = (1.0 - (local / (sector * 0.5))).clamp(0.0, 1.0);
-                let top_lit = (1.0 - ny * 0.45).clamp(0.5, 1.35);
-                let cr = (232.0 * top_lit + ridge * 24.0).clamp(0.0, 255.0) as u8;
-                let cg = (180.0 * top_lit + ridge * 52.0).clamp(0.0, 255.0) as u8;
-                let cb = (42.0 + ridge * 78.0).clamp(0.0, 255.0) as u8;
-                blend_icon_px(&mut px, size, x, y, [cr, cg, cb, (255.0 * aa) as u8]);
-            }
-        }
-    }
-    finish_linear_image(size, size, px)
+/// Decodes a bundled painted icon; mipmapped because map pins draw it a few pixels wide.
+fn decode_icon(bytes: &[u8]) -> Image {
+    let image = Image::from_buffer(
+        bytes,
+        ImageType::Extension("png"),
+        CompressedImageFormats::NONE,
+        true,
+        ImageSampler::linear(),
+        RenderAssetUsages::RENDER_WORLD,
+    )
+    .expect("Bundled PNG icon must decode cleanly");
+    with_mipmaps(image)
 }
 
 /// Luminous Yggdrasil World-Tree emblem with runic golden-emerald canopy and gnarled roots.

@@ -100,6 +100,122 @@ pub fn spawn_notice_toast(
     });
 }
 
+/// Backdrop image scaled to cover its parent without distortion, cropping the overflow.
+#[derive(Component)]
+pub struct CoverImage {
+    /// Width divided by height of the source painting.
+    pub aspect: f32,
+}
+
+/// Smallest size of the given aspect ratio that covers `area`.
+fn cover_size(area: Vec2, aspect: f32) -> Vec2 {
+    if area.x > area.y * aspect {
+        Vec2::new(area.x, area.x / aspect)
+    } else {
+        Vec2::new(area.y * aspect, area.y)
+    }
+}
+
+/// Spawns a centred cover-fit backdrop behind the later siblings. The parent must clip overflow.
+pub fn spawn_cover_image(parent: &mut ChildBuilder, image: Handle<Image>, aspect: f32) {
+    parent.spawn((
+        CoverImage { aspect },
+        ImageNode::new(image),
+        Node {
+            position_type: PositionType::Absolute,
+            ..default()
+        },
+        PickingBehavior::IGNORE,
+    ));
+}
+
+/// Re-fits every cover backdrop when its parent changes size.
+pub fn fit_cover_images(
+    parents: Query<&ComputedNode>,
+    mut backdrops: Query<(&CoverImage, &Parent, &mut Node)>,
+) {
+    for (cover, parent, mut node) in &mut backdrops {
+        let Ok(computed) = parents.get(parent.get()) else {
+            continue;
+        };
+        let area = computed.size() * computed.inverse_scale_factor();
+        if area.x <= 0.0 || area.y <= 0.0 || cover.aspect <= 0.0 {
+            continue;
+        }
+        let size = cover_size(area, cover.aspect);
+        let (width, height) = (Val::Px(size.x), Val::Px(size.y));
+        if node.width != width || node.height != height {
+            node.width = width;
+            node.height = height;
+            node.left = Val::Px((area.x - size.x) * 0.5);
+            node.top = Val::Px((area.y - size.y) * 0.5);
+        }
+    }
+}
+
+/// Below this inspector height (a landscape phone) only the tabs stay pinned.
+const SHORT_PANEL_PX: f32 = 420.0;
+
+#[derive(Component)]
+pub struct InspectorHeader;
+#[derive(Component)]
+pub struct InspectorTitle;
+#[derive(Component)]
+pub struct InspectorClose;
+#[derive(Component)]
+pub struct InspectorTabs;
+#[derive(Component)]
+pub struct InspectorBody;
+#[derive(Component)]
+pub struct InspectorActions;
+#[derive(Component)]
+pub struct InspectorScrollHint;
+
+/// On a short panel, moves the title and the action strip into the scroll body and the Close
+/// button next to the tabs, so the body keeps a usable height.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    reason = "Bevy system parameters"
+)]
+pub fn compact_short_inspector(
+    mut commands: Commands,
+    panels: Query<&ComputedNode>,
+    header: Query<(Entity, &Parent), With<InspectorHeader>>,
+    title: Query<Entity, With<InspectorTitle>>,
+    close: Query<Entity, With<InspectorClose>>,
+    tabs: Query<Entity, With<InspectorTabs>>,
+    body: Query<Entity, With<InspectorBody>>,
+    actions: Query<Entity, With<InspectorActions>>,
+    hint: Query<Entity, With<InspectorScrollHint>>,
+) {
+    let Ok((header, panel)) = header.get_single() else {
+        return;
+    };
+    let Ok(panel) = panels.get(panel.get()) else {
+        return;
+    };
+    let height = panel.size().y * panel.inverse_scale_factor();
+    if height <= 0.0 || height >= SHORT_PANEL_PX {
+        return;
+    }
+    let (Ok(title), Ok(close), Ok(tabs), Ok(body), Ok(actions)) = (
+        title.get_single(),
+        close.get_single(),
+        tabs.get_single(),
+        body.get_single(),
+        actions.get_single(),
+    ) else {
+        return;
+    };
+    commands.entity(body).insert_children(0, &[title, actions]);
+    commands.entity(tabs).add_child(close);
+    commands.entity(header).despawn_recursive();
+    if let Ok(hint) = hint.get_single() {
+        commands.entity(hint).despawn_recursive();
+    }
+}
+
 /// Returns a 9-slice sculpted Nordic obsidian/bronze panel `ImageNode`.
 pub fn sliced_panel_image(vfx: &VfxTextures) -> ImageNode {
     ImageNode::new(vfx.panel_frame_9slice.clone()).with_mode(NodeImageMode::Sliced(TextureSlicer {
@@ -362,8 +478,19 @@ pub fn install_box_shadow_cull_guard(app: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::box_shadow_is_fully_clipped;
+    use super::{box_shadow_is_fully_clipped, cover_size};
     use bevy::math::{Mat4, Rect, Vec2, Vec3};
+
+    #[test]
+    fn cover_size_fills_the_area_and_keeps_the_ratio() {
+        for area in [Vec2::new(390.0, 844.0), Vec2::new(2560.0, 1080.0)] {
+            for aspect in [0.5625, 16.0 / 9.0] {
+                let size = cover_size(area, aspect);
+                assert!(size.x >= area.x - 0.01 && size.y >= area.y - 0.01);
+                assert!((size.x / size.y - aspect).abs() < 0.001);
+            }
+        }
+    }
 
     #[test]
     fn unclipped_shadow_is_retained() {

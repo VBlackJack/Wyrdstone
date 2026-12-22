@@ -135,6 +135,7 @@ pub fn run_app() {
         .init_resource::<platform::SafeAreaInsets>()
         .add_event::<platform::HapticEvent>()
         .init_resource::<scroll::UiScrollMemory>()
+        .init_resource::<title_ui::TitleArt>()
         .init_state::<AppState>();
     ui_style::install_box_shadow_cull_guard(&mut app);
 
@@ -172,6 +173,7 @@ pub fn run_app() {
             scroll::handle_ui_scroll,
             ui_style::tick_screen_fades,
             ui_style::animate_button_feedback,
+            ui_style::fit_cover_images,
             platform::handle_haptic_events,
         ),
     )
@@ -205,6 +207,7 @@ pub fn run_app() {
             city_ui::update_city_hover_tooltip,
             city_ui::sync_map_building_layout,
             city_ui::animate_fjord_harvest_orbs,
+            ui_style::compact_short_inspector,
         )
             .chain()
             .run_if(in_state(AppState::FjordCity)),

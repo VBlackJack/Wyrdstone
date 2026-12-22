@@ -31,7 +31,7 @@ use crate::runes_art::RuneTextures;
 use crate::scroll::UiScrollMemory;
 use crate::state::{ActiveModal, AppState, GameContext};
 use crate::theme::*;
-use crate::vfx_art::VfxTextures;
+use crate::vfx_art::{VfxTextures, BOARD_FRAME_SLICE_PX};
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 #[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
@@ -814,6 +814,12 @@ pub(super) fn spawn_board_static_sprites(
         Sprite {
             image: vfx.board_frame.clone(),
             custom_size: Some(Vec2::new(board_w, board_h)),
+            image_mode: SpriteImageMode::Sliced(TextureSlicer {
+                border: BorderRect::square(BOARD_FRAME_SLICE_PX),
+                center_scale_mode: SliceScaleMode::Stretch,
+                sides_scale_mode: SliceScaleMode::Stretch,
+                ..default()
+            }),
             ..default()
         },
         Transform::from_xyz(0.0, center_y, Z_BOARD_BG),

@@ -1945,7 +1945,7 @@ pub(super) fn spawn_patrons_modal(
                                 info.spawn((
                                     Text::new(i18n.t("patron.devotion.milestones")),
                                     TextFont {
-                                        font_size: FONT_SMALL - 1.0,
+                                        font_size: FONT_SMALL,
                                         ..default()
                                     },
                                     TextColor(COLOR_TEXT_MUTED),
@@ -1958,7 +1958,7 @@ pub(super) fn spawn_patrons_modal(
                                             &[("glory", req_glory.to_string())],
                                         )),
                                         TextFont {
-                                            font_size: FONT_SMALL - 1.0,
+                                            font_size: FONT_SMALL,
                                             ..default()
                                         },
                                         TextColor(if ctx.city.glory >= req_glory {
@@ -3135,7 +3135,7 @@ pub(super) fn spawn_login_calendar_modal(
                                             &[("count", "+1".to_string())],
                                         )),
                                         TextFont {
-                                            font_size: FONT_SMALL - 1.5,
+                                            font_size: FONT_SMALL,
                                             ..default()
                                         },
                                         TextColor(COLOR_ACCENT_TEAL_TEXT),

@@ -26,15 +26,17 @@ use crate::scroll::{
 use crate::state::{today_day_index, ActiveModal, AppState, GameContext};
 use crate::theme::*;
 use crate::ui_style::{
-    button_shadow, display_font, gold_glow_shadow, modal_shadow, sliced_panel_image, NoButtonScale,
+    button_shadow, display_font, gold_glow_shadow, modal_shadow, sliced_panel_image,
+    spawn_cover_image, NoButtonScale,
 };
 use crate::vfx_art::VfxTextures;
 use bevy::prelude::*;
 use bevy::ui::RelativeCursorPosition;
 use bevy::window::{PrimaryWindow, WindowResized};
 use wyrdstone_core::{
-    last_stand_cost, weekly_medal_name_key, LevelOutcome, Objective, LAST_STAND_EXTRA_MOVES,
-    LAST_STAND_EXTRA_SECS, MAX_DAILY_STREAK_CYCLE, SKALD_PASS_TIERS, SKALD_PASS_XP_PER_TIER,
+    last_stand_cost, weekly_medal_name_key, I18nCatalog, LevelOutcome, Objective,
+    ObjectiveProgress, LAST_STAND_EXTRA_MOVES, LAST_STAND_EXTRA_SECS, MAX_DAILY_STREAK_CYCLE,
+    SKALD_PASS_TIERS, SKALD_PASS_XP_PER_TIER,
 };
 
 #[derive(Component)]
@@ -55,6 +57,15 @@ pub struct ResultStarAnim {
 }
 
 /// Locale template and placeholder for the animated score line.
+/// Card widths, and the width of the button column beside the summary on a landscape phone.
+const RESULT_CARD_WIDTH_PX: f32 = 500.0;
+const RESULT_CARD_WIDE_WIDTH_PX: f32 = 800.0;
+const RESULT_ACTIONS_COLUMN_PX: f32 = 280.0;
+const PRIMARY_BUTTON_HEIGHT_PX: f32 = 56.0;
+/// Locale template and placeholder for the glory pill.
+const GLORY_TEMPLATE_KEY: &str = "city.panel.reward.glory";
+const GLORY_TEMPLATE_ARG: &str = "glory";
+
 const SCORE_TEMPLATE_KEY: &str = "result.score.line";
 const SCORE_TEMPLATE_ARG: &str = "score";
 /// Locale template and placeholder for the animated "+N" resource reward pills.
@@ -167,6 +178,41 @@ fn find_next_level_id(ctx: &GameContext) -> Option<String> {
     None
 }
 
+/// What was still missing when a level was lost, as one sentence.
+fn closest_miss_line(
+    i18n: &I18nCatalog,
+    objectives: &[ObjectiveProgress],
+    boss_hp: Option<u32>,
+) -> Option<String> {
+    let count = |key: &str, n: u32| i18n.t_fmt(key, &[("n", n.to_string())]);
+    let items: Vec<String> = match boss_hp {
+        Some(hp) => vec![count("result.defeat.left_boss", hp)],
+        None => objectives
+            .iter()
+            .filter(|p| !p.is_complete())
+            .map(|p| {
+                let left = p.target.saturating_sub(p.done);
+                match &p.objective {
+                    Objective::ClearIce { .. } => count("result.defeat.left_ice", left),
+                    Objective::CollectRune { rune, .. } => i18n.t_fmt(
+                        "result.defeat.left_rune",
+                        &[
+                            ("n", left.to_string()),
+                            ("rune", i18n.t(rune.i18n_key()).to_string()),
+                        ],
+                    ),
+                    Objective::ReachScore { .. } => count("result.defeat.left_score", left),
+                    Objective::DropRelics { .. } => count("result.defeat.left_relics", left),
+                }
+            })
+            .collect(),
+    };
+    if items.is_empty() {
+        return None;
+    }
+    Some(i18n.t_fmt("result.defeat.left", &[("items", items.join(", "))]))
+}
+
 /// Spawns the Victory / Defeat summary card.
 #[allow(clippy::too_many_arguments)]
 pub fn setup_result_ui(
@@ -246,16 +292,17 @@ fn spawn_result_ui(
     commands
         .spawn((
             ResultRoot,
-            ImageNode::new(fjord_art.fjord_map.clone()),
             Node {
                 width: Val::Percent(100.0),
                 height: Val::Percent(100.0),
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
+                overflow: Overflow::clip(),
                 ..default()
             },
         ))
         .with_children(|bg| {
+            spawn_cover_image(bg, fjord_art.fjord_map.clone(), fjord_art.fjord_map_aspect);
             bg.spawn((
                 Node {
                     width: Val::Percent(100.0),
@@ -297,7 +344,11 @@ fn spawn_result_ui(
                 root.spawn((
                     sliced_panel_image(vfx),
                     Node {
-                        width: Val::Px(500.0),
+                        width: Val::Px(if is_phone_landscape {
+                            RESULT_CARD_WIDE_WIDTH_PX
+                        } else {
+                            RESULT_CARD_WIDTH_PX
+                        }),
                         max_width: if is_mobile {
                             Val::Percent(96.0)
                         } else {
@@ -308,7 +359,13 @@ fn spawn_result_ui(
                         } else {
                             Val::Percent(92.0)
                         },
-                        flex_direction: FlexDirection::Column,
+                        flex_direction: if is_phone_landscape {
+                            FlexDirection::Row
+                        } else {
+                            FlexDirection::Column
+                        },
+                        column_gap: Val::Px(8.0),
+                        row_gap: Val::Px(8.0),
                         padding: UiRect::all(Val::Px(if is_phone_landscape {
                             8.0
                         } else if is_mobile {
@@ -322,10 +379,8 @@ fn spawn_result_ui(
                     card_shadow,
                 ))
                 .with_children(|shell| {
-                    // Build Victory ready badges up front so the top 2 urgent CTAs pin above the sticky footer.
+                    // The most urgent ready rewards sit under the buttons.
                     let mut pinned_ready_badges: Vec<(String, Color, Color, ResultAction)> =
-                        Vec::new();
-                    let mut overflow_ready_badges: Vec<(String, Color, Color, ResultAction)> =
                         Vec::new();
                     if is_victory {
                         let quest_ready = ctx
@@ -430,8 +485,7 @@ fn spawn_result_ui(
                             ));
                         }
                         let max_pinned = if is_phone_landscape { 1 } else { 2 };
-                        let split_at = ready_badges.len().min(max_pinned);
-                        overflow_ready_badges = ready_badges.split_off(split_at);
+                        ready_badges.truncate(max_pinned);
                         pinned_ready_badges = ready_badges;
                     }
                     shell
@@ -440,7 +494,7 @@ fn spawn_result_ui(
                             flex_grow: 1.0,
                             flex_shrink: 1.0,
                             min_height: Val::Px(0.0),
-                            width: Val::Percent(100.0),
+                            min_width: Val::Px(0.0),
                             column_gap: Val::Px(8.0),
                             ..default()
                         })
@@ -548,11 +602,6 @@ fn spawn_result_ui(
                                             |stars_row| {
                                                 for idx in 0..3u8 {
                                                     let earned = idx < ctx.last_stars;
-                                                    let tint = if earned {
-                                                        Color::WHITE
-                                                    } else {
-                                                        Color::srgba(0.28, 0.34, 0.44, 0.55)
-                                                    };
                                                     stars_row.spawn((
                                                         ResultStarAnim {
                                                             delay: 0.16 + idx as f32 * 0.24,
@@ -561,8 +610,11 @@ fn spawn_result_ui(
                                                             star_idx: idx,
                                                             sfx_played: no_anim,
                                                         },
-                                                        ImageNode::new(vfx.icon_star.clone())
-                                                            .with_color(tint),
+                                                        ImageNode::new(if earned {
+                                                            vfx.icon_star.clone()
+                                                        } else {
+                                                            vfx.icon_star_empty.clone()
+                                                        }),
                                                         Node {
                                                             width: Val::Px(star_px),
                                                             height: Val::Px(star_px),
@@ -872,23 +924,36 @@ fn spawn_result_ui(
                                                                     ..default()
                                                                 },
                                                             ));
-                                                            pill.spawn((
-                                                                Text::new(
-                                                                    i18n.t_fmt(
-                                                                        "city.panel.reward.glory",
-                                                                        &[(
-                                                                            "glory",
-                                                                            ctx.last_glory_reward
-                                                                                .to_string(),
-                                                                        )],
-                                                                    ),
-                                                                ),
+                                                            let shown = if no_anim {
+                                                                ctx.last_glory_reward
+                                                            } else {
+                                                                0
+                                                            };
+                                                            let mut glory_cmd = pill.spawn((
+                                                                Text::new(i18n.t_fmt(
+                                                                    GLORY_TEMPLATE_KEY,
+                                                                    &[(
+                                                                        GLORY_TEMPLATE_ARG,
+                                                                        shown.to_string(),
+                                                                    )],
+                                                                )),
                                                                 TextFont {
                                                                     font_size: FONT_BODY,
                                                                     ..default()
                                                                 },
                                                                 TextColor(COLOR_ACCENT_GOLD),
                                                             ));
+                                                            if !no_anim {
+                                                                glory_cmd.insert(RollUpNumber {
+                                                                    target: ctx.last_glory_reward,
+                                                                    template_key:
+                                                                        GLORY_TEMPLATE_KEY,
+                                                                    arg_name: GLORY_TEMPLATE_ARG,
+                                                                    elapsed: 0.0,
+                                                                    duration: 0.72,
+                                                                    done: false,
+                                                                });
+                                                            }
                                                         });
                                                 }
                                             },
@@ -1222,226 +1287,70 @@ fn spawn_result_ui(
                                                 });
                                             });
                                         }
-                                        // Any overflow ready badges beyond the top 2 pinned CTAs stay reachable in scroll body.
-                                        if !overflow_ready_badges.is_empty() {
-                                            card.spawn(Node {
-                                                flex_wrap: FlexWrap::Wrap,
-                                                justify_content: JustifyContent::Center,
-                                                column_gap: Val::Px(8.0),
-                                                row_gap: Val::Px(6.0),
-                                                margin: UiRect::top(Val::Px(2.0)),
-                                                ..default()
-                                            })
-                                            .with_children(|brow| {
-                                                for (lbl, border_col, text_col, act) in
-                                                    overflow_ready_badges
-                                                {
-                                                    brow.spawn((
-                                                        Button,
-                                                        act,
-                                                        BaseBorderColor(border_col),
-                                                        Node {
-                                                            min_height: Val::Px(
-                                                                MIN_TOUCH_TARGET_PX,
-                                                            ),
-                                                            padding: UiRect::axes(
-                                                                Val::Px(12.0),
-                                                                Val::Px(6.0),
-                                                            ),
-                                                            justify_content: JustifyContent::Center,
-                                                            align_items: AlignItems::Center,
-                                                            border: UiRect::all(Val::Px(1.5)),
-                                                            ..default()
-                                                        },
-                                                        BackgroundColor(COLOR_PANEL_CARD),
-                                                        BorderColor(border_col),
-                                                        BorderRadius::all(Val::Px(8.0)),
-                                                    ))
-                                                    .with_children(|pill| {
-                                                        pill.spawn((
-                                                            Text::new(lbl),
-                                                            TextFont {
-                                                                font_size: FONT_SMALL,
-                                                                ..default()
-                                                            },
-                                                            TextColor(text_col),
-                                                        ));
-                                                    });
-                                                }
-                                            });
-                                        }
                                     } else if let Some(session) = &ctx.active_session {
-                                        // Defeat progress summary so the player sees how close they were.
-                                        card.spawn((
-                                            Node {
-                                                flex_direction: FlexDirection::Column,
-                                                align_items: AlignItems::Center,
-                                                padding: UiRect::axes(Val::Px(14.0), Val::Px(10.0)),
-                                                row_gap: Val::Px(4.0),
-                                                border: UiRect::all(Val::Px(1.0)),
-                                                ..default()
-                                            },
-                                            BackgroundColor(COLOR_PANEL_CARD),
-                                            BorderColor(COLOR_PANEL_BORDER),
-                                            BorderRadius::all(Val::Px(8.0)),
-                                        ))
-                                        .with_children(
-                                            |prog_box| {
-                                                prog_box.spawn((
-                                                    Text::new(i18n.t("result.defeat.progress")),
-                                                    TextFont {
-                                                        font_size: FONT_SMALL,
+                                        if let Some(line) = closest_miss_line(
+                                            i18n,
+                                            &session.objectives,
+                                            session.boss.as_ref().map(|b| b.hp),
+                                        ) {
+                                            card.spawn((
+                                                Text::new(line),
+                                                TextFont {
+                                                    font_size: FONT_HEADING,
+                                                    ..default()
+                                                },
+                                                TextColor(COLOR_ACCENT_GOLD_HOVER),
+                                                TextLayout::new_with_justify(JustifyText::Center),
+                                                Node {
+                                                    max_width: Val::Percent(100.0),
+                                                    ..default()
+                                                },
+                                            ));
+                                        }
+                                        let aid_eligible = session.level.building_id
+                                            == wyrdstone_core::BOSS_RAID_BUILDING_ID
+                                            || ctx.data.level_by_id(&session.level.id).is_some();
+                                        if aid_eligible {
+                                            if let Some(aid_key) = ctx
+                                                .city
+                                                .valkyrie_aid_for_level(&session.level.id)
+                                                .desc_key()
+                                            {
+                                                card.spawn((
+                                                    Node {
+                                                        padding: UiRect::axes(
+                                                            Val::Px(12.0),
+                                                            Val::Px(7.0),
+                                                        ),
+                                                        border: UiRect::all(Val::Px(1.5)),
+                                                        width: Val::Percent(100.0),
+                                                        justify_content: JustifyContent::Center,
                                                         ..default()
                                                     },
-                                                    TextColor(COLOR_TEXT_MUTED),
-                                                ));
-                                                if let Some(boss) = &session.boss {
-                                                    let pct = ((boss.hp as f32
-                                                        / boss.def.max_hp.max(1) as f32)
-                                                        * 100.0)
-                                                        .round()
-                                                        as u32;
-                                                    prog_box.spawn((
-                                                        Text::new(
-                                                            i18n.t_fmt(
-                                                                "result.defeat.boss_hp",
-                                                                &[
-                                                                    (
-                                                                        "boss",
-                                                                        i18n.t(&boss.def.name_key)
-                                                                            .to_string(),
-                                                                    ),
-                                                                    ("hp", boss.hp.to_string()),
-                                                                    (
-                                                                        "max",
-                                                                        boss.def.max_hp.to_string(),
-                                                                    ),
-                                                                    ("pct", pct.to_string()),
-                                                                ],
-                                                            ),
-                                                        ),
+                                                    BackgroundColor(Color::srgba(
+                                                        0.18, 0.13, 0.07, 0.92,
+                                                    )),
+                                                    BorderColor(COLOR_ACCENT_GOLD),
+                                                    BorderRadius::all(Val::Px(8.0)),
+                                                ))
+                                                .with_children(|abox| {
+                                                    abox.spawn((
+                                                        Text::new(i18n.t_fmt(
+                                                            "result.valkyrie.ready",
+                                                            &[("aid", i18n.t(aid_key).to_string())],
+                                                        )),
                                                         TextFont {
-                                                            font_size: FONT_BODY,
+                                                            font_size: FONT_SMALL,
                                                             ..default()
                                                         },
-                                                        TextColor(COLOR_ACCENT_CRIMSON_TEXT),
+                                                        TextColor(COLOR_ACCENT_GOLD),
+                                                        TextLayout::new_with_justify(
+                                                            JustifyText::Center,
+                                                        ),
                                                     ));
-                                                } else {
-                                                    for prog in &session.objectives {
-                                                        let label = match &prog.objective {
-                                                            Objective::ClearIce { .. } => i18n
-                                                                .t_fmt(
-                                                                    "match3.objective.clear_ice",
-                                                                    &[
-                                                                        (
-                                                                            "done",
-                                                                            prog.done.to_string(),
-                                                                        ),
-                                                                        (
-                                                                            "target",
-                                                                            prog.target.to_string(),
-                                                                        ),
-                                                                    ],
-                                                                ),
-                                                            Objective::CollectRune {
-                                                                rune, ..
-                                                            } => i18n.t_fmt(
-                                                                "match3.objective.collect_rune",
-                                                                &[
-                                                                    (
-                                                                        "rune",
-                                                                        i18n.t(rune.i18n_key())
-                                                                            .to_string(),
-                                                                    ),
-                                                                    ("done", prog.done.to_string()),
-                                                                    (
-                                                                        "target",
-                                                                        prog.target.to_string(),
-                                                                    ),
-                                                                ],
-                                                            ),
-                                                            Objective::ReachScore { .. } => i18n
-                                                                .t_fmt(
-                                                                    "match3.objective.reach_score",
-                                                                    &[
-                                                                        (
-                                                                            "done",
-                                                                            prog.done.to_string(),
-                                                                        ),
-                                                                        (
-                                                                            "target",
-                                                                            prog.target.to_string(),
-                                                                        ),
-                                                                    ],
-                                                                ),
-                                                            Objective::DropRelics { .. } => i18n
-                                                                .t_fmt(
-                                                                    "match3.objective.drop_relics",
-                                                                    &[
-                                                                        (
-                                                                            "done",
-                                                                            prog.done.to_string(),
-                                                                        ),
-                                                                        (
-                                                                            "target",
-                                                                            prog.target.to_string(),
-                                                                        ),
-                                                                    ],
-                                                                ),
-                                                        };
-                                                        prog_box.spawn((
-                                                            Text::new(label),
-                                                            TextFont {
-                                                                font_size: FONT_SMALL,
-                                                                ..default()
-                                                            },
-                                                            TextColor(if prog.is_complete() {
-                                                                COLOR_ACCENT_GREEN_TEXT
-                                                            } else {
-                                                                COLOR_TEXT_PRIMARY
-                                                            }),
-                                                        ));
-                                                        let pct = (prog.done as f32
-                                                            / prog.target.max(1) as f32
-                                                            * 100.0)
-                                                            .clamp(0.0, 100.0);
-                                                        prog_box
-                                                            .spawn((
-                                                                Node {
-                                                                    width: Val::Px(220.0),
-                                                                    height: Val::Px(6.0),
-                                                                    margin: UiRect::bottom(
-                                                                        Val::Px(3.0),
-                                                                    ),
-                                                                    overflow: Overflow::clip(),
-                                                                    ..default()
-                                                                },
-                                                                BackgroundColor(Color::srgba(
-                                                                    0.08, 0.11, 0.18, 0.90,
-                                                                )),
-                                                                BorderRadius::all(Val::Px(3.0)),
-                                                            ))
-                                                            .with_children(|bar| {
-                                                                bar.spawn((
-                                                                    Node {
-                                                                        width: Val::Percent(pct),
-                                                                        height: Val::Percent(100.0),
-                                                                        ..default()
-                                                                    },
-                                                                    BackgroundColor(
-                                                                        if prog.is_complete() {
-                                                                            COLOR_ACCENT_GREEN
-                                                                        } else {
-                                                                            COLOR_ACCENT_TEAL
-                                                                        },
-                                                                    ),
-                                                                    BorderRadius::all(Val::Px(3.0)),
-                                                                ));
-                                                            });
-                                                    }
-                                                }
-                                            },
-                                        );
+                                                });
+                                            }
+                                        }
                                         if ctx.can_offer_last_stand() {
                                             let ls_cost = last_stand_cost();
                                             let can_afford_ls =
@@ -1506,7 +1415,7 @@ fn spawn_result_ui(
                                                             )],
                                                         )),
                                                         TextFont {
-                                                            font_size: FONT_SMALL - 1.0,
+                                                            font_size: FONT_SMALL,
                                                             ..default()
                                                         },
                                                         TextColor(COLOR_ACCENT_GREEN_TEXT),
@@ -1519,66 +1428,29 @@ fn spawn_result_ui(
                                                         ("mead", ls_cost.mead.to_string()),
                                                     ],
                                                 );
-                                                spawn_result_btn(
-                                                    ls_box,
-                                                    &btn_lbl,
-                                                    can_afford_ls
-                                                        .then_some(ResultAction::UseLastStand),
-                                                    if can_afford_ls {
-                                                        COLOR_ACCENT_GOLD
-                                                    } else {
-                                                        COLOR_BUTTON_DISABLED
+                                                ls_box.spawn(Node::default()).with_children(
+                                                    |row| {
+                                                        spawn_result_btn(
+                                                            row,
+                                                            ResultButton::new(
+                                                                btn_lbl,
+                                                                can_afford_ls.then_some(
+                                                                    ResultAction::UseLastStand,
+                                                                ),
+                                                                COLOR_ACCENT_GOLD,
+                                                                COLOR_TEXT_DARK,
+                                                            ),
+                                                            false,
+                                                        );
                                                     },
-                                                    if can_afford_ls {
-                                                        COLOR_TEXT_DARK
-                                                    } else {
-                                                        COLOR_TEXT_MUTED
-                                                    },
-                                                    can_afford_ls,
                                                 );
                                             });
                                         }
-                                        let aid_eligible = session.level.building_id
-                                            == wyrdstone_core::BOSS_RAID_BUILDING_ID
-                                            || ctx.data.level_by_id(&session.level.id).is_some();
-                                        if aid_eligible {
-                                            if let Some(aid_key) = ctx
-                                                .city
-                                                .valkyrie_aid_for_level(&session.level.id)
-                                                .desc_key()
-                                            {
-                                                card.spawn((
-                                                    Node {
-                                                        padding: UiRect::axes(
-                                                            Val::Px(12.0),
-                                                            Val::Px(7.0),
-                                                        ),
-                                                        border: UiRect::all(Val::Px(1.5)),
-                                                        ..default()
-                                                    },
-                                                    BackgroundColor(Color::srgba(
-                                                        0.18, 0.13, 0.07, 0.92,
-                                                    )),
-                                                    BorderColor(COLOR_ACCENT_GOLD),
-                                                    BorderRadius::all(Val::Px(8.0)),
-                                                ))
-                                                .with_children(|abox| {
-                                                    abox.spawn((
-                                                        Text::new(i18n.t_fmt(
-                                                            "result.valkyrie.ready",
-                                                            &[("aid", i18n.t(aid_key).to_string())],
-                                                        )),
-                                                        TextFont {
-                                                            font_size: FONT_SMALL,
-                                                            ..default()
-                                                        },
-                                                        TextColor(COLOR_ACCENT_GOLD),
-                                                    ));
-                                                });
-                                            }
-                                        }
                                         card.spawn((
                                             Node {
+                                                width: Val::Percent(100.0),
+                                                flex_direction: FlexDirection::Column,
+                                                flex_shrink: 0.0,
                                                 padding: UiRect::axes(Val::Px(12.0), Val::Px(6.0)),
                                                 border: UiRect::all(Val::Px(1.0)),
                                                 ..default()
@@ -1596,6 +1468,9 @@ fn spawn_result_ui(
                                                         ..default()
                                                     },
                                                     TextColor(COLOR_ACCENT_TEAL_TEXT),
+                                                    TextLayout::new_with_justify(
+                                                        JustifyText::Center,
+                                                    ),
                                                 ));
                                             },
                                         );
@@ -1607,6 +1482,83 @@ fn spawn_result_ui(
                             spawn_scrollbar_track(scroll_row, ScrollPanelKind::Modal);
                         });
 
+                    let energy_cost = ctx.data.balance.energy_cost_per_level;
+                    let has_energy = ctx.city.energy >= energy_cost;
+                    let max_energy = ctx.city.max_energy(&ctx.data.balance);
+                    let next_level_id = if is_victory {
+                        find_next_level_id(ctx)
+                    } else {
+                        None
+                    };
+                    let can_drink_mead =
+                        !has_energy && ctx.city.resources.mead >= ctx.data.balance.mead_refill_cost;
+                    let is_trial = ctx
+                        .active_level_id
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with("trial_"));
+                    let replay_free = is_daily || is_trial;
+                    let replay_ok = can_replay && (replay_free || has_energy);
+
+                    let next_button = next_level_id.map(|next_id| {
+                        let label = if is_trial {
+                            i18n.t("result.button.next_trial").to_string()
+                        } else {
+                            i18n.t_fmt(
+                                "result.button.next_level",
+                                &[("cost", energy_cost.to_string())],
+                            )
+                        };
+                        ResultButton::new(
+                            label,
+                            (is_trial || has_energy).then_some(ResultAction::NextLevel(next_id)),
+                            COLOR_ACCENT_GREEN,
+                            COLOR_TEXT_ON_ACCENT,
+                        )
+                    });
+                    let replay_button = can_replay.then(|| {
+                        let (free_key, cost_key) = if is_victory {
+                            ("result.button.replay", "result.button.replay_cost")
+                        } else {
+                            ("result.button.try_again", "result.button.try_again_cost")
+                        };
+                        let label = if replay_free {
+                            i18n.t(free_key).to_string()
+                        } else {
+                            i18n.t_fmt(cost_key, &[("cost", energy_cost.to_string())])
+                        };
+                        ResultButton::new(
+                            label,
+                            replay_ok.then_some(ResultAction::Replay),
+                            COLOR_ACCENT_TEAL,
+                            COLOR_TEXT_ON_ACCENT,
+                        )
+                    });
+                    let fjord_button = ResultButton::new(
+                        i18n.t("result.button.fjord").to_string(),
+                        Some(ResultAction::ReturnToFjord),
+                        COLOR_ACCENT_GOLD,
+                        COLOR_TEXT_DARK,
+                    );
+
+                    // The next step leads: next level on a win, another try on a defeat.
+                    let mut secondary = Vec::new();
+                    let (preferred, other) = if is_victory {
+                        (next_button, replay_button)
+                    } else {
+                        (replay_button, next_button)
+                    };
+                    let primary = match preferred {
+                        Some(button) if button.action.is_some() => {
+                            secondary.push(fjord_button);
+                            button
+                        }
+                        unavailable => {
+                            secondary.extend(unavailable);
+                            fjord_button
+                        }
+                    };
+                    secondary.extend(other);
+
                     shell
                         .spawn((
                             ScrollMoreHint {
@@ -1614,6 +1566,21 @@ fn spawn_result_ui(
                             },
                             Node {
                                 display: Display::None,
+                                position_type: if is_phone_landscape {
+                                    PositionType::Absolute
+                                } else {
+                                    PositionType::Relative
+                                },
+                                bottom: if is_phone_landscape {
+                                    Val::Px(2.0)
+                                } else {
+                                    Val::Auto
+                                },
+                                left: if is_phone_landscape {
+                                    Val::Px(12.0)
+                                } else {
+                                    Val::Auto
+                                },
                                 flex_shrink: 0.0,
                                 justify_content: JustifyContent::Center,
                                 padding: UiRect::top(Val::Px(4.0)),
@@ -1631,141 +1598,108 @@ fn spawn_result_ui(
                             ));
                         });
 
-                    if !pinned_ready_badges.is_empty() {
-                        shell
-                            .spawn(Node {
-                                flex_shrink: 0.0,
-                                width: Val::Percent(100.0),
-                                flex_wrap: FlexWrap::Wrap,
-                                justify_content: JustifyContent::Center,
-                                column_gap: Val::Px(8.0),
-                                row_gap: Val::Px(6.0),
-                                padding: UiRect::top(Val::Px(6.0)),
-                                ..default()
-                            })
-                            .with_children(|brow| {
-                                for (lbl, border_col, text_col, act) in pinned_ready_badges {
-                                    brow.spawn((
-                                        Button,
-                                        act,
-                                        BaseBorderColor(border_col),
-                                        Node {
-                                            min_height: Val::Px(MIN_TOUCH_TARGET_PX),
-                                            padding: UiRect::axes(Val::Px(12.0), Val::Px(6.0)),
-                                            justify_content: JustifyContent::Center,
-                                            align_items: AlignItems::Center,
-                                            border: UiRect::all(Val::Px(1.5)),
-                                            ..default()
-                                        },
-                                        BackgroundColor(COLOR_PANEL_CARD),
-                                        BorderColor(border_col),
-                                        BorderRadius::all(Val::Px(8.0)),
-                                    ))
-                                    .with_children(|pill| {
-                                        pill.spawn((
-                                            Text::new(lbl),
-                                            TextFont {
-                                                font_size: FONT_SMALL,
-                                                ..default()
-                                            },
-                                            TextColor(text_col),
-                                        ));
-                                    });
-                                }
-                            });
-                    }
-
-                    let energy_cost = ctx.data.balance.energy_cost_per_level;
-                    let has_energy = ctx.city.energy >= energy_cost;
-                    let max_energy = ctx.city.max_energy(&ctx.data.balance);
-                    let next_level_id = if is_victory {
-                        find_next_level_id(ctx)
-                    } else {
-                        None
-                    };
-                    let can_drink_mead =
-                        !has_energy && ctx.city.resources.mead >= ctx.data.balance.mead_refill_cost;
-                    let is_trial = ctx
-                        .active_level_id
-                        .as_deref()
-                        .is_some_and(|id| id.starts_with("trial_"));
-                    let primary_is_next = is_victory && next_level_id.is_some();
-                    let replay_free = is_daily || is_trial;
-                    let replay_ok = can_replay && (replay_free || has_energy);
-                    let primary_is_replay = !is_victory && replay_ok;
-                    let primary_is_fjord = !primary_is_next && !primary_is_replay;
-
                     shell
                         .spawn((
                             Node {
                                 flex_shrink: 0.0,
-                                width: Val::Percent(100.0),
+                                width: if is_phone_landscape {
+                                    Val::Px(RESULT_ACTIONS_COLUMN_PX)
+                                } else {
+                                    Val::Percent(100.0)
+                                },
                                 flex_direction: FlexDirection::Column,
-                                align_items: AlignItems::Center,
-                                row_gap: Val::Px(if is_phone_landscape { 4.0 } else { 8.0 }),
-                                padding: UiRect::top(Val::Px(if is_phone_landscape {
-                                    6.0
+                                justify_content: JustifyContent::Center,
+                                row_gap: Val::Px(8.0),
+                                padding: if is_phone_landscape {
+                                    UiRect::left(Val::Px(8.0))
                                 } else {
-                                    10.0
-                                })),
-                                margin: UiRect::top(Val::Px(if is_phone_landscape {
-                                    3.0
+                                    UiRect::top(Val::Px(8.0))
+                                },
+                                border: if is_phone_landscape {
+                                    UiRect::left(Val::Px(1.0))
                                 } else {
-                                    6.0
-                                })),
-                                border: UiRect::top(Val::Px(1.0)),
+                                    UiRect::top(Val::Px(1.0))
+                                },
                                 ..default()
                             },
                             BorderColor(Color::srgba(0.93, 0.74, 0.29, 0.35)),
                         ))
                         .with_children(|footer| {
+                            footer.spawn((
+                                Text::new(i18n.t_fmt(
+                                    "city.header.energy_full",
+                                    &[
+                                        ("cur", ctx.city.energy.to_string()),
+                                        ("max", max_energy.to_string()),
+                                    ],
+                                )),
+                                TextFont {
+                                    font_size: FONT_SMALL,
+                                    ..default()
+                                },
+                                TextColor(if has_energy {
+                                    COLOR_ACCENT_TEAL_TEXT
+                                } else {
+                                    COLOR_ACCENT_CRIMSON_TEXT
+                                }),
+                                Node {
+                                    align_self: AlignSelf::Center,
+                                    ..default()
+                                },
+                            ));
+                            spawn_result_btn(footer, primary, true);
+                            if can_drink_mead {
+                                secondary.push(ResultButton::new(
+                                    i18n.t_fmt(
+                                        "city.button.drink_mead",
+                                        &[
+                                            (
+                                                "energy",
+                                                ctx.data.balance.mead_refill_energy.to_string(),
+                                            ),
+                                            ("cost", ctx.data.balance.mead_refill_cost.to_string()),
+                                        ],
+                                    ),
+                                    Some(ResultAction::DrinkMead),
+                                    COLOR_ACCENT_GOLD,
+                                    COLOR_TEXT_DARK,
+                                ));
+                            }
                             footer
                                 .spawn(Node {
-                                    column_gap: Val::Px(10.0),
-                                    row_gap: Val::Px(6.0),
-                                    flex_wrap: FlexWrap::Wrap,
-                                    justify_content: JustifyContent::Center,
-                                    align_items: AlignItems::Center,
+                                    column_gap: Val::Px(8.0),
+                                    row_gap: Val::Px(8.0),
+                                    flex_direction: if is_phone_landscape {
+                                        FlexDirection::Column
+                                    } else {
+                                        FlexDirection::Row
+                                    },
                                     ..default()
                                 })
-                                .with_children(|erow| {
-                                    erow.spawn((
-                                        Text::new(i18n.t_fmt(
-                                            "city.header.energy_full",
-                                            &[
-                                                ("cur", ctx.city.energy.to_string()),
-                                                ("max", max_energy.to_string()),
-                                            ],
-                                        )),
-                                        TextFont {
-                                            font_size: FONT_SMALL,
-                                            ..default()
-                                        },
-                                        TextColor(if has_energy {
-                                            COLOR_ACCENT_TEAL_TEXT
-                                        } else {
-                                            COLOR_ACCENT_CRIMSON_TEXT
-                                        }),
-                                    ));
-                                    if can_drink_mead {
-                                        let mead_lbl = i18n.t_fmt(
-                                            "city.button.drink_mead",
-                                            &[
-                                                (
-                                                    "energy",
-                                                    ctx.data.balance.mead_refill_energy.to_string(),
-                                                ),
-                                                (
-                                                    "cost",
-                                                    ctx.data.balance.mead_refill_cost.to_string(),
-                                                ),
-                                            ],
-                                        );
-                                        erow.spawn((
+                                .with_children(|row| {
+                                    for button in secondary {
+                                        spawn_result_btn(row, button, false);
+                                    }
+                                });
+                            if pinned_ready_badges.is_empty() {
+                                return;
+                            }
+                            footer
+                                .spawn(Node {
+                                    flex_wrap: FlexWrap::Wrap,
+                                    justify_content: JustifyContent::Center,
+                                    column_gap: Val::Px(8.0),
+                                    row_gap: Val::Px(6.0),
+                                    ..default()
+                                })
+                                .with_children(|brow| {
+                                    for (lbl, border_col, text_col, act) in pinned_ready_badges {
+                                        brow.spawn((
                                             Button,
-                                            ResultAction::DrinkMead,
-                                            BaseBorderColor(COLOR_ACCENT_GOLD),
+                                            act,
+                                            BaseBorderColor(border_col),
                                             Node {
+                                                flex_grow: 1.0,
                                                 min_height: Val::Px(MIN_TOUCH_TARGET_PX),
                                                 padding: UiRect::axes(Val::Px(12.0), Val::Px(6.0)),
                                                 justify_content: JustifyContent::Center,
@@ -1773,93 +1707,21 @@ fn spawn_result_ui(
                                                 border: UiRect::all(Val::Px(1.5)),
                                                 ..default()
                                             },
-                                            BackgroundColor(Color::srgb(0.56, 0.36, 0.14)),
-                                            BorderColor(COLOR_ACCENT_GOLD),
+                                            BackgroundColor(COLOR_PANEL_CARD),
+                                            BorderColor(border_col),
                                             BorderRadius::all(Val::Px(8.0)),
                                         ))
                                         .with_children(
-                                            |btn| {
-                                                btn.spawn((
-                                                    Text::new(mead_lbl),
+                                            |pill| {
+                                                pill.spawn((
+                                                    Text::new(lbl),
                                                     TextFont {
                                                         font_size: FONT_SMALL,
                                                         ..default()
                                                     },
-                                                    TextColor(COLOR_TEXT_PRIMARY),
+                                                    TextColor(text_col),
                                                 ));
                                             },
-                                        );
-                                    }
-                                });
-
-                            footer
-                                .spawn(Node {
-                                    column_gap: Val::Px(12.0),
-                                    row_gap: Val::Px(8.0),
-                                    flex_wrap: FlexWrap::Wrap,
-                                    justify_content: JustifyContent::Center,
-                                    ..default()
-                                })
-                                .with_children(|row| {
-                                    if let Some(next_id) = next_level_id {
-                                        let next_ok = is_trial || has_energy;
-                                        let next_lbl = if is_trial {
-                                            i18n.t("result.button.next_trial").to_string()
-                                        } else {
-                                            i18n.t_fmt(
-                                                "result.button.next_level",
-                                                &[("cost", energy_cost.to_string())],
-                                            )
-                                        };
-                                        spawn_result_btn(
-                                            row,
-                                            &next_lbl,
-                                            next_ok.then_some(ResultAction::NextLevel(next_id)),
-                                            if next_ok {
-                                                COLOR_ACCENT_GREEN
-                                            } else {
-                                                COLOR_BUTTON_DISABLED
-                                            },
-                                            if next_ok {
-                                                COLOR_TEXT_ON_ACCENT
-                                            } else {
-                                                COLOR_TEXT_MUTED
-                                            },
-                                            primary_is_next && next_ok,
-                                        );
-                                    }
-                                    spawn_result_btn(
-                                        row,
-                                        i18n.t("result.button.fjord"),
-                                        Some(ResultAction::ReturnToFjord),
-                                        COLOR_ACCENT_GOLD,
-                                        COLOR_TEXT_DARK,
-                                        primary_is_fjord,
-                                    );
-                                    if can_replay {
-                                        let replay_lbl = if replay_free {
-                                            i18n.t("result.button.replay").to_string()
-                                        } else {
-                                            i18n.t_fmt(
-                                                "result.button.replay_cost",
-                                                &[("cost", energy_cost.to_string())],
-                                            )
-                                        };
-                                        spawn_result_btn(
-                                            row,
-                                            &replay_lbl,
-                                            replay_ok.then_some(ResultAction::Replay),
-                                            if replay_ok {
-                                                COLOR_ACCENT_TEAL
-                                            } else {
-                                                COLOR_BUTTON_DISABLED
-                                            },
-                                            if replay_ok {
-                                                COLOR_TEXT_ON_ACCENT
-                                            } else {
-                                                COLOR_TEXT_MUTED
-                                            },
-                                            primary_is_replay,
                                         );
                                     }
                                 });
@@ -1869,14 +1731,31 @@ fn spawn_result_ui(
         });
 }
 
-fn spawn_result_btn(
-    parent: &mut ChildBuilder,
-    label: &str,
+/// A footer button. Without an action it is drawn disabled.
+struct ResultButton {
+    label: String,
     action: Option<ResultAction>,
     bg: Color,
-    text_color: Color,
-    is_primary: bool,
-) {
+    text: Color,
+}
+
+impl ResultButton {
+    fn new(label: String, action: Option<ResultAction>, bg: Color, text: Color) -> Self {
+        let (bg, text) = if action.is_some() {
+            (bg, text)
+        } else {
+            (COLOR_BUTTON_DISABLED, COLOR_TEXT_MUTED)
+        };
+        Self {
+            label,
+            action,
+            bg,
+            text,
+        }
+    }
+}
+
+fn spawn_result_btn(parent: &mut ChildBuilder, button: ResultButton, is_primary: bool) {
     let base_border = if is_primary {
         COLOR_ACCENT_GOLD_HOVER
     } else {
@@ -1886,31 +1765,38 @@ fn spawn_result_btn(
         Button,
         BaseBorderColor(base_border),
         Node {
-            min_height: Val::Px(MIN_TOUCH_TARGET_PX),
-            padding: UiRect::axes(Val::Px(20.0), Val::Px(12.0)),
+            flex_grow: if is_primary { 0.0 } else { 1.0 },
+            flex_basis: if is_primary { Val::Auto } else { Val::Px(0.0) },
+            min_height: Val::Px(if is_primary {
+                PRIMARY_BUTTON_HEIGHT_PX
+            } else {
+                MIN_TOUCH_TARGET_PX
+            }),
+            padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
             border: UiRect::all(Val::Px(2.0)),
             justify_content: JustifyContent::Center,
             align_items: AlignItems::Center,
             ..default()
         },
-        BackgroundColor(bg),
+        BackgroundColor(button.bg),
         BorderColor(base_border),
         BorderRadius::all(Val::Px(8.0)),
         button_shadow(),
     ));
-    if let Some(act) = action {
+    if let Some(act) = button.action {
         cmd.insert(act);
     } else {
         cmd.insert(NoButtonScale);
     }
     cmd.with_children(|btn| {
         btn.spawn((
-            Text::new(label),
+            Text::new(button.label),
             TextFont {
-                font_size: FONT_BODY,
+                font_size: if is_primary { FONT_HEADING } else { FONT_SMALL },
                 ..default()
             },
-            TextColor(text_color),
+            TextColor(button.text),
+            TextLayout::new_with_justify(JustifyText::Center),
         ));
     });
 }
@@ -2300,7 +2186,29 @@ pub fn handle_result_buttons(
 
 #[cfg(test)]
 mod tests {
-    use super::star_threshold_hint_args;
+    use super::{closest_miss_line, star_threshold_hint_args};
+    use wyrdstone_core::{GameDataBundle, Language, Objective, ObjectiveProgress};
+
+    #[test]
+    fn closest_miss_line_names_only_what_was_left() {
+        let i18n = GameDataBundle::load_bundled(Language::En)
+            .expect("bundled data")
+            .i18n;
+        let objective = |done| ObjectiveProgress {
+            objective: Objective::ClearIce { target: 8 },
+            done,
+            target: 8,
+        };
+        assert_eq!(
+            closest_miss_line(&i18n, &[objective(6)], None).as_deref(),
+            Some("So close: 2 ice left")
+        );
+        assert_eq!(closest_miss_line(&i18n, &[objective(8)], None), None);
+        assert_eq!(
+            closest_miss_line(&i18n, &[objective(6)], Some(40)).as_deref(),
+            Some("So close: 40 boss HP left")
+        );
+    }
 
     #[test]
     fn star_threshold_hint_computes_exact_extra_moves_and_skips_perfect() {
