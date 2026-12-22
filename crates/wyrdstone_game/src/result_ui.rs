@@ -88,6 +88,7 @@ pub struct RollUpNumber {
 #[derive(Component, Clone)]
 pub enum ResultAction {
     ReturnToFjord,
+    ReturnToVoyage,
     NextLevel(String),
     Replay,
     UseLastStand,
@@ -124,6 +125,9 @@ pub(crate) fn star_threshold_hint_args(
 
 fn find_next_level_id(ctx: &GameContext) -> Option<String> {
     let cur_id = ctx.active_level_id.as_deref()?;
+    if ctx.voyage_result_realm().is_some() {
+        return ctx.voyage_following_stage();
+    }
     if cur_id.starts_with("trial_") {
         let cur_idx = ctx.data.trials.iter().position(|t| t.id == cur_id)?;
         return ctx
@@ -502,6 +506,9 @@ fn spawn_result_ui(
                             24.0
                         })),
                         overflow: Overflow::clip(),
+                        // Bevy clips at the content box by default, which cut the last row of
+                        // buttons when layout rounding pushed it past that edge.
+                        overflow_clip_margin: OverflowClipMargin::padding_box(),
                         ..default()
                     },
                     card_shadow,
@@ -632,518 +639,585 @@ fn spawn_result_ui(
                         }
                         pinned_ready_badges = ready_badges;
                     }
+                    // The hint sits under the part that scrolls, also when the actions are beside it.
                     shell
                         .spawn(Node {
-                            flex_direction: FlexDirection::Row,
+                            flex_direction: FlexDirection::Column,
                             flex_grow: 1.0,
                             flex_shrink: 1.0,
                             min_height: Val::Px(0.0),
                             min_width: Val::Px(0.0),
-                            column_gap: Val::Px(8.0),
+                            row_gap: Val::Px(if is_phone_landscape { 2.0 } else { 8.0 }),
                             ..default()
                         })
-                        .with_children(|scroll_row| {
-                            scroll_row
-                                .spawn((
-                                    ScrollablePanel {
-                                        kind: ScrollPanelKind::Modal,
-                                    },
-                                    RelativeCursorPosition::default(),
-                                    ScrollPosition {
-                                        offset_y: scroll_offset_y,
-                                        ..default()
-                                    },
-                                    Node {
-                                        flex_direction: FlexDirection::Column,
-                                        align_items: AlignItems::Center,
-                                        flex_grow: 1.0,
-                                        flex_shrink: 1.0,
-                                        min_height: Val::Px(0.0),
-                                        overflow: Overflow::scroll_y(),
-                                        row_gap: Val::Px(if is_phone_landscape {
-                                            4.0
-                                        } else if is_mobile {
-                                            8.0
-                                        } else {
-                                            12.0
-                                        }),
-                                        padding: UiRect::right(Val::Px(4.0)),
-                                        ..default()
-                                    },
-                                ))
-                                .with_children(|card| {
-                                    card.spawn((
-                                        Text::new(title),
-                                        display_font(
-                                            fjord_art,
-                                            if is_mobile {
-                                                FONT_TITLE_MD + 2.0
-                                            } else {
-                                                FONT_TITLE_MD + 10.0
+                        .with_children(|column| {
+                            column
+                                .spawn(Node {
+                                    flex_direction: FlexDirection::Row,
+                                    flex_grow: 1.0,
+                                    flex_shrink: 1.0,
+                                    min_height: Val::Px(0.0),
+                                    min_width: Val::Px(0.0),
+                                    column_gap: Val::Px(8.0),
+                                    ..default()
+                                })
+                                .with_children(|scroll_row| {
+                                    scroll_row
+                                        .spawn((
+                                            ScrollablePanel {
+                                                kind: ScrollPanelKind::Modal,
                                             },
-                                        ),
-                                        TextColor(accent),
-                                        TextLayout::new_with_justify(JustifyText::Center),
-                                    ));
-
-                                    card.spawn((
-                                        Text::new(subtitle),
-                                        TextFont {
-                                            font_size: FONT_BODY,
-                                            ..default()
-                                        },
-                                        TextColor(COLOR_TEXT_PRIMARY),
-                                        TextLayout::new_with_justify(JustifyText::Center),
-                                    ));
-
-                                    let initial_score = if is_victory && !no_anim {
-                                        0
-                                    } else {
-                                        ctx.last_score
-                                    };
-                                    let mut score_cmd = card.spawn((
-                                        Text::new(i18n.t_fmt(
-                                            SCORE_TEMPLATE_KEY,
-                                            &[(SCORE_TEMPLATE_ARG, initial_score.to_string())],
-                                        )),
-                                        TextFont {
-                                            font_size: FONT_HEADING,
-                                            ..default()
-                                        },
-                                        TextColor(COLOR_TEXT_PRIMARY),
-                                    ));
-                                    if is_victory && !no_anim && ctx.last_score > 0 {
-                                        score_cmd.insert(RollUpNumber {
-                                            target: ctx.last_score,
-                                            template_key: SCORE_TEMPLATE_KEY,
-                                            arg_name: SCORE_TEMPLATE_ARG,
-                                            elapsed: 0.0,
-                                            duration: 0.85,
-                                            done: false,
-                                        });
-                                    }
-
-                                    if is_victory {
-                                        // Animated 3-star mastery showcase.
-                                        let star_px = if is_phone_landscape {
-                                            36.0
-                                        } else if is_mobile {
-                                            42.0
-                                        } else {
-                                            46.0
-                                        };
-                                        card.spawn(Node {
-                                            column_gap: Val::Px(if is_mobile {
-                                                10.0
-                                            } else {
-                                                14.0
-                                            }),
-                                            align_items: AlignItems::Center,
-                                            margin: UiRect::vertical(Val::Px(4.0)),
-                                            ..default()
-                                        })
-                                        .with_children(
-                                            |stars_row| {
-                                                for idx in 0..3u8 {
-                                                    let earned = idx < ctx.last_stars;
-                                                    stars_row.spawn((
-                                                        ResultStarAnim {
-                                                            delay: 0.16 + idx as f32 * 0.24,
-                                                            elapsed: 0.0,
-                                                            earned,
-                                                            star_idx: idx,
-                                                            sfx_played: no_anim,
-                                                        },
-                                                        ImageNode::new(if earned {
-                                                            vfx.icon_star.clone()
-                                                        } else {
-                                                            vfx.icon_star_empty.clone()
-                                                        }),
-                                                        Node {
-                                                            width: Val::Px(star_px),
-                                                            height: Val::Px(star_px),
-                                                            ..default()
-                                                        },
-                                                        Transform::from_scale(if !earned {
-                                                            Vec3::splat(0.88)
-                                                        } else if no_anim {
-                                                            Vec3::ONE
-                                                        } else {
-                                                            Vec3::splat(0.01)
-                                                        }),
-                                                    ));
-                                                }
+                                            RelativeCursorPosition::default(),
+                                            ScrollPosition {
+                                                offset_y: scroll_offset_y,
+                                                ..default()
                                             },
-                                        );
-                                        if let Some(medal) = ctx.last_blitz_medal {
+                                            Node {
+                                                flex_direction: FlexDirection::Column,
+                                                align_items: AlignItems::Center,
+                                                flex_grow: 1.0,
+                                                flex_shrink: 1.0,
+                                                min_height: Val::Px(0.0),
+                                                overflow: Overflow::scroll_y(),
+                                                row_gap: Val::Px(if is_phone_landscape {
+                                                    4.0
+                                                } else if is_mobile {
+                                                    8.0
+                                                } else {
+                                                    12.0
+                                                }),
+                                                padding: UiRect::right(Val::Px(4.0)),
+                                                ..default()
+                                            },
+                                        ))
+                                        .with_children(|card| {
                                             card.spawn((
+                                                Text::new(title),
+                                                display_font(
+                                                    fjord_art,
+                                                    if is_mobile {
+                                                        FONT_TITLE_MD + 2.0
+                                                    } else {
+                                                        FONT_TITLE_MD + 10.0
+                                                    },
+                                                ),
+                                                TextColor(accent),
+                                                TextLayout::new_with_justify(JustifyText::Center),
+                                            ));
+
+                                            card.spawn((
+                                                Text::new(subtitle),
+                                                TextFont {
+                                                    font_size: FONT_BODY,
+                                                    ..default()
+                                                },
+                                                TextColor(COLOR_TEXT_PRIMARY),
+                                                TextLayout::new_with_justify(JustifyText::Center),
+                                            ));
+
+                                            let initial_score = if is_victory && !no_anim {
+                                                0
+                                            } else {
+                                                ctx.last_score
+                                            };
+                                            let mut score_cmd = card.spawn((
                                                 Text::new(i18n.t_fmt(
-                                                    "result.blitz.medal",
+                                                    SCORE_TEMPLATE_KEY,
                                                     &[(
-                                                        "medal",
-                                                        i18n.t(medal.name_key()).to_string(),
+                                                        SCORE_TEMPLATE_ARG,
+                                                        initial_score.to_string(),
                                                     )],
                                                 )),
                                                 TextFont {
-                                                    font_size: FONT_BODY,
+                                                    font_size: FONT_HEADING,
                                                     ..default()
                                                 },
-                                                TextColor(COLOR_ACCENT_GOLD),
+                                                TextColor(COLOR_TEXT_PRIMARY),
                                             ));
-                                            if ctx.last_blitz_new_best {
-                                                card.spawn((
-                                                    Text::new(i18n.t("result.blitz.new_best")),
-                                                    TextFont {
-                                                        font_size: FONT_SMALL,
-                                                        ..default()
-                                                    },
-                                                    TextColor(COLOR_ACCENT_GREEN_TEXT),
-                                                ));
+                                            if is_victory && !no_anim && ctx.last_score > 0 {
+                                                score_cmd.insert(RollUpNumber {
+                                                    target: ctx.last_score,
+                                                    template_key: SCORE_TEMPLATE_KEY,
+                                                    arg_name: SCORE_TEMPLATE_ARG,
+                                                    elapsed: 0.0,
+                                                    duration: 0.85,
+                                                    done: false,
+                                                });
                                             }
-                                        } else if let Some(medal) = ctx.last_weekly_medal {
-                                            card.spawn((
-                                                Text::new(
-                                                    i18n.t_fmt(
-                                                        "result.weekly.medal",
-                                                        &[(
-                                                            "medal",
-                                                            i18n.t(weekly_medal_name_key(medal))
-                                                                .to_string(),
-                                                        )],
-                                                    ),
-                                                ),
-                                                TextFont {
-                                                    font_size: FONT_BODY,
-                                                    ..default()
-                                                },
-                                                TextColor(COLOR_ACCENT_GOLD),
-                                            ));
-                                            if ctx.last_weekly_new_best {
-                                                card.spawn((
-                                                    Text::new(i18n.t("result.weekly.new_best")),
-                                                    TextFont {
-                                                        font_size: FONT_SMALL,
-                                                        ..default()
-                                                    },
-                                                    TextColor(COLOR_ACCENT_GREEN_TEXT),
-                                                ));
-                                            }
-                                        } else if let Some(hit_par) = ctx.last_trial_par {
-                                            let badge_key = if hit_par {
-                                                "result.trial.par_achieved"
-                                            } else {
-                                                "result.trial.par_missed"
-                                            };
-                                            card.spawn((
-                                                Text::new(i18n.t(badge_key)),
-                                                TextFont {
-                                                    font_size: FONT_BODY,
-                                                    ..default()
-                                                },
-                                                TextColor(if hit_par {
-                                                    COLOR_ACCENT_GOLD
+
+                                            if is_victory {
+                                                // Animated 3-star mastery showcase.
+                                                let star_px = if is_phone_landscape {
+                                                    36.0
+                                                } else if is_mobile {
+                                                    42.0
                                                 } else {
-                                                    COLOR_ACCENT_TEAL_TEXT
-                                                }),
-                                            ));
-                                        } else if let Some((reached, total)) =
-                                            ctx.last_gauntlet_stages
-                                        {
-                                            card.spawn((
-                                                Text::new(i18n.t_fmt(
-                                                    "result.gauntlet.cleared",
-                                                    &[
-                                                        ("cur", reached.to_string()),
-                                                        ("total", total.to_string()),
-                                                    ],
-                                                )),
-                                                TextFont {
-                                                    font_size: FONT_BODY,
+                                                    46.0
+                                                };
+                                                card.spawn(Node {
+                                                    column_gap: Val::Px(if is_mobile {
+                                                        10.0
+                                                    } else {
+                                                        14.0
+                                                    }),
+                                                    align_items: AlignItems::Center,
+                                                    margin: UiRect::vertical(Val::Px(4.0)),
                                                     ..default()
-                                                },
-                                                TextColor(COLOR_ACCENT_GOLD),
-                                            ));
-                                        } else if let Some(session) = &ctx.active_session {
-                                            if ctx.last_stars >= 3 {
-                                                card.spawn((
-                                                    Text::new(i18n.t("result.stars.perfect")),
-                                                    TextFont {
-                                                        font_size: FONT_SMALL,
-                                                        ..default()
-                                                    },
-                                                    TextColor(COLOR_ACCENT_GOLD),
-                                                ));
-                                            } else if let Some((need, next)) =
-                                                star_threshold_hint_args(
-                                                    ctx.last_stars,
-                                                    session.moves_left,
-                                                    session.initial_moves,
-                                                    ctx.data.balance.session.two_star_moves_ratio,
-                                                    ctx.data.balance.session.three_star_moves_ratio,
-                                                )
-                                            {
-                                                card.spawn((
-                                                    Text::new(i18n.t_fmt(
-                                                        "result.stars.next_hint",
-                                                        &[
-                                                            (
-                                                                "moves",
-                                                                session.moves_left.to_string(),
-                                                            ),
-                                                            ("need", need.to_string()),
-                                                            ("next", next.to_string()),
-                                                        ],
-                                                    )),
-                                                    TextFont {
-                                                        font_size: FONT_SMALL,
-                                                        ..default()
-                                                    },
-                                                    TextColor(COLOR_TEXT_MUTED),
-                                                ));
-                                            }
-                                        }
-                                        if ctx.city.stats.win_streak >= 1 {
-                                            let flame = ctx.city.valhalla_flame_tier();
-                                            card.spawn((
-                                                Text::new(i18n.t_fmt(
-                                                    "result.flame.active",
-                                                    &[
-                                                        (
-                                                            "tier",
-                                                            i18n.t(flame.name_key()).to_string(),
-                                                        ),
-                                                        (
-                                                            "streak",
-                                                            ctx.city.stats.win_streak.to_string(),
-                                                        ),
-                                                    ],
-                                                )),
-                                                TextFont {
-                                                    font_size: FONT_SMALL,
-                                                    ..default()
-                                                },
-                                                TextColor(COLOR_ACCENT_GOLD),
-                                            ));
-                                        }
-                                        if let Some(streak) = ctx.last_daily_streak {
-                                            card.spawn((
-                                                Text::new(i18n.t_fmt(
-                                                    "result.daily.streak",
-                                                    &[
-                                                        ("days", streak.to_string()),
-                                                        ("max", MAX_DAILY_STREAK_CYCLE.to_string()),
-                                                    ],
-                                                )),
-                                                TextFont {
-                                                    font_size: FONT_BODY,
-                                                    ..default()
-                                                },
-                                                TextColor(COLOR_ACCENT_GREEN_TEXT),
-                                            ));
-                                        }
-                                        card.spawn((
-                                            Text::new(i18n.t("result.rewards.title")),
-                                            TextFont {
-                                                font_size: FONT_BODY,
-                                                ..default()
-                                            },
-                                            TextColor(COLOR_ACCENT_GOLD),
-                                        ));
-                                        spawn_reward_pills(card, ctx, vfx, no_anim);
-                                        // Show breakdown of active reward multipliers (moves, clan/amulet/blessing, Divine Fury)
-                                        if let Some(session) = &ctx.active_session {
-                                            let (moves_pct, village_pct, fury_pct) =
-                                                session.reward_bonus_breakdown(&ctx.data.balance);
-                                            let mut bonus_tags = Vec::new();
-                                            if moves_pct > 0 {
-                                                bonus_tags.push(i18n.t_fmt(
-                                                    "result.bonus.moves",
-                                                    &[("pct", moves_pct.to_string())],
-                                                ));
-                                            }
-                                            if village_pct > 0 {
-                                                bonus_tags.push(i18n.t_fmt(
-                                                    "result.bonus.village",
-                                                    &[("pct", village_pct.to_string())],
-                                                ));
-                                            }
-                                            if fury_pct > 0 {
-                                                bonus_tags.push(i18n.t_fmt(
-                                                    "result.bonus.fury",
-                                                    &[("pct", fury_pct.to_string())],
-                                                ));
-                                            }
-                                            if !bonus_tags.is_empty() {
-                                                card.spawn((
-                                                    Text::new(
-                                                        bonus_tags
-                                                            .join(i18n.t("ui.separator.pipe")),
-                                                    ),
-                                                    TextFont {
-                                                        font_size: FONT_SMALL,
-                                                        ..default()
-                                                    },
-                                                    TextColor(COLOR_ACCENT_TEAL_TEXT),
-                                                ));
-                                            }
-                                        }
-                                        // Subtle divider between Run Rewards and Progression Unlocks.
-                                        if ctx.last_mastery_rank_up.is_some()
-                                            || ctx.last_discovered_relic_key.is_some()
-                                            || ctx.last_skald_xp_gained > 0
-                                        {
-                                            card.spawn((
-                                                Node {
-                                                    width: Val::Percent(92.0),
-                                                    height: Val::Px(1.0),
-                                                    margin: UiRect::vertical(Val::Px(2.0)),
-                                                    ..default()
-                                                },
-                                                BackgroundColor(Color::srgba(
-                                                    0.93, 0.74, 0.29, 0.28,
-                                                )),
-                                            ));
-                                        }
-                                        if let Some((bldg_id, new_stars, tool_opt)) =
-                                            &ctx.last_mastery_rank_up
-                                        {
-                                            let b_name = ctx
-                                                .data
-                                                .building_by_id(bldg_id)
-                                                .map(|b| i18n.t(&b.name_key).to_string())
-                                                .unwrap_or_else(|| bldg_id.clone());
-                                            let rank_name = i18n.t(
-                                                wyrdstone_core::CityState::mastery_rank_name_key(
-                                                    *new_stars,
-                                                ),
-                                            );
-                                            card.spawn((
-                                                Node {
-                                                    width: Val::Percent(100.0),
-                                                    flex_direction: FlexDirection::Column,
-                                                    row_gap: Val::Px(3.0),
-                                                    padding: UiRect::axes(
-                                                        Val::Px(12.0),
-                                                        Val::Px(7.0),
-                                                    ),
-                                                    border: UiRect::all(Val::Px(1.5)),
-                                                    ..default()
-                                                },
-                                                BackgroundColor(Color::srgba(
-                                                    0.18, 0.13, 0.07, 0.92,
-                                                )),
-                                                BorderColor(COLOR_ACCENT_GOLD),
-                                                BorderRadius::all(Val::Px(8.0)),
-                                            ))
-                                            .with_children(|mcard| {
-                                                mcard.spawn((
-                                                    Text::new(i18n.t_fmt(
-                                                        "result.mastery.rank_up",
-                                                        &[
-                                                            ("building", b_name),
-                                                            ("rank", rank_name.to_string()),
-                                                            ("stars", new_stars.to_string()),
-                                                        ],
-                                                    )),
-                                                    TextFont {
-                                                        font_size: FONT_BODY,
-                                                        ..default()
-                                                    },
-                                                    TextColor(COLOR_ACCENT_GOLD),
-                                                ));
-                                                if let Some(tool) = tool_opt {
-                                                    let tool_label = ctx
-                                                        .data
-                                                        .tool_shop
-                                                        .iter()
-                                                        .find(|r| r.tool == *tool)
-                                                        .map(|r| {
+                                                })
+                                                .with_children(|stars_row| {
+                                                    for idx in 0..3u8 {
+                                                        let earned = idx < ctx.last_stars;
+                                                        stars_row.spawn((
+                                                            ResultStarAnim {
+                                                                delay: 0.16 + idx as f32 * 0.24,
+                                                                elapsed: 0.0,
+                                                                earned,
+                                                                star_idx: idx,
+                                                                sfx_played: no_anim,
+                                                            },
+                                                            ImageNode::new(if earned {
+                                                                vfx.icon_star.clone()
+                                                            } else {
+                                                                vfx.icon_star_empty.clone()
+                                                            }),
+                                                            Node {
+                                                                width: Val::Px(star_px),
+                                                                height: Val::Px(star_px),
+                                                                ..default()
+                                                            },
+                                                            Transform::from_scale(if !earned {
+                                                                Vec3::splat(0.88)
+                                                            } else if no_anim {
+                                                                Vec3::ONE
+                                                            } else {
+                                                                Vec3::splat(0.01)
+                                                            }),
+                                                        ));
+                                                    }
+                                                });
+                                                if let Some(medal) = ctx.last_blitz_medal {
+                                                    card.spawn((
+                                                        Text::new(
                                                             i18n.t_fmt(
-                                                                &r.name_key,
-                                                                &[("count", "+1".to_string())],
-                                                            )
-                                                        })
-                                                        .unwrap_or_default();
-                                                    let spoils = u32::from(*new_stars)
-                                                        .saturating_mul(
-                                                        wyrdstone_core::MASTERY_SPOILS_PCT_PER_STAR,
-                                                    );
-                                                    mcard.spawn((
+                                                                "result.blitz.medal",
+                                                                &[(
+                                                                    "medal",
+                                                                    i18n.t(medal.name_key())
+                                                                        .to_string(),
+                                                                )],
+                                                            ),
+                                                        ),
+                                                        TextFont {
+                                                            font_size: FONT_BODY,
+                                                            ..default()
+                                                        },
+                                                        TextColor(COLOR_ACCENT_GOLD),
+                                                    ));
+                                                    if ctx.last_blitz_new_best {
+                                                        card.spawn((
+                                                            Text::new(
+                                                                i18n.t("result.blitz.new_best"),
+                                                            ),
+                                                            TextFont {
+                                                                font_size: FONT_SMALL,
+                                                                ..default()
+                                                            },
+                                                            TextColor(COLOR_ACCENT_GREEN_TEXT),
+                                                        ));
+                                                    }
+                                                } else if let Some(medal) = ctx.last_weekly_medal {
+                                                    card.spawn((
+                                                        Text::new(
+                                                            i18n.t_fmt(
+                                                                "result.weekly.medal",
+                                                                &[(
+                                                                    "medal",
+                                                                    i18n.t(weekly_medal_name_key(
+                                                                        medal,
+                                                                    ))
+                                                                    .to_string(),
+                                                                )],
+                                                            ),
+                                                        ),
+                                                        TextFont {
+                                                            font_size: FONT_BODY,
+                                                            ..default()
+                                                        },
+                                                        TextColor(COLOR_ACCENT_GOLD),
+                                                    ));
+                                                    if ctx.last_weekly_new_best {
+                                                        card.spawn((
+                                                            Text::new(
+                                                                i18n.t("result.weekly.new_best"),
+                                                            ),
+                                                            TextFont {
+                                                                font_size: FONT_SMALL,
+                                                                ..default()
+                                                            },
+                                                            TextColor(COLOR_ACCENT_GREEN_TEXT),
+                                                        ));
+                                                    }
+                                                } else if let Some(hit_par) = ctx.last_trial_par {
+                                                    let badge_key = if hit_par {
+                                                        "result.trial.par_achieved"
+                                                    } else {
+                                                        "result.trial.par_missed"
+                                                    };
+                                                    card.spawn((
+                                                        Text::new(i18n.t(badge_key)),
+                                                        TextFont {
+                                                            font_size: FONT_BODY,
+                                                            ..default()
+                                                        },
+                                                        TextColor(if hit_par {
+                                                            COLOR_ACCENT_GOLD
+                                                        } else {
+                                                            COLOR_ACCENT_TEAL_TEXT
+                                                        }),
+                                                    ));
+                                                } else if let Some((reached, total)) =
+                                                    ctx.last_gauntlet_stages
+                                                {
+                                                    card.spawn((
                                                         Text::new(i18n.t_fmt(
-                                                            "result.mastery.rank_up_tool",
+                                                            "result.gauntlet.cleared",
                                                             &[
-                                                                ("spoils", spoils.to_string()),
-                                                                ("tool", tool_label),
+                                                                ("cur", reached.to_string()),
+                                                                ("total", total.to_string()),
                                                             ],
                                                         )),
+                                                        TextFont {
+                                                            font_size: FONT_BODY,
+                                                            ..default()
+                                                        },
+                                                        TextColor(COLOR_ACCENT_GOLD),
+                                                    ));
+                                                } else if let Some(session) = &ctx.active_session {
+                                                    if ctx.last_stars >= 3 {
+                                                        card.spawn((
+                                                            Text::new(
+                                                                i18n.t("result.stars.perfect"),
+                                                            ),
+                                                            TextFont {
+                                                                font_size: FONT_SMALL,
+                                                                ..default()
+                                                            },
+                                                            TextColor(COLOR_ACCENT_GOLD),
+                                                        ));
+                                                    } else if let Some((need, next)) =
+                                                        star_threshold_hint_args(
+                                                            ctx.last_stars,
+                                                            session.moves_left,
+                                                            session.initial_moves,
+                                                            ctx.data
+                                                                .balance
+                                                                .session
+                                                                .two_star_moves_ratio,
+                                                            ctx.data
+                                                                .balance
+                                                                .session
+                                                                .three_star_moves_ratio,
+                                                        )
+                                                    {
+                                                        card.spawn((
+                                                            Text::new(
+                                                                i18n.t_fmt(
+                                                                    "result.stars.next_hint",
+                                                                    &[
+                                                                        (
+                                                                            "moves",
+                                                                            session
+                                                                                .moves_left
+                                                                                .to_string(),
+                                                                        ),
+                                                                        ("need", need.to_string()),
+                                                                        ("next", next.to_string()),
+                                                                    ],
+                                                                ),
+                                                            ),
+                                                            TextFont {
+                                                                font_size: FONT_SMALL,
+                                                                ..default()
+                                                            },
+                                                            TextColor(COLOR_TEXT_MUTED),
+                                                        ));
+                                                    }
+                                                }
+                                                if ctx.city.stats.win_streak >= 1 {
+                                                    let flame = ctx.city.valhalla_flame_tier();
+                                                    card.spawn((
+                                                        Text::new(
+                                                            i18n.t_fmt(
+                                                                "result.flame.active",
+                                                                &[
+                                                                    (
+                                                                        "tier",
+                                                                        i18n.t(flame.name_key())
+                                                                            .to_string(),
+                                                                    ),
+                                                                    (
+                                                                        "streak",
+                                                                        ctx.city
+                                                                            .stats
+                                                                            .win_streak
+                                                                            .to_string(),
+                                                                    ),
+                                                                ],
+                                                            ),
+                                                        ),
                                                         TextFont {
                                                             font_size: FONT_SMALL,
                                                             ..default()
                                                         },
-                                                        TextColor(COLOR_TEXT_PRIMARY),
+                                                        TextColor(COLOR_ACCENT_GOLD),
                                                     ));
                                                 }
-                                            });
-                                        }
-                                        if let Some(relic_key) = &ctx.last_discovered_relic_key {
-                                            let col_opt =
-                                                wyrdstone_core::CityState::collection_for_relic_key(
-                                                    relic_key,
-                                                    &ctx.data.collections,
-                                                );
-                                            let is_ready = col_opt
-                                                .is_some_and(|c| ctx.city.is_collection_ready(c));
-                                            card.spawn((
-                                                Node {
-                                                    width: Val::Percent(100.0),
-                                                    flex_direction: FlexDirection::Column,
-                                                    row_gap: Val::Px(4.0),
-                                                    padding: UiRect::axes(
-                                                        Val::Px(12.0),
-                                                        Val::Px(7.0),
-                                                    ),
-                                                    border: UiRect::all(Val::Px(1.5)),
-                                                    ..default()
-                                                },
-                                                BackgroundColor(COLOR_PANEL_CARD),
-                                                BorderColor(if is_ready {
-                                                    COLOR_ACCENT_GOLD
-                                                } else {
-                                                    COLOR_ACCENT_TEAL
-                                                }),
-                                                BorderRadius::all(Val::Px(8.0)),
-                                            ))
-                                            .with_children(|rcard| {
-                                                rcard.spawn((
-                                                    Text::new(i18n.t_fmt(
-                                                        "result.relic.discovered",
-                                                        &[("relic", i18n.t(relic_key).to_string())],
-                                                    )),
+                                                if let Some(streak) = ctx.last_daily_streak {
+                                                    card.spawn((
+                                                        Text::new(
+                                                            i18n.t_fmt(
+                                                                "result.daily.streak",
+                                                                &[
+                                                                    ("days", streak.to_string()),
+                                                                    (
+                                                                        "max",
+                                                                        MAX_DAILY_STREAK_CYCLE
+                                                                            .to_string(),
+                                                                    ),
+                                                                ],
+                                                            ),
+                                                        ),
+                                                        TextFont {
+                                                            font_size: FONT_BODY,
+                                                            ..default()
+                                                        },
+                                                        TextColor(COLOR_ACCENT_GREEN_TEXT),
+                                                    ));
+                                                }
+                                                card.spawn((
+                                                    Text::new(i18n.t("result.rewards.title")),
                                                     TextFont {
                                                         font_size: FONT_BODY,
                                                         ..default()
                                                     },
-                                                    TextColor(if is_ready {
-                                                        COLOR_ACCENT_GOLD
-                                                    } else {
-                                                        COLOR_ACCENT_TEAL_TEXT
-                                                    }),
+                                                    TextColor(COLOR_ACCENT_GOLD),
                                                 ));
-                                                if let Some(col) = col_opt {
-                                                    let found =
-                                                        ctx.city.collection_found_count(col);
-                                                    let total = col.relic_ids.len();
-                                                    let remaining = total.saturating_sub(found);
-                                                    rcard
-                                                        .spawn(Node {
-                                                            flex_direction: FlexDirection::Row,
-                                                            column_gap: Val::Px(4.0),
+                                                spawn_reward_pills(card, ctx, vfx, no_anim);
+                                                // Show breakdown of active reward multipliers (moves, clan/amulet/blessing, Divine Fury)
+                                                if let Some(session) = &ctx.active_session {
+                                                    let (moves_pct, village_pct, fury_pct) =
+                                                        session.reward_bonus_breakdown(
+                                                            &ctx.data.balance,
+                                                        );
+                                                    let mut bonus_tags = Vec::new();
+                                                    if moves_pct > 0 {
+                                                        bonus_tags.push(i18n.t_fmt(
+                                                            "result.bonus.moves",
+                                                            &[("pct", moves_pct.to_string())],
+                                                        ));
+                                                    }
+                                                    if village_pct > 0 {
+                                                        bonus_tags.push(i18n.t_fmt(
+                                                            "result.bonus.village",
+                                                            &[("pct", village_pct.to_string())],
+                                                        ));
+                                                    }
+                                                    if fury_pct > 0 {
+                                                        bonus_tags.push(i18n.t_fmt(
+                                                            "result.bonus.fury",
+                                                            &[("pct", fury_pct.to_string())],
+                                                        ));
+                                                    }
+                                                    if !bonus_tags.is_empty() {
+                                                        card.spawn((
+                                                            Text::new(
+                                                                bonus_tags.join(
+                                                                    i18n.t("ui.separator.pipe"),
+                                                                ),
+                                                            ),
+                                                            TextFont {
+                                                                font_size: FONT_SMALL,
+                                                                ..default()
+                                                            },
+                                                            TextColor(COLOR_ACCENT_TEAL_TEXT),
+                                                        ));
+                                                    }
+                                                }
+                                                // Subtle divider between Run Rewards and Progression Unlocks.
+                                                if ctx.last_mastery_rank_up.is_some()
+                                                    || ctx.last_discovered_relic_key.is_some()
+                                                    || ctx.last_skald_xp_gained > 0
+                                                {
+                                                    card.spawn((
+                                                        Node {
+                                                            width: Val::Percent(92.0),
+                                                            height: Val::Px(1.0),
+                                                            margin: UiRect::vertical(Val::Px(2.0)),
                                                             ..default()
-                                                        })
-                                                        .with_children(|pips| {
-                                                            for idx in 0..total {
-                                                                let lit = idx < found;
-                                                                pips.spawn((
+                                                        },
+                                                        BackgroundColor(Color::srgba(
+                                                            0.93, 0.74, 0.29, 0.28,
+                                                        )),
+                                                    ));
+                                                }
+                                                if let Some((bldg_id, new_stars, tool_opt)) =
+                                                    &ctx.last_mastery_rank_up
+                                                {
+                                                    let b_name = ctx
+                                                        .data
+                                                        .building_by_id(bldg_id)
+                                                        .map(|b| i18n.t(&b.name_key).to_string())
+                                                        .unwrap_or_else(|| bldg_id.clone());
+                                                    let rank_name = i18n.t(
+                                                wyrdstone_core::CityState::mastery_rank_name_key(
+                                                    *new_stars,
+                                                ),
+                                            );
+                                                    card.spawn((
+                                                        Node {
+                                                            width: Val::Percent(100.0),
+                                                            flex_direction: FlexDirection::Column,
+                                                            row_gap: Val::Px(3.0),
+                                                            padding: UiRect::axes(
+                                                                Val::Px(12.0),
+                                                                Val::Px(7.0),
+                                                            ),
+                                                            border: UiRect::all(Val::Px(1.5)),
+                                                            ..default()
+                                                        },
+                                                        BackgroundColor(Color::srgba(
+                                                            0.18, 0.13, 0.07, 0.92,
+                                                        )),
+                                                        BorderColor(COLOR_ACCENT_GOLD),
+                                                        BorderRadius::all(Val::Px(8.0)),
+                                                    ))
+                                                    .with_children(|mcard| {
+                                                        mcard.spawn((
+                                                            Text::new(i18n.t_fmt(
+                                                                "result.mastery.rank_up",
+                                                                &[
+                                                                    ("building", b_name),
+                                                                    ("rank", rank_name.to_string()),
+                                                                    (
+                                                                        "stars",
+                                                                        new_stars.to_string(),
+                                                                    ),
+                                                                ],
+                                                            )),
+                                                            TextFont {
+                                                                font_size: FONT_BODY,
+                                                                ..default()
+                                                            },
+                                                            TextColor(COLOR_ACCENT_GOLD),
+                                                        ));
+                                                        if let Some(tool) = tool_opt {
+                                                            let tool_label = ctx
+                                                                .data
+                                                                .tool_shop
+                                                                .iter()
+                                                                .find(|r| r.tool == *tool)
+                                                                .map(|r| {
+                                                                    i18n.t_fmt(
+                                                                        &r.name_key,
+                                                                        &[(
+                                                                            "count",
+                                                                            "+1".to_string(),
+                                                                        )],
+                                                                    )
+                                                                })
+                                                                .unwrap_or_default();
+                                                            let spoils = u32::from(*new_stars)
+                                                        .saturating_mul(
+                                                        wyrdstone_core::MASTERY_SPOILS_PCT_PER_STAR,
+                                                    );
+                                                            mcard.spawn((
+                                                                Text::new(i18n.t_fmt(
+                                                                    "result.mastery.rank_up_tool",
+                                                                    &[
+                                                                        (
+                                                                            "spoils",
+                                                                            spoils.to_string(),
+                                                                        ),
+                                                                        ("tool", tool_label),
+                                                                    ],
+                                                                )),
+                                                                TextFont {
+                                                                    font_size: FONT_SMALL,
+                                                                    ..default()
+                                                                },
+                                                                TextColor(COLOR_TEXT_PRIMARY),
+                                                            ));
+                                                        }
+                                                    });
+                                                }
+                                                if let Some(relic_key) =
+                                                    &ctx.last_discovered_relic_key
+                                                {
+                                                    let col_opt =
+                                                wyrdstone_core::CityState::collection_for_relic_key(
+                                                    relic_key,
+                                                    &ctx.data.collections,
+                                                );
+                                                    let is_ready = col_opt.is_some_and(|c| {
+                                                        ctx.city.is_collection_ready(c)
+                                                    });
+                                                    card.spawn((
+                                                        Node {
+                                                            width: Val::Percent(100.0),
+                                                            flex_direction: FlexDirection::Column,
+                                                            row_gap: Val::Px(4.0),
+                                                            padding: UiRect::axes(
+                                                                Val::Px(12.0),
+                                                                Val::Px(7.0),
+                                                            ),
+                                                            border: UiRect::all(Val::Px(1.5)),
+                                                            ..default()
+                                                        },
+                                                        BackgroundColor(COLOR_PANEL_CARD),
+                                                        BorderColor(if is_ready {
+                                                            COLOR_ACCENT_GOLD
+                                                        } else {
+                                                            COLOR_ACCENT_TEAL
+                                                        }),
+                                                        BorderRadius::all(Val::Px(8.0)),
+                                                    ))
+                                                    .with_children(|rcard| {
+                                                        rcard.spawn((
+                                                            Text::new(i18n.t_fmt(
+                                                                "result.relic.discovered",
+                                                                &[(
+                                                                    "relic",
+                                                                    i18n.t(relic_key).to_string(),
+                                                                )],
+                                                            )),
+                                                            TextFont {
+                                                                font_size: FONT_BODY,
+                                                                ..default()
+                                                            },
+                                                            TextColor(if is_ready {
+                                                                COLOR_ACCENT_GOLD
+                                                            } else {
+                                                                COLOR_ACCENT_TEAL_TEXT
+                                                            }),
+                                                        ));
+                                                        if let Some(col) = col_opt {
+                                                            let found = ctx
+                                                                .city
+                                                                .collection_found_count(col);
+                                                            let total = col.relic_ids.len();
+                                                            let remaining =
+                                                                total.saturating_sub(found);
+                                                            rcard
+                                                                .spawn(Node {
+                                                                    flex_direction:
+                                                                        FlexDirection::Row,
+                                                                    column_gap: Val::Px(4.0),
+                                                                    ..default()
+                                                                })
+                                                                .with_children(|pips| {
+                                                                    for idx in 0..total {
+                                                                        let lit = idx < found;
+                                                                        pips.spawn((
                                                                     Node {
                                                                         flex_grow: 1.0,
                                                                         height: Val::Px(5.0),
@@ -1156,78 +1230,90 @@ fn spawn_result_ui(
                                                                     }),
                                                                     BorderRadius::all(Val::Px(3.0)),
                                                                 ));
-                                                            }
-                                                        });
-                                                    let col_name =
-                                                        i18n.t(&col.name_key).to_string();
-                                                    let sub = if remaining == 0 {
-                                                        i18n.t_fmt(
-                                                            "result.relic.complete",
-                                                            &[
-                                                                ("collection", col_name),
-                                                                ("found", found.to_string()),
-                                                                ("total", total.to_string()),
-                                                            ],
-                                                        )
+                                                                    }
+                                                                });
+                                                            let col_name =
+                                                                i18n.t(&col.name_key).to_string();
+                                                            let sub = if remaining == 0 {
+                                                                i18n.t_fmt(
+                                                                    "result.relic.complete",
+                                                                    &[
+                                                                        ("collection", col_name),
+                                                                        (
+                                                                            "found",
+                                                                            found.to_string(),
+                                                                        ),
+                                                                        (
+                                                                            "total",
+                                                                            total.to_string(),
+                                                                        ),
+                                                                    ],
+                                                                )
+                                                            } else {
+                                                                i18n.t_fmt(
+                                                                    "result.relic.progress",
+                                                                    &[
+                                                                        ("collection", col_name),
+                                                                        (
+                                                                            "found",
+                                                                            found.to_string(),
+                                                                        ),
+                                                                        (
+                                                                            "total",
+                                                                            total.to_string(),
+                                                                        ),
+                                                                        (
+                                                                            "remaining",
+                                                                            remaining.to_string(),
+                                                                        ),
+                                                                    ],
+                                                                )
+                                                            };
+                                                            rcard.spawn((
+                                                                Text::new(sub),
+                                                                TextFont {
+                                                                    font_size: FONT_SMALL,
+                                                                    ..default()
+                                                                },
+                                                                TextColor(COLOR_TEXT_PRIMARY),
+                                                            ));
+                                                        }
+                                                    });
+                                                }
+                                                if ctx.last_skald_xp_gained > 0 {
+                                                    let pass = &ctx.city.skald_pass;
+                                                    let tier = pass.current_tier();
+                                                    let fill_pct = if tier >= SKALD_PASS_TIERS {
+                                                        100.0
                                                     } else {
-                                                        i18n.t_fmt(
-                                                            "result.relic.progress",
-                                                            &[
-                                                                ("collection", col_name),
-                                                                ("found", found.to_string()),
-                                                                ("total", total.to_string()),
-                                                                (
-                                                                    "remaining",
-                                                                    remaining.to_string(),
-                                                                ),
-                                                            ],
-                                                        )
+                                                        ((pass.xp % SKALD_PASS_XP_PER_TIER) as f32
+                                                            / SKALD_PASS_XP_PER_TIER as f32
+                                                            * 100.0)
+                                                            .clamp(0.0, 100.0)
                                                     };
-                                                    rcard.spawn((
-                                                        Text::new(sub),
-                                                        TextFont {
-                                                            font_size: FONT_SMALL,
+                                                    let has_claim = pass.claimable_count() > 0;
+                                                    card.spawn((
+                                                        Node {
+                                                            width: Val::Percent(100.0),
+                                                            flex_direction: FlexDirection::Column,
+                                                            row_gap: Val::Px(5.0),
+                                                            padding: UiRect::axes(
+                                                                Val::Px(12.0),
+                                                                Val::Px(8.0),
+                                                            ),
+                                                            border: UiRect::all(Val::Px(1.5)),
                                                             ..default()
                                                         },
-                                                        TextColor(COLOR_TEXT_PRIMARY),
-                                                    ));
-                                                }
-                                            });
-                                        }
-                                        if ctx.last_skald_xp_gained > 0 {
-                                            let pass = &ctx.city.skald_pass;
-                                            let tier = pass.current_tier();
-                                            let fill_pct = if tier >= SKALD_PASS_TIERS {
-                                                100.0
-                                            } else {
-                                                ((pass.xp % SKALD_PASS_XP_PER_TIER) as f32
-                                                    / SKALD_PASS_XP_PER_TIER as f32
-                                                    * 100.0)
-                                                    .clamp(0.0, 100.0)
-                                            };
-                                            let has_claim = pass.claimable_count() > 0;
-                                            card.spawn((
-                                                Node {
-                                                    width: Val::Percent(100.0),
-                                                    flex_direction: FlexDirection::Column,
-                                                    row_gap: Val::Px(5.0),
-                                                    padding: UiRect::axes(
-                                                        Val::Px(12.0),
-                                                        Val::Px(8.0),
-                                                    ),
-                                                    border: UiRect::all(Val::Px(1.5)),
-                                                    ..default()
-                                                },
-                                                BackgroundColor(COLOR_PANEL_CARD),
-                                                BorderColor(if has_claim {
-                                                    COLOR_ACCENT_GOLD
-                                                } else {
-                                                    COLOR_PANEL_BORDER
-                                                }),
-                                                BorderRadius::all(Val::Px(8.0)),
-                                            ))
-                                            .with_children(|sp| {
-                                                sp.spawn((
+                                                        BackgroundColor(COLOR_PANEL_CARD),
+                                                        BorderColor(if has_claim {
+                                                            COLOR_ACCENT_GOLD
+                                                        } else {
+                                                            COLOR_PANEL_BORDER
+                                                        }),
+                                                        BorderRadius::all(Val::Px(8.0)),
+                                                    ))
+                                                    .with_children(|sp| {
+                                                        sp.spawn((
                                                     Text::new(
                                                         i18n.t_fmt(
                                                             "result.skald.progress",
@@ -1255,167 +1341,183 @@ fn spawn_result_ui(
                                                         COLOR_TEXT_PRIMARY
                                                     }),
                                                 ));
-                                                sp.spawn((
-                                                    Node {
-                                                        width: Val::Percent(100.0),
-                                                        height: Val::Px(8.0),
-                                                        overflow: Overflow::clip(),
-                                                        ..default()
-                                                    },
-                                                    BackgroundColor(Color::srgba(
-                                                        0.08, 0.11, 0.18, 0.90,
-                                                    )),
-                                                    BorderRadius::all(Val::Px(4.0)),
-                                                ))
-                                                .with_children(|bar| {
-                                                    bar.spawn((
-                                                        Node {
-                                                            width: Val::Percent(fill_pct),
-                                                            height: Val::Percent(100.0),
-                                                            ..default()
-                                                        },
-                                                        BackgroundColor(COLOR_ACCENT_GOLD),
-                                                    ));
-                                                });
-                                            });
-                                        }
-                                    } else if let Some(session) = &ctx.active_session {
-                                        // A lost Gauntlet still pays for the bosses it beat.
-                                        if let Some((reached, total)) = ctx.last_gauntlet_stages {
-                                            card.spawn((
-                                                Text::new(i18n.t_fmt(
-                                                    "result.gauntlet.cleared",
-                                                    &[
-                                                        ("cur", reached.to_string()),
-                                                        ("total", total.to_string()),
-                                                    ],
-                                                )),
-                                                TextFont {
-                                                    font_size: FONT_BODY,
-                                                    ..default()
-                                                },
-                                                TextColor(COLOR_ACCENT_GOLD),
-                                            ));
-                                            spawn_reward_pills(card, ctx, vfx, no_anim);
-                                        }
-                                        if let Some(line) = closest_miss_line(
-                                            i18n,
-                                            &session.objectives,
-                                            session.boss.as_ref().map(|b| b.hp),
-                                        ) {
-                                            card.spawn((
-                                                Text::new(line),
-                                                TextFont {
-                                                    font_size: FONT_HEADING,
-                                                    ..default()
-                                                },
-                                                TextColor(COLOR_ACCENT_GOLD_HOVER),
-                                                TextLayout::new_with_justify(JustifyText::Center),
-                                                Node {
-                                                    max_width: Val::Percent(100.0),
-                                                    ..default()
-                                                },
-                                            ));
-                                        }
-                                        let aid_eligible = session.level.building_id
-                                            == wyrdstone_core::BOSS_RAID_BUILDING_ID
-                                            || ctx.data.level_by_id(&session.level.id).is_some();
-                                        if aid_eligible {
-                                            if let Some(aid_key) = ctx
-                                                .city
-                                                .valkyrie_aid_for_level(&session.level.id)
-                                                .desc_key()
-                                            {
-                                                card.spawn((
-                                                    Node {
-                                                        padding: UiRect::axes(
-                                                            Val::Px(12.0),
-                                                            Val::Px(7.0),
-                                                        ),
-                                                        border: UiRect::all(Val::Px(1.5)),
-                                                        width: Val::Percent(100.0),
-                                                        justify_content: JustifyContent::Center,
-                                                        ..default()
-                                                    },
-                                                    BackgroundColor(Color::srgba(
-                                                        0.18, 0.13, 0.07, 0.92,
-                                                    )),
-                                                    BorderColor(COLOR_ACCENT_GOLD),
-                                                    BorderRadius::all(Val::Px(8.0)),
-                                                ))
-                                                .with_children(|abox| {
-                                                    abox.spawn((
+                                                        sp.spawn((
+                                                            Node {
+                                                                width: Val::Percent(100.0),
+                                                                height: Val::Px(8.0),
+                                                                overflow: Overflow::clip(),
+                                                                ..default()
+                                                            },
+                                                            BackgroundColor(Color::srgba(
+                                                                0.08, 0.11, 0.18, 0.90,
+                                                            )),
+                                                            BorderRadius::all(Val::Px(4.0)),
+                                                        ))
+                                                        .with_children(|bar| {
+                                                            bar.spawn((
+                                                                Node {
+                                                                    width: Val::Percent(fill_pct),
+                                                                    height: Val::Percent(100.0),
+                                                                    ..default()
+                                                                },
+                                                                BackgroundColor(COLOR_ACCENT_GOLD),
+                                                            ));
+                                                        });
+                                                    });
+                                                }
+                                            } else if let Some(session) = &ctx.active_session {
+                                                // A lost Gauntlet still pays for the bosses it beat.
+                                                if let Some((reached, total)) =
+                                                    ctx.last_gauntlet_stages
+                                                {
+                                                    card.spawn((
                                                         Text::new(i18n.t_fmt(
-                                                            "result.valkyrie.ready",
-                                                            &[("aid", i18n.t(aid_key).to_string())],
+                                                            "result.gauntlet.cleared",
+                                                            &[
+                                                                ("cur", reached.to_string()),
+                                                                ("total", total.to_string()),
+                                                            ],
                                                         )),
                                                         TextFont {
-                                                            font_size: FONT_SMALL,
+                                                            font_size: FONT_BODY,
                                                             ..default()
                                                         },
                                                         TextColor(COLOR_ACCENT_GOLD),
+                                                    ));
+                                                    spawn_reward_pills(card, ctx, vfx, no_anim);
+                                                }
+                                                if let Some(line) = closest_miss_line(
+                                                    i18n,
+                                                    &session.objectives,
+                                                    session.boss.as_ref().map(|b| b.hp),
+                                                ) {
+                                                    card.spawn((
+                                                        Text::new(line),
+                                                        TextFont {
+                                                            font_size: FONT_HEADING,
+                                                            ..default()
+                                                        },
+                                                        TextColor(COLOR_ACCENT_GOLD_HOVER),
                                                         TextLayout::new_with_justify(
                                                             JustifyText::Center,
                                                         ),
+                                                        Node {
+                                                            max_width: Val::Percent(100.0),
+                                                            ..default()
+                                                        },
                                                     ));
-                                                });
-                                            }
-                                        }
-                                        if ctx.can_offer_last_stand() {
-                                            let ls_cost = last_stand_cost();
-                                            let can_afford_ls =
-                                                ctx.city.resources.can_afford(&ls_cost);
-                                            let ls_desc = if ctx.last_defeat_out_of_time {
-                                                i18n.t_fmt(
-                                                    "result.last_stand.desc_time",
-                                                    &[(
-                                                        "secs",
-                                                        (LAST_STAND_EXTRA_SECS as u32).to_string(),
-                                                    )],
-                                                )
-                                            } else {
-                                                i18n.t_fmt(
-                                                    "result.last_stand.desc_moves",
-                                                    &[(
-                                                        "moves",
-                                                        LAST_STAND_EXTRA_MOVES.to_string(),
-                                                    )],
-                                                )
-                                            };
-                                            card.spawn((
-                                                Node {
-                                                    flex_direction: FlexDirection::Column,
-                                                    align_items: AlignItems::Center,
-                                                    row_gap: Val::Px(6.0),
-                                                    padding: UiRect::axes(
-                                                        Val::Px(14.0),
-                                                        Val::Px(10.0),
-                                                    ),
-                                                    border: UiRect::all(Val::Px(1.5)),
-                                                    ..default()
-                                                },
-                                                BackgroundColor(Color::srgba(
-                                                    0.18, 0.14, 0.08, 0.94,
-                                                )),
-                                                BorderColor(COLOR_ACCENT_GOLD),
-                                                BorderRadius::all(Val::Px(10.0)),
-                                            ))
-                                            .with_children(|ls_box| {
-                                                ls_box.spawn((
-                                                    Text::new(i18n.t("result.last_stand.title")),
-                                                    display_font(fjord_art, FONT_BODY),
-                                                    TextColor(COLOR_ACCENT_GOLD),
-                                                ));
-                                                ls_box.spawn((
-                                                    Text::new(ls_desc),
-                                                    TextFont {
-                                                        font_size: FONT_SMALL,
-                                                        ..default()
-                                                    },
-                                                    TextColor(COLOR_TEXT_PRIMARY),
-                                                ));
-                                                if ctx.last_stand_pre_defeat_streak > 0 {
-                                                    ls_box.spawn((
+                                                }
+                                                let aid_eligible = session.level.building_id
+                                                    == wyrdstone_core::VOYAGE_BUILDING_ID
+                                                    || session.level.building_id
+                                                        == wyrdstone_core::BOSS_RAID_BUILDING_ID
+                                                    || ctx
+                                                        .data
+                                                        .level_by_id(&session.level.id)
+                                                        .is_some();
+                                                if aid_eligible {
+                                                    if let Some(aid_key) = ctx
+                                                        .city
+                                                        .valkyrie_aid_for_level(&session.level.id)
+                                                        .desc_key()
+                                                    {
+                                                        card.spawn((
+                                                            Node {
+                                                                padding: UiRect::axes(
+                                                                    Val::Px(12.0),
+                                                                    Val::Px(7.0),
+                                                                ),
+                                                                border: UiRect::all(Val::Px(1.5)),
+                                                                width: Val::Percent(100.0),
+                                                                justify_content:
+                                                                    JustifyContent::Center,
+                                                                ..default()
+                                                            },
+                                                            BackgroundColor(Color::srgba(
+                                                                0.18, 0.13, 0.07, 0.92,
+                                                            )),
+                                                            BorderColor(COLOR_ACCENT_GOLD),
+                                                            BorderRadius::all(Val::Px(8.0)),
+                                                        ))
+                                                        .with_children(|abox| {
+                                                            abox.spawn((
+                                                                Text::new(i18n.t_fmt(
+                                                                    "result.valkyrie.ready",
+                                                                    &[(
+                                                                        "aid",
+                                                                        i18n.t(aid_key).to_string(),
+                                                                    )],
+                                                                )),
+                                                                TextFont {
+                                                                    font_size: FONT_SMALL,
+                                                                    ..default()
+                                                                },
+                                                                TextColor(COLOR_ACCENT_GOLD),
+                                                                TextLayout::new_with_justify(
+                                                                    JustifyText::Center,
+                                                                ),
+                                                            ));
+                                                        });
+                                                    }
+                                                }
+                                                if ctx.can_offer_last_stand() {
+                                                    let ls_cost = last_stand_cost();
+                                                    let can_afford_ls =
+                                                        ctx.city.resources.can_afford(&ls_cost);
+                                                    let ls_desc = if ctx.last_defeat_out_of_time {
+                                                        i18n.t_fmt(
+                                                            "result.last_stand.desc_time",
+                                                            &[(
+                                                                "secs",
+                                                                (LAST_STAND_EXTRA_SECS as u32)
+                                                                    .to_string(),
+                                                            )],
+                                                        )
+                                                    } else {
+                                                        i18n.t_fmt(
+                                                            "result.last_stand.desc_moves",
+                                                            &[(
+                                                                "moves",
+                                                                LAST_STAND_EXTRA_MOVES.to_string(),
+                                                            )],
+                                                        )
+                                                    };
+                                                    card.spawn((
+                                                        Node {
+                                                            flex_direction: FlexDirection::Column,
+                                                            align_items: AlignItems::Center,
+                                                            row_gap: Val::Px(6.0),
+                                                            padding: UiRect::axes(
+                                                                Val::Px(14.0),
+                                                                Val::Px(10.0),
+                                                            ),
+                                                            border: UiRect::all(Val::Px(1.5)),
+                                                            ..default()
+                                                        },
+                                                        BackgroundColor(Color::srgba(
+                                                            0.18, 0.14, 0.08, 0.94,
+                                                        )),
+                                                        BorderColor(COLOR_ACCENT_GOLD),
+                                                        BorderRadius::all(Val::Px(10.0)),
+                                                    ))
+                                                    .with_children(|ls_box| {
+                                                        ls_box.spawn((
+                                                            Text::new(
+                                                                i18n.t("result.last_stand.title"),
+                                                            ),
+                                                            display_font(fjord_art, FONT_BODY),
+                                                            TextColor(COLOR_ACCENT_GOLD),
+                                                        ));
+                                                        ls_box.spawn((
+                                                            Text::new(ls_desc),
+                                                            TextFont {
+                                                                font_size: FONT_SMALL,
+                                                                ..default()
+                                                            },
+                                                            TextColor(COLOR_TEXT_PRIMARY),
+                                                        ));
+                                                        if ctx.last_stand_pre_defeat_streak > 0 {
+                                                            ls_box.spawn((
                                                         Text::new(i18n.t_fmt(
                                                             "result.last_stand.keep_flame",
                                                             &[(
@@ -1430,17 +1532,18 @@ fn spawn_result_ui(
                                                         },
                                                         TextColor(COLOR_ACCENT_GREEN_TEXT),
                                                     ));
-                                                }
-                                                let btn_lbl = i18n.t_fmt(
-                                                    "result.last_stand.button",
-                                                    &[
-                                                        ("gold", ls_cost.gold.to_string()),
-                                                        ("mead", ls_cost.mead.to_string()),
-                                                    ],
-                                                );
-                                                ls_box.spawn(Node::default()).with_children(
-                                                    |row| {
-                                                        spawn_result_btn(
+                                                        }
+                                                        let btn_lbl = i18n.t_fmt(
+                                                            "result.last_stand.button",
+                                                            &[
+                                                                ("gold", ls_cost.gold.to_string()),
+                                                                ("mead", ls_cost.mead.to_string()),
+                                                            ],
+                                                        );
+                                                        ls_box
+                                                            .spawn(Node::default())
+                                                            .with_children(|row| {
+                                                                spawn_result_btn(
                                                             row,
                                                             ResultButton::new(
                                                                 btn_lbl,
@@ -1452,44 +1555,70 @@ fn spawn_result_ui(
                                                             ),
                                                             false,
                                                         );
-                                                    },
-                                                );
-                                            });
-                                        }
-                                        card.spawn((
-                                            Node {
-                                                width: Val::Percent(100.0),
-                                                flex_direction: FlexDirection::Column,
-                                                flex_shrink: 0.0,
-                                                padding: UiRect::axes(Val::Px(12.0), Val::Px(6.0)),
-                                                border: UiRect::all(Val::Px(1.0)),
-                                                ..default()
-                                            },
-                                            BackgroundColor(Color::srgba(0.08, 0.14, 0.20, 0.90)),
-                                            BorderColor(COLOR_ACCENT_TEAL),
-                                            BorderRadius::all(Val::Px(8.0)),
-                                        ))
-                                        .with_children(
-                                            |tbox| {
-                                                tbox.spawn((
-                                                    Text::new(i18n.t(session.defeat_tip_key())),
-                                                    TextFont {
-                                                        font_size: FONT_SMALL,
+                                                            });
+                                                    });
+                                                }
+                                                card.spawn((
+                                                    Node {
+                                                        width: Val::Percent(100.0),
+                                                        flex_direction: FlexDirection::Column,
+                                                        flex_shrink: 0.0,
+                                                        padding: UiRect::axes(
+                                                            Val::Px(12.0),
+                                                            Val::Px(6.0),
+                                                        ),
+                                                        border: UiRect::all(Val::Px(1.0)),
                                                         ..default()
                                                     },
-                                                    TextColor(COLOR_ACCENT_TEAL_TEXT),
-                                                    TextLayout::new_with_justify(
-                                                        JustifyText::Center,
-                                                    ),
-                                                ));
-                                            },
-                                        );
-                                    }
+                                                    BackgroundColor(Color::srgba(
+                                                        0.08, 0.14, 0.20, 0.90,
+                                                    )),
+                                                    BorderColor(COLOR_ACCENT_TEAL),
+                                                    BorderRadius::all(Val::Px(8.0)),
+                                                ))
+                                                .with_children(|tbox| {
+                                                    tbox.spawn((
+                                                        Text::new(i18n.t(session.defeat_tip_key())),
+                                                        TextFont {
+                                                            font_size: FONT_SMALL,
+                                                            ..default()
+                                                        },
+                                                        TextColor(COLOR_ACCENT_TEAL_TEXT),
+                                                        TextLayout::new_with_justify(
+                                                            JustifyText::Center,
+                                                        ),
+                                                    ));
+                                                });
+                                            }
 
-                                    // Footer CTAs live in the sticky section below so primary actions
-                                    // stay reachable without scrolling on mobile or dense reward runs.
+                                            // Footer CTAs live in the sticky section below so primary actions
+                                            // stay reachable without scrolling on mobile or dense reward runs.
+                                        });
+                                    spawn_scrollbar_track(scroll_row, ScrollPanelKind::Modal);
                                 });
-                            spawn_scrollbar_track(scroll_row, ScrollPanelKind::Modal);
+                            column
+                                .spawn((
+                                    ScrollMoreHint {
+                                        kind: ScrollPanelKind::Modal,
+                                    },
+                                    Node {
+                                        display: Display::None,
+                                        flex_shrink: 0.0,
+                                        justify_content: JustifyContent::Center,
+                                        padding: UiRect::top(Val::Px(4.0)),
+                                        ..default()
+                                    },
+                                ))
+                                .with_children(|hint| {
+                                    hint.spawn((
+                                        Text::new(i18n.t("city.panel.scroll_hint")),
+                                        TextFont {
+                                            font_size: FONT_SMALL,
+                                            ..default()
+                                        },
+                                        TextColor(COLOR_TEXT_MUTED),
+                                    ));
+                                });
                         });
 
                     let energy_cost = ctx.data.balance.energy_cost_per_level;
@@ -1510,7 +1639,12 @@ fn spawn_result_ui(
                     let replay_ok = can_replay && (replay_free || has_energy);
 
                     let next_button = next_level_id.map(|next_id| {
-                        let label = if is_trial {
+                        let label = if ctx.voyage_result_realm().is_some() {
+                            i18n.t_fmt(
+                                "result.button.next_stage",
+                                &[("cost", energy_cost.to_string())],
+                            )
+                        } else if is_trial {
                             i18n.t("result.button.next_trial").to_string()
                         } else {
                             i18n.t_fmt(
@@ -1549,9 +1683,15 @@ fn spawn_result_ui(
                             COLOR_TEXT_ON_ACCENT,
                         )
                     });
+                    // A voyage board leads back to the realm it was played on.
+                    let (back_key, back_action) = if ctx.voyage_result_realm().is_some() {
+                        ("result.button.voyage", ResultAction::ReturnToVoyage)
+                    } else {
+                        ("result.button.fjord", ResultAction::ReturnToFjord)
+                    };
                     let fjord_button = ResultButton::new(
-                        i18n.t("result.button.fjord").to_string(),
-                        Some(ResultAction::ReturnToFjord),
+                        i18n.t(back_key).to_string(),
+                        Some(back_action),
                         COLOR_ACCENT_GOLD,
                         COLOR_TEXT_DARK,
                     );
@@ -1574,45 +1714,6 @@ fn spawn_result_ui(
                         }
                     };
                     secondary.extend(other);
-
-                    shell
-                        .spawn((
-                            ScrollMoreHint {
-                                kind: ScrollPanelKind::Modal,
-                            },
-                            Node {
-                                display: Display::None,
-                                position_type: if is_phone_landscape {
-                                    PositionType::Absolute
-                                } else {
-                                    PositionType::Relative
-                                },
-                                bottom: if is_phone_landscape {
-                                    Val::Px(2.0)
-                                } else {
-                                    Val::Auto
-                                },
-                                left: if is_phone_landscape {
-                                    Val::Px(12.0)
-                                } else {
-                                    Val::Auto
-                                },
-                                flex_shrink: 0.0,
-                                justify_content: JustifyContent::Center,
-                                padding: UiRect::top(Val::Px(4.0)),
-                                ..default()
-                            },
-                        ))
-                        .with_children(|hint| {
-                            hint.spawn((
-                                Text::new(i18n.t("city.panel.scroll_hint")),
-                                TextFont {
-                                    font_size: FONT_SMALL,
-                                    ..default()
-                                },
-                                TextColor(COLOR_TEXT_MUTED),
-                            ));
-                        });
 
                     shell
                         .spawn((
@@ -1896,6 +1997,15 @@ pub fn cleanup_result_ui(mut commands: Commands, roots: Query<Entity, With<Resul
     }
 }
 
+/// Screen a finished board was launched from.
+fn origin_state(ctx: &GameContext) -> AppState {
+    if ctx.voyage_result_realm().is_some() {
+        AppState::Voyage
+    } else {
+        AppState::FjordCity
+    }
+}
+
 fn try_replay_active_level(ctx: &mut GameContext) -> Result<(), &'static str> {
     ctx.restart_active_level()
 }
@@ -1912,8 +2022,14 @@ fn execute_result_action(
             next_state.set(AppState::FjordCity);
             false
         }
+        ResultAction::ReturnToVoyage => {
+            next_state.set(AppState::Voyage);
+            false
+        }
         ResultAction::NextLevel(next_id) => {
-            let res = if next_id.starts_with("trial_") {
+            let res = if next_id.starts_with(wyrdstone_core::VOYAGE_BUILDING_ID) {
+                ctx.start_voyage_stage(next_id)
+            } else if next_id.starts_with("trial_") {
                 ctx.start_trial(next_id)
             } else {
                 ctx.start_level(next_id)
@@ -2048,7 +2164,7 @@ pub fn handle_result_buttons(
     }
     if keys.just_pressed(KeyCode::Escape) {
         *focus_idx = None;
-        next_state.set(AppState::FjordCity);
+        next_state.set(origin_state(&ctx));
         return;
     }
 
@@ -2159,7 +2275,7 @@ pub fn handle_result_buttons(
                 return;
             }
         }
-        next_state.set(AppState::FjordCity);
+        next_state.set(origin_state(&ctx));
         return;
     }
 

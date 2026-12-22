@@ -44,6 +44,10 @@ use wyrdstone_core::{
 
 /// Keyboard hints are shown on desktop only, where they may sit below body size.
 const KEYCAP_SHRINK_PX: f32 = 2.0;
+const PHONE_RAIL_PADDING_PX: f32 = 5.0;
+/// Between the scrolling column of a phone rail and its scrollbar.
+const PHONE_RAIL_TRACK_GAP_PX: f32 = 3.0;
+const PHONE_RAIL_SCROLL_PAD_PX: f32 = 2.0;
 
 fn moves_label(i18n: &I18nCatalog, session: &LevelSession) -> String {
     if session.is_blitz {
@@ -151,17 +155,31 @@ fn fury_label(i18n: &I18nCatalog, session: &LevelSession, is_compact: bool) -> S
     }
 }
 
-fn boss_hp_label(i18n: &I18nCatalog, boss: &BossState, weakness_mult: u32) -> String {
-    let boss_hp_key = if boss.is_phase2() {
-        "match3.boss.phase2_badge"
+/// On the side rails each value has its own line, and the narrow phone rail leaves the maximum
+/// to the bar so that the hit points are never cut.
+fn boss_hp_label(
+    i18n: &I18nCatalog,
+    boss: &BossState,
+    weakness_mult: u32,
+    hud_mode: HudLayoutMode,
+) -> String {
+    let key = match (hud_mode.uses_side_rails(), boss.is_phase2()) {
+        (false, false) => "match3.boss.hp",
+        (false, true) => "match3.boss.phase2_badge",
+        (true, false) => "match3.boss.hp_rail",
+        (true, true) => "match3.boss.phase2_rail",
+    };
+    // The one-line form takes the two numbers apart; the wide rail shows them together.
+    let hp = if hud_mode.is_desktop_wide() {
+        format!("{}/{}", boss.hp, boss.def.max_hp)
     } else {
-        "match3.boss.hp"
+        boss.hp.to_string()
     };
     let mut base = i18n.t_fmt(
-        boss_hp_key,
+        key,
         &[
             ("boss", i18n.t(&boss.def.name_key).to_string()),
-            ("hp", boss.hp.to_string()),
+            ("hp", hp),
             ("max", boss.def.max_hp.to_string()),
             ("mult", weakness_mult.to_string()),
             (
@@ -172,7 +190,11 @@ fn boss_hp_label(i18n: &I18nCatalog, boss: &BossState, weakness_mult: u32) -> St
         ],
     );
     if boss.exposed_turns > 0 {
-        base.push(' ');
+        base.push(if hud_mode.uses_side_rails() {
+            '\n'
+        } else {
+            ' '
+        });
         base.push_str(&i18n.t_fmt(
             "match3.boss.exposed_tag",
             &[("turns", boss.exposed_turns.to_string())],
@@ -233,8 +255,9 @@ fn ftue_coach_key(total_victories: u32, session: &LevelSession) -> Option<&'stat
     if total_victories > 0 || session.is_trial || session.is_blitz {
         return None;
     }
+    // A full Fury gauge has its own one-time bubble, see `fury_tip`.
     if session.can_trigger_fury() {
-        Some("match3.ftue.fury_ready")
+        None
     } else if !session.board.find_booster_combo_pairs().is_empty() {
         Some("match3.ftue.booster_combo")
     } else if !session.board.find_remaining_boosters().is_empty() {
@@ -354,7 +377,8 @@ pub struct HudTextQueries<'w, 's> {
 
 impl HudTextQueries<'_, '_> {
     /// Rewrites moves, score, objective, combo, fury texts and boss HP / Patron Fury bars from the live session.
-    pub(super) fn refresh(&mut self, ctx: &GameContext, is_compact: bool) {
+    pub(super) fn refresh(&mut self, ctx: &GameContext, hud_mode: HudLayoutMode) {
+        let is_compact = hud_mode.is_compact();
         let Some(session) = &ctx.active_session else {
             return;
         };
@@ -377,7 +401,7 @@ impl HudTextQueries<'_, '_> {
                 fury_label(i18n, session, is_compact)
             } else if boss_hp.is_some() {
                 match &session.boss {
-                    Some(boss) => boss_hp_label(i18n, boss, weakness_mult),
+                    Some(boss) => boss_hp_label(i18n, boss, weakness_mult, hud_mode),
                     None => continue,
                 }
             } else if overdrive.is_some() {
@@ -454,6 +478,11 @@ fn spawn_moves_score_overdrive(
                 JustifyContent::FlexStart
             },
             align_items: AlignItems::Center,
+            flex_wrap: if vertical {
+                FlexWrap::Wrap
+            } else {
+                FlexWrap::NoWrap
+            },
             border: UiRect::all(Val::Px(if low_moves || hot_blitz { 2.0 } else { 1.0 })),
             ..default()
         },
@@ -646,7 +675,13 @@ fn spawn_objectives_or_boss(
             } else {
                 FlexDirection::Row
             },
-            flex_wrap: FlexWrap::Wrap,
+            // A wrapping column is as wide as its longest text, which then runs out of the rail.
+            flex_wrap: if uses_rails {
+                FlexWrap::NoWrap
+            } else {
+                FlexWrap::Wrap
+            },
+            min_width: Val::Px(0.0),
             align_items: if uses_rails {
                 AlignItems::Stretch
             } else {
@@ -795,6 +830,7 @@ fn spawn_objectives_or_boss(
                         i18n,
                         boss,
                         ctx.data.balance.boss.weakness_multiplier,
+                        hud_mode,
                     )),
                     TextFont {
                         font_size: if is_compact || is_wide {
@@ -2078,7 +2114,7 @@ pub(super) fn spawn_match3_hud(
                         flex_direction: FlexDirection::Column,
                         justify_content: JustifyContent::SpaceBetween,
                         align_items: AlignItems::Stretch,
-                        padding: UiRect::all(Val::Px(5.0)),
+                        padding: UiRect::all(Val::Px(PHONE_RAIL_PADDING_PX)),
                         row_gap: Val::Px(4.0),
                         overflow: Overflow::clip(),
                         ..default()
@@ -2091,7 +2127,8 @@ pub(super) fn spawn_match3_hud(
                         flex_grow: 1.0,
                         flex_shrink: 1.0,
                         min_height: Val::Px(0.0),
-                        column_gap: Val::Px(3.0),
+                        column_gap: Val::Px(PHONE_RAIL_TRACK_GAP_PX),
+                        min_width: Val::Px(0.0),
                         ..default()
                     })
                     .with_children(|scroll_row| {
@@ -2110,10 +2147,12 @@ pub(super) fn spawn_match3_hud(
                                     flex_grow: 1.0,
                                     flex_shrink: 1.0,
                                     min_height: Val::Px(0.0),
+                                    // Never wider than the rail, so that its texts wrap.
+                                    min_width: Val::Px(0.0),
                                     overflow: Overflow::scroll_y(),
                                     row_gap: Val::Px(6.0),
                                     align_items: AlignItems::Stretch,
-                                    padding: UiRect::right(Val::Px(2.0)),
+                                    padding: UiRect::right(Val::Px(PHONE_RAIL_SCROLL_PAD_PX)),
                                     ..default()
                                 },
                             ))
@@ -3868,6 +3907,42 @@ fn spawn_mobile_drawer_overlay(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scroll::SCROLLBAR_TRACK_WIDTH_PX;
+    use wyrdstone_core::{GameDataBundle, Language};
+
+    /// The estimate that sizes the map plates, on the narrowest phone rail: the hit points stay
+    /// on one line, and no word is wider than the room it wraps in.
+    #[test]
+    fn every_boss_rail_text_fits_the_narrowest_phone_rail() {
+        let text_px = |text: &str| text.chars().count() as f32 * FONT_SMALL * GLYPH_ADVANCE_EM;
+        let safe = SafeAreaInsets::default();
+        for (w, h) in [(640.0, 360.0), (667.0, 375.0), (844.0, 390.0)] {
+            let room = super::super::compute_phone_landscape_rail_width(w, h, safe)
+                - 2.0 * PHONE_RAIL_PADDING_PX
+                - PHONE_RAIL_TRACK_GAP_PX
+                - SCROLLBAR_TRACK_WIDTH_PX
+                - PHONE_RAIL_SCROLL_PAD_PX;
+            for lang in [Language::En, Language::Fr] {
+                let data = GameDataBundle::load_bundled(lang).expect("bundled data");
+                for def in &data.bosses {
+                    let mut boss = BossState::new(def.clone());
+                    // Well past the largest Gauntlet and Expedition bosses.
+                    boss.hp = 9_999_999;
+                    boss.def.max_hp = boss.hp;
+                    boss.exposed_turns = 9;
+                    let label = boss_hp_label(&data.i18n, &boss, 2, HudLayoutMode::PhoneLandscape);
+                    let hp_line = label
+                        .lines()
+                        .find(|line| line.contains("9999999"))
+                        .expect("hit points");
+                    assert!(text_px(hp_line) <= room, "{hp_line} at {w}x{h}");
+                    for word in label.split_whitespace() {
+                        assert!(text_px(word) <= room, "{word} at {w}x{h}");
+                    }
+                }
+            }
+        }
+    }
 
     fn shape() -> HudShape {
         HudShape {

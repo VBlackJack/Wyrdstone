@@ -73,6 +73,8 @@ pub struct ScrollBarThumb {
     pub kind: ScrollPanelKind,
 }
 
+pub const SCROLLBAR_TRACK_WIDTH_PX: f32 = 6.0;
+
 /// Spawns a slim Nordic vertical scrollbar track + proportional thumb next to a `ScrollablePanel`.
 pub fn spawn_scrollbar_track(parent: &mut ChildBuilder, kind: ScrollPanelKind) {
     parent
@@ -80,7 +82,7 @@ pub fn spawn_scrollbar_track(parent: &mut ChildBuilder, kind: ScrollPanelKind) {
             ScrollBarTrack { kind },
             Node {
                 display: Display::None,
-                width: Val::Px(6.0),
+                width: Val::Px(SCROLLBAR_TRACK_WIDTH_PX),
                 height: Val::Percent(100.0),
                 flex_shrink: 0.0,
                 ..default()
