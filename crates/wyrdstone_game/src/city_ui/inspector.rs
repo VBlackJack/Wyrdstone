@@ -24,7 +24,10 @@ use crate::fjord_art::FjordTextures;
 use crate::scroll::{spawn_scrollbar_track, ScrollMoreHint, ScrollPanelKind, ScrollablePanel};
 use crate::state::{now_unix_secs, GameContext};
 use crate::theme::*;
-use crate::ui_style::display_font;
+use crate::ui_style::{
+    display_font, InspectorActions, InspectorBody, InspectorClose, InspectorHeader,
+    InspectorScrollHint, InspectorTabs, InspectorTitle,
+};
 use bevy::prelude::*;
 use bevy::ui::RelativeCursorPosition;
 use wyrdstone_core::{
@@ -97,6 +100,7 @@ pub(super) fn spawn_building_inspector(
     // Sticky drawer header with optional portrait thumbnail, building title, and Close button
     inspector
         .spawn((
+            InspectorHeader,
             Node {
                 justify_content: JustifyContent::SpaceBetween,
                 align_items: AlignItems::Center,
@@ -109,14 +113,17 @@ pub(super) fn spawn_building_inspector(
             BorderColor(Color::srgba(0.93, 0.74, 0.29, 0.35)),
         ))
         .with_children(|hdr| {
-            hdr.spawn(Node {
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::Center,
-                column_gap: Val::Px(8.0),
-                flex_shrink: 1.0,
-                min_width: Val::Px(0.0),
-                ..default()
-            })
+            hdr.spawn((
+                InspectorTitle,
+                Node {
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: Val::Px(8.0),
+                    flex_shrink: 1.0,
+                    min_width: Val::Px(0.0),
+                    ..default()
+                },
+            ))
             .with_children(|left| {
                 if is_compact {
                     if let Some(img) = fjord_art.building_image(&b.id) {
@@ -173,7 +180,7 @@ pub(super) fn spawn_building_inspector(
                         tcol.spawn((
                             Text::new(status_line.clone()),
                             TextFont {
-                                font_size: FONT_SMALL - 1.0,
+                                font_size: FONT_SMALL,
                                 ..default()
                             },
                             TextColor(COLOR_TEXT_MUTED),
@@ -181,24 +188,30 @@ pub(super) fn spawn_building_inspector(
                     }
                 });
             });
-            spawn_small_button(
-                hdr,
-                i18n.t("city.panel.amulets.close"),
-                CityAction::CloseInspector,
-                COLOR_ACCENT_CRIMSON,
-                true,
-            );
+            hdr.spawn((InspectorClose, Node::default()))
+                .with_children(|slot| {
+                    spawn_small_button(
+                        slot,
+                        i18n.t("city.panel.amulets.close"),
+                        CityAction::CloseInspector,
+                        COLOR_ACCENT_CRIMSON,
+                        true,
+                    );
+                });
         });
 
     // Segmented 2-tab switch (Raid vs Upgrade & Mastery)
     let upgrade_attention = can_upgrade_now || harvest_ready;
     inspector
-        .spawn(Node {
-            flex_direction: FlexDirection::Row,
-            column_gap: Val::Px(6.0),
-            flex_shrink: 0.0,
-            ..default()
-        })
+        .spawn((
+            InspectorTabs,
+            Node {
+                flex_direction: FlexDirection::Row,
+                column_gap: Val::Px(6.0),
+                flex_shrink: 0.0,
+                ..default()
+            },
+        ))
         .with_children(|tabs| {
             for (tab, label, attention) in [
                 (
@@ -276,6 +289,7 @@ pub(super) fn spawn_building_inspector(
         .with_children(|scroll_row| {
             scroll_row
                 .spawn((
+                    InspectorBody,
                     ScrollablePanel {
                         kind: ScrollPanelKind::Inspector,
                     },
@@ -505,7 +519,7 @@ pub(super) fn spawn_building_inspector(
                                     mbox.spawn((
                                         Text::new(active_line),
                                         TextFont {
-                                            font_size: FONT_SMALL - 1.0,
+                                            font_size: FONT_SMALL,
                                             ..default()
                                         },
                                         TextColor(COLOR_ACCENT_TEAL_TEXT),
@@ -568,7 +582,7 @@ pub(super) fn spawn_building_inspector(
                                 mbox.spawn((
                                     Text::new(next_line),
                                     TextFont {
-                                        font_size: FONT_SMALL - 1.0,
+                                        font_size: FONT_SMALL,
                                         ..default()
                                     },
                                     TextColor(if stars >= 5 {
@@ -942,7 +956,7 @@ pub(super) fn spawn_building_inspector(
                             prev.spawn((
                                 Text::new(i18n.t(level.tactical_tip_key())),
                                 TextFont {
-                                    font_size: FONT_SMALL - 1.0,
+                                    font_size: FONT_SMALL,
                                     ..default()
                                 },
                                 TextColor(COLOR_TEXT_MUTED),
@@ -1071,7 +1085,7 @@ pub(super) fn spawn_building_inspector(
                                 fbox.spawn((
                                     Text::new(i18n.t(flame.desc_key())),
                                     TextFont {
-                                        font_size: FONT_SMALL - 1.0,
+                                        font_size: FONT_SMALL,
                                         ..default()
                                     },
                                     TextColor(COLOR_TEXT_PRIMARY),
@@ -1090,7 +1104,7 @@ pub(super) fn spawn_building_inspector(
                                 fbox.spawn((
                                     Text::new(next_line),
                                     TextFont {
-                                        font_size: FONT_SMALL - 1.0,
+                                        font_size: FONT_SMALL,
                                         ..default()
                                     },
                                     TextColor(COLOR_ACCENT_TEAL_TEXT),
@@ -1209,6 +1223,7 @@ pub(super) fn spawn_building_inspector(
     // Auto-hiding scroll indicator when inspector content overflows vertically
     inspector
         .spawn((
+            InspectorScrollHint,
             ScrollMoreHint {
                 kind: ScrollPanelKind::Inspector,
             },
@@ -1235,12 +1250,15 @@ pub(super) fn spawn_building_inspector(
     let energy_cost = ctx.data.balance.energy_cost_per_level;
     let can_play = unlocked && ctx.city.energy >= energy_cost;
     inspector
-        .spawn(Node {
-            flex_direction: FlexDirection::Column,
-            flex_shrink: 0.0,
-            row_gap: Val::Px(6.0),
-            ..default()
-        })
+        .spawn((
+            InspectorActions,
+            Node {
+                flex_direction: FlexDirection::Column,
+                flex_shrink: 0.0,
+                row_gap: Val::Px(6.0),
+                ..default()
+            },
+        ))
         .with_children(|actions| {
             // Notice pinned above the action buttons so it never hides at the end of scroll content.
             if !unlocked {

@@ -42,6 +42,9 @@ use wyrdstone_core::{
     WEEKLY_MEDAL_THRESHOLDS,
 };
 
+/// Keyboard hints are shown on desktop only, where they may sit below body size.
+const KEYCAP_SHRINK_PX: f32 = 2.0;
+
 fn moves_label(i18n: &I18nCatalog, session: &LevelSession) -> String {
     if session.is_blitz {
         i18n.t_fmt(
@@ -1104,7 +1107,7 @@ fn spawn_active_buffs_card(parent: &mut ChildBuilder, i18n: &I18nCatalog, sessio
                 card.spawn((
                     Text::new(line),
                     TextFont {
-                        font_size: FONT_SMALL - 1.0,
+                        font_size: FONT_SMALL,
                         ..default()
                     },
                     TextColor(col),
@@ -1397,7 +1400,7 @@ fn spawn_fury_card(
                 row.spawn((
                     Text::new(i18n.t("match3.hud.keycap_fury")),
                     TextFont {
-                        font_size: FONT_SMALL - 2.0,
+                        font_size: FONT_SMALL - KEYCAP_SHRINK_PX,
                         ..default()
                     },
                     TextColor(if fury_ready {
@@ -1676,11 +1679,7 @@ fn spawn_tooltip_section(
                 Match3TooltipText,
                 Text::new(initial_tip),
                 TextFont {
-                    font_size: if compact_rail {
-                        FONT_SMALL - 1.5
-                    } else {
-                        FONT_SMALL
-                    },
+                    font_size: FONT_SMALL,
                     ..default()
                 },
                 TextColor(COLOR_ACCENT_GOLD),
@@ -1726,11 +1725,7 @@ fn spawn_tooltip_section(
                         btn.spawn((
                             Text::new(i18n.t("match3.tool.cancel")),
                             TextFont {
-                                font_size: if compact_rail {
-                                    FONT_SMALL - 1.0
-                                } else {
-                                    FONT_SMALL
-                                },
+                                font_size: FONT_SMALL,
                                 ..default()
                             },
                             TextColor(COLOR_TEXT_PRIMARY),
@@ -1950,12 +1945,12 @@ pub(super) fn spawn_match3_hud(
                             ..default()
                         })
                         .with_children(|hdr| {
+                            // Two equal columns keep the four actions on one grid.
                             hdr.spawn(Node {
+                                display: Display::Grid,
+                                grid_template_columns: RepeatedGridTrack::flex(2, 1.0),
                                 column_gap: Val::Px(6.0),
                                 row_gap: Val::Px(6.0),
-                                flex_wrap: FlexWrap::Wrap,
-                                justify_content: JustifyContent::SpaceBetween,
-                                align_items: AlignItems::Center,
                                 ..default()
                             })
                             .with_children(|u_row| {
@@ -2062,7 +2057,7 @@ pub(super) fn spawn_match3_hud(
                             foot.spawn((
                                 Text::new(i18n.t("match3.hud.shortcuts_hint")),
                                 TextFont {
-                                    font_size: FONT_SMALL - 2.0,
+                                    font_size: FONT_SMALL - KEYCAP_SHRINK_PX,
                                     ..default()
                                 },
                                 TextColor(COLOR_TEXT_MUTED),
@@ -3169,7 +3164,7 @@ fn spawn_portrait_bottom_dock(
                 bottom.spawn((
                     Text::new(i18n.t(ftue_key)),
                     TextFont {
-                        font_size: FONT_SMALL - 1.5,
+                        font_size: FONT_SMALL,
                         ..default()
                     },
                     TextColor(COLOR_ACCENT_GOLD),
@@ -3496,7 +3491,7 @@ fn spawn_mobile_drawer_overlay(
                                         Node {
                                             flex_grow: 1.0,
                                             min_width: Val::Px(136.0),
-                                            min_height: Val::Px(48.0),
+                                            min_height: Val::Px(MIN_TOUCH_TARGET_PX),
                                             padding: UiRect::axes(Val::Px(8.0), Val::Px(6.0)),
                                             column_gap: Val::Px(8.0),
                                             justify_content: JustifyContent::FlexStart,
@@ -3707,7 +3702,7 @@ fn spawn_mobile_drawer_overlay(
                                         Node {
                                             flex_grow: 1.0,
                                             min_width: Val::Px(134.0),
-                                            min_height: Val::Px(46.0),
+                                            min_height: Val::Px(MIN_TOUCH_TARGET_PX),
                                             padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
                                             justify_content: JustifyContent::Center,
                                             align_items: AlignItems::Center,
