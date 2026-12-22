@@ -112,9 +112,11 @@ const WONDER_TREES: [(&[u8], f32); 3] = [
     (sprite_bytes!("wonder_yggdrasil_2"), 9.0),
     (sprite_bytes!("wonder_yggdrasil_3"), 12.5),
 ];
-/// Reserved map pin of the campaign: base x, base y and width, in map percentages.
-#[allow(dead_code, reason = "reserved for the campaign pin, not spawned yet")]
-pub const CAMPAIGN_PIN_PCT: (f32, f32, f32) = (66.0, 42.5, 13.0);
+/// Gate of the Great Voyage.
+const BIFROST_GATE_PNG: &[u8] = sprite_bytes!("bifrost_gate");
+/// Map pin of the Great Voyage, on the headland above the fjord: base x, base y and width, in
+/// map percentages. The bay itself belongs to the Great Hall and the longship dock.
+pub const CAMPAIGN_PIN_PCT: (f32, f32, f32) = (35.0, 63.0, 9.0);
 const PORTRAIT_JARL_PNG: &[u8] = include_bytes!("../../../assets/sprites/portrait_jarl.png");
 const PORTRAIT_BROKK_PNG: &[u8] = include_bytes!("../../../assets/sprites/portrait_brokk.png");
 const PORTRAIT_VOLVA_PNG: &[u8] = include_bytes!("../../../assets/sprites/portrait_volva.png");
@@ -185,6 +187,7 @@ pub struct FjordTextures {
     pub buildings: HashMap<String, Handle<Image>>,
     pub map_buildings: HashMap<String, MapBuildingArt>,
     pub wonder_trees: [MapSprite; 3],
+    pub bifrost_gate: MapSprite,
     pub portraits: HashMap<String, Handle<Image>>,
     pub boss_portraits: HashMap<String, Handle<Image>>,
     pub patron_portraits: HashMap<PatronGod, Handle<Image>>,
@@ -363,6 +366,7 @@ pub fn init_fjord_textures(
         map_buildings.insert(source.id.to_string(), art);
     }
     let wonder_trees = WONDER_TREES.map(|(bytes, width_pct)| map_sprite(bytes, width_pct));
+    let bifrost_gate = map_sprite(BIFROST_GATE_PNG, CAMPAIGN_PIN_PCT.2);
 
     let mut portraits = HashMap::new();
     portraits.insert(
@@ -481,6 +485,7 @@ pub fn init_fjord_textures(
         buildings,
         map_buildings,
         wonder_trees,
+        bifrost_gate,
         portraits,
         boss_portraits,
         patron_portraits,
@@ -555,7 +560,7 @@ fn try_decode_image(bytes: &[u8]) -> Result<Image, TextureError> {
     )
 }
 
-fn decode_image(bytes: &[u8]) -> Image {
+pub(crate) fn decode_image(bytes: &[u8]) -> Image {
     try_decode_image(bytes).unwrap_or_else(|err| {
         error!("Failed to decode a bundled picture: {err}");
         Image::new_fill(

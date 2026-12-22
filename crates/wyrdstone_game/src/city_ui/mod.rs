@@ -46,8 +46,8 @@ use bevy::window::{MonitorSelection, PrimaryWindow, WindowMode, WindowResized};
 #[cfg(any(target_os = "android", target_arch = "wasm32"))]
 use bevy::window::{PrimaryWindow, WindowResized};
 use wyrdstone_core::{
-    ActiveTool, BalanceConfig, EndlessDecreeKind, I18nCatalog, PatronGod, PlayMode, QuestCondition,
-    RealmTheme,
+    ActiveTool, EndlessDecreeKind, GameDataBundle, I18nCatalog, PatronGod, PlayMode,
+    QuestCondition, RealmTheme,
 };
 
 const CELEBRATION_DURATION_SECS: f32 = 3.2;
@@ -105,6 +105,8 @@ const DESKTOP_DOCK_GLYPH_EM: f32 = 0.52;
 const HUB_BUTTON_CHROME_PX: f32 = 24.0;
 /// Narrowest five buttons with two-line labels can get.
 const DESKTOP_DOCK_MIN_WIDTH_PX: f32 = 424.0;
+/// Room the sixth button, the Voyage, needs with its label wrapped.
+const DESKTOP_DOCK_VOYAGE_MIN_PX: f32 = 96.0;
 /// Free space kept between the goal card and the action dock.
 const CARD_DOCK_GAP_PX: f32 = 8.0;
 /// Widest the village banner gets, as a share of the window width.
@@ -162,10 +164,31 @@ fn phone_map_shift_px(win_w: f32, map_w: f32, safe_right: f32) -> f32 {
     (safe_right - (win_w - map_w) * 0.5).max(0.0)
 }
 
-/// Width of the desktop dock with all five buttons on one line, two-digit badges included.
+/// The longest label the Voyage button of the dock can show.
+fn longest_voyage_label(data: &GameDataBundle) -> String {
+    data.voyage
+        .iter()
+        .map(|realm| {
+            let total = realm.stages.len().to_string();
+            data.i18n.t_fmt(
+                "voyage.ui.dock",
+                &[
+                    ("realm", data.i18n.t(&realm.name_key).to_string()),
+                    ("n", total.clone()),
+                    ("total", total),
+                ],
+            )
+        })
+        .chain([data.i18n.t("voyage.ui.dock_locked").to_string()])
+        .max_by_key(|label| label.chars().count())
+        .unwrap_or_default()
+}
+
+/// Width of the desktop dock with all its buttons on one line, two-digit badges included.
 /// It errs on the wide side: the dock is capped to what is returned here.
-fn desktop_dock_natural_px(i18n: &I18nCatalog, balance: &BalanceConfig) -> f32 {
-    let labels = [
+fn desktop_dock_natural_px(data: &GameDataBundle, with_voyage: bool) -> f32 {
+    let (i18n, balance) = (&data.i18n, &data.balance);
+    let mut labels = vec![
         i18n.t_fmt("city.harvest.collect_all", &[("count", "99".to_string())]),
         i18n.t_fmt(
             "city.button.drink_mead",
@@ -178,6 +201,9 @@ fn desktop_dock_natural_px(i18n: &I18nCatalog, balance: &BalanceConfig) -> f32 {
         badged_label(i18n, "city.drawer.clan.button", 99),
         badged_label(i18n, "city.button.menu", 9),
     ];
+    if with_voyage {
+        labels.push(longest_voyage_label(data));
+    }
     let buttons: f32 = labels
         .iter()
         .map(|label| {
@@ -195,8 +221,10 @@ fn quest_card_min_left(win_w: f32, win_h: f32) -> f32 {
 }
 
 /// Whether the card fits between Odin's Shrine and the dock; if not it goes to the left edge.
-fn quest_card_fits_bay(win_w: f32, win_h: f32) -> bool {
+/// The dock sits inside the right inset.
+fn quest_card_fits_bay(win_w: f32, win_h: f32, safe: SafeAreaInsets) -> bool {
     let beside = win_w
+        - safe.right
         - DESKTOP_DOCK_EDGE_PX
         - CARD_DOCK_GAP_PX
         - quest_card_min_left(win_w, win_h)
@@ -204,18 +232,40 @@ fn quest_card_fits_bay(win_w: f32, win_h: f32) -> bool {
     beside >= QUEST_CARD_READABLE_WIDTH_PX
 }
 
-/// Widest the desktop dock may be: narrower windows wrap its labels to make room for the card.
-fn desktop_dock_max_px(win_w: f32, win_h: f32, i18n: &I18nCatalog, balance: &BalanceConfig) -> f32 {
-    let card_left = if quest_card_fits_bay(win_w, win_h) {
+/// Width the window leaves the desktop dock beside a readable goal card.
+fn desktop_dock_room_px(win_w: f32, win_h: f32, safe: SafeAreaInsets) -> f32 {
+    let card_left = if quest_card_fits_bay(win_w, win_h, safe) {
         quest_card_min_left(win_w, win_h)
     } else {
-        DESKTOP_DOCK_EDGE_PX
+        DESKTOP_DOCK_EDGE_PX + safe.left
     };
-    let room =
-        win_w - DESKTOP_DOCK_EDGE_PX - CARD_DOCK_GAP_PX - card_left - QUEST_CARD_READABLE_WIDTH_PX;
-    desktop_dock_natural_px(i18n, balance)
-        .min(room)
-        .max(DESKTOP_DOCK_MIN_WIDTH_PX)
+    win_w
+        - safe.right
+        - DESKTOP_DOCK_EDGE_PX
+        - CARD_DOCK_GAP_PX
+        - card_left
+        - QUEST_CARD_READABLE_WIDTH_PX
+}
+
+/// Whether the desktop dock carries the Voyage. Where it cannot, the map pin and the Modes
+/// drawer still lead there.
+fn desktop_dock_has_voyage(win_w: f32, win_h: f32, safe: SafeAreaInsets) -> bool {
+    desktop_dock_room_px(win_w, win_h, safe)
+        >= DESKTOP_DOCK_MIN_WIDTH_PX + DESKTOP_DOCK_VOYAGE_MIN_PX
+}
+
+/// Widest the desktop dock may be: narrower windows wrap its labels to make room for the card.
+fn desktop_dock_max_px(win_w: f32, win_h: f32, data: &GameDataBundle, safe: SafeAreaInsets) -> f32 {
+    let with_voyage = desktop_dock_has_voyage(win_w, win_h, safe);
+    let min = DESKTOP_DOCK_MIN_WIDTH_PX
+        + if with_voyage {
+            DESKTOP_DOCK_VOYAGE_MIN_PX
+        } else {
+            0.0
+        };
+    desktop_dock_natural_px(data, with_voyage)
+        .min(desktop_dock_room_px(win_w, win_h, safe))
+        .max(min)
 }
 
 /// Where the landscape quest card goes, before the safe area.
@@ -227,7 +277,13 @@ pub(crate) struct CardSpot {
 }
 
 /// `dock_w` is the desktop dock's widest; a phone has its dock in a column and ignores it.
-fn landscape_quest_card_spot(win_w: f32, win_h: f32, is_phone: bool, dock_w: f32) -> CardSpot {
+fn landscape_quest_card_spot(
+    win_w: f32,
+    win_h: f32,
+    is_phone: bool,
+    dock_w: f32,
+    safe: SafeAreaInsets,
+) -> CardSpot {
     let (canvas_w, _) = compute_fjord_canvas_size(win_w, win_h, false);
     let preferred = (win_w - canvas_w) * 0.5 + canvas_w * QUEST_CARD_LEFT_PCT / 100.0;
     let bay = (canvas_w * (QUEST_CARD_RIGHT_PCT - QUEST_CARD_LEFT_PCT) / 100.0)
@@ -239,11 +295,21 @@ fn landscape_quest_card_spot(win_w: f32, win_h: f32, is_phone: bool, dock_w: f32
             bottom: PHONE_QUEST_CARD_BOTTOM_PX,
         };
     }
-    let right = win_w - DESKTOP_DOCK_EDGE_PX - dock_w - CARD_DOCK_GAP_PX;
-    if !quest_card_fits_bay(win_w, win_h) {
+    let right = win_w - safe.right - DESKTOP_DOCK_EDGE_PX - dock_w - CARD_DOCK_GAP_PX;
+    if !quest_card_fits_bay(win_w, win_h, safe) {
+        let left = DESKTOP_DOCK_EDGE_PX + safe.left;
+        if right - left < QUEST_CARD_READABLE_WIDTH_PX {
+            // Insets leave no room beside the dock: the card stands on it instead.
+            return CardSpot {
+                left,
+                width: (win_w - safe.right - DESKTOP_DOCK_EDGE_PX - left)
+                    .min(QUEST_CARD_MAX_WIDTH_PX),
+                bottom: DESKTOP_DOCK_BOTTOM_PX + DESKTOP_DOCK_HEIGHT_PX + CARD_DOCK_GAP_PX,
+            };
+        }
         return CardSpot {
-            left: DESKTOP_DOCK_EDGE_PX,
-            width: (right - DESKTOP_DOCK_EDGE_PX).min(QUEST_CARD_MAX_WIDTH_PX),
+            left,
+            width: (right - left).min(QUEST_CARD_MAX_WIDTH_PX),
             bottom: DESKTOP_DOCK_BOTTOM_PX,
         };
     }
@@ -260,6 +326,22 @@ fn landscape_quest_card_spot(win_w: f32, win_h: f32, is_phone: bool, dock_w: f32
 #[derive(Component)]
 pub struct DesktopActionDock;
 
+/// Marks the slot of the Voyage button, which a narrow desktop window hides.
+#[derive(Component)]
+pub struct DockVoyageButton;
+
+type VoyageSlotQuery<'w, 's> = Query<
+    'w,
+    's,
+    &'static mut Node,
+    (
+        With<DockVoyageButton>,
+        Without<goal_card::GoalCard>,
+        Without<goal_card::GoalCardFace>,
+        Without<DesktopActionDock>,
+    ),
+>;
+
 type CardFaceQuery<'w, 's> = Query<
     'w,
     's,
@@ -268,28 +350,71 @@ type CardFaceQuery<'w, 's> = Query<
         With<goal_card::GoalCardFace>,
         Without<goal_card::GoalCard>,
         Without<DesktopActionDock>,
+        Without<DockVoyageButton>,
     ),
 >;
 
+/// Where the landscape goal card goes in the window, safe area included.
+fn placed_card_spot(
+    window: Vec2,
+    is_phone: bool,
+    safe: SafeAreaInsets,
+    data: &GameDataBundle,
+) -> CardSpot {
+    let dock_w = desktop_dock_max_px(window.x, window.y, data, safe);
+    let spot = landscape_quest_card_spot(window.x, window.y, is_phone, dock_w, safe);
+    // A phone card follows the map where an inset moves it.
+    let shift = if is_phone {
+        let (map_w, _) = compute_fjord_canvas_size(window.x, window.y, false);
+        phone_map_shift_px(window.x, map_w, safe.right)
+    } else {
+        0.0
+    };
+    CardSpot {
+        left: spot.left - shift,
+        width: spot.width,
+        bottom: spot.bottom + safe.bottom,
+    }
+}
+
 /// Keeps the goal card and the dock apart while the window is resized.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a Bevy system: the card, the dock and the parts that follow them"
+)]
 pub fn sync_card_and_dock(
     ctx: Res<GameContext>,
     layout_mode: Res<CityLayoutMode>,
+    safe_area: Res<SafeAreaInsets>,
     mut last_size: Local<Vec2>,
     mut cards: Query<&mut Node, (With<goal_card::GoalCard>, Without<DesktopActionDock>)>,
     mut docks: Query<&mut Node, (With<DesktopActionDock>, Without<goal_card::GoalCard>)>,
     mut faces: CardFaceQuery,
+    mut voyage_slots: VoyageSlotQuery,
 ) {
     let size = layout_mode.window_size;
-    if *last_size == size || layout_mode.hud_mode.is_mobile() {
+    let hud_mode = layout_mode.hud_mode;
+    // A portrait card hangs from both sides of the window and follows it by itself.
+    if *last_size == size || hud_mode.is_portrait() {
         return;
     }
     *last_size = size;
-    let dock_w = desktop_dock_max_px(size.x, size.y, &ctx.data.i18n, &ctx.data.balance);
-    for mut dock in &mut docks {
-        dock.max_width = Val::Px(dock_w);
+    let safe = *safe_area;
+    let is_phone = hud_mode.is_phone_landscape();
+    if !is_phone {
+        let dock_w = desktop_dock_max_px(size.x, size.y, &ctx.data, safe);
+        for mut slot in &mut voyage_slots {
+            slot.display = if desktop_dock_has_voyage(size.x, size.y, safe) {
+                Display::Flex
+            } else {
+                Display::None
+            };
+        }
+        for mut dock in &mut docks {
+            dock.max_width = Val::Px(dock_w);
+        }
     }
-    let spot = landscape_quest_card_spot(size.x, size.y, false, dock_w);
+    let spot = placed_card_spot(size, is_phone, safe, &ctx.data);
     for mut card in &mut cards {
         card.left = Val::Px(spot.left);
         card.width = Val::Px(spot.width);
@@ -494,6 +619,8 @@ pub enum CityAction {
     CyclePatron,
     CycleAmulet,
     ShowWonderHint,
+    OpenVoyage,
+    ShowVoyageHint,
     ClaimLoginTribute,
     CollectHarvest(String),
     CollectAllHarvests,
@@ -852,6 +979,18 @@ fn spawn_city_tree(
     let clan_badge = claimable_feats + claimable_cols + claimable_bounties;
     let tribute_ready = ctx.city.is_login_tribute_available(today_day_index());
     let right_panel_open = inspector_open || active_drawer != CityDrawer::None;
+    // The first quest's card replaces the first step of the tutorial banner.
+    let q1_active = ctx.tutorial_step == 0
+        && ctx
+            .city
+            .active_quest(&ctx.data.quests)
+            .is_some_and(|q| q.id == "q1");
+    // The realm ascension is offered only while the hub is clean.
+    let ascend_ready = ctx.active_modal == ActiveModal::None
+        && !right_panel_open
+        && ctx.celebration_message.is_none()
+        && !(ctx.tutorial_step < 3 && !q1_active)
+        && ctx.city.can_ascend_realm(&ctx.data.buildings);
 
     commands
         .spawn((
@@ -1260,11 +1399,6 @@ fn spawn_city_tree(
                         });
 
                     // Guided 3-step Tutorial Banner
-                    let q1_active = ctx.tutorial_step == 0
-                        && ctx
-                            .city
-                            .active_quest(&ctx.data.quests)
-                            .is_some_and(|q| q.id == "q1");
                     if ctx.tutorial_step < 3 && !q1_active {
                         let step_key = match ctx.tutorial_step {
                             0 => "tutorial.step0",
@@ -1354,24 +1488,36 @@ fn spawn_city_tree(
                     }
 
                     // 2b. Left strip: supplies, and the realm ascension when the hub is clean
-                    let ascend_ready = ctx.active_modal == ActiveModal::None
-                        && !right_panel_open
-                        && ctx.celebration_message.is_none()
-                        && !(ctx.tutorial_step < 3 && !q1_active)
-                        && ctx.city.can_ascend_realm(&ctx.data.buildings);
-                    let supplies =
-                        is_portrait && (ready_harvests >= 2 || ctx.city.energy < max_energy);
-                    if supplies || ascend_ready {
+                    // The landscape phone dock has no height left for the supplies: they
+                    // stand in a column in the free left margin instead.
+                    let phone_column = hud_mode.is_phone_landscape();
+                    let supplies = (is_portrait || phone_column)
+                        && (ready_harvests >= 2 || ctx.city.energy < max_energy);
+                    // A third button would push this column down onto the forge's name, so
+                    // a landscape phone offers the ascension in the action column.
+                    let ascend_here = ascend_ready && !phone_column;
+                    if supplies || ascend_here {
                         top_col
                             .spawn((
                                 FocusPolicy::Block,
                                 Interaction::default(),
                                 Node {
                                     align_self: AlignSelf::FlexStart,
-                                    flex_wrap: FlexWrap::Wrap,
+                                    flex_direction: if phone_column {
+                                        FlexDirection::Column
+                                    } else {
+                                        FlexDirection::Row
+                                    },
+                                    flex_wrap: if phone_column {
+                                        FlexWrap::NoWrap
+                                    } else {
+                                        FlexWrap::Wrap
+                                    },
                                     column_gap: Val::Px(6.0),
                                     row_gap: Val::Px(4.0),
-                                    max_width: if is_mobile && !is_portrait {
+                                    max_width: if phone_column {
+                                        Val::Px(PHONE_DOCK_WIDTH_PX)
+                                    } else if is_mobile && !is_portrait {
                                         Val::Percent(94.0)
                                     } else {
                                         Val::Percent(100.0)
@@ -1383,15 +1529,8 @@ fn spawn_city_tree(
                                 if supplies {
                                     spawn_supply_buttons(qrow, ctx, ready_harvests, hud_mode);
                                 }
-                                if ascend_ready {
-                                    spawn_small_button_colored(
-                                        qrow,
-                                        i18n.t("city.quick.ascend"),
-                                        CityAction::ToggleModal(ActiveModal::Ascension),
-                                        COLOR_ACCENT_GOLD,
-                                        COLOR_TEXT_DARK,
-                                        true,
-                                    );
+                                if ascend_here {
+                                    spawn_ascend_button(qrow, i18n);
                                 }
                             });
                     }
@@ -1541,8 +1680,11 @@ fn spawn_city_tree(
                     ctx,
                     hud_mode,
                     safe,
-                    active_drawer,
-                    ready_harvests,
+                    DockState {
+                        active_drawer,
+                        ready_harvests,
+                        ascend_ready,
+                    },
                     (win_w, win_h),
                 );
             }
@@ -1590,6 +1732,8 @@ fn spawn_city_tree(
                         ZIndex(45),
                     ))
                     .with_children(|nav| {
+                        let (label, action, bg, fg) = voyage_entry(ctx);
+                        spawn_portrait_nav_button(nav, &label, action, bg, fg);
                         spawn_portrait_nav_button(
                             nav,
                             i18n.t("city.nav.fjord"),
@@ -2049,16 +2193,57 @@ fn spawn_supply_buttons(
     }
 }
 
+/// Label, action and colors of the voyage button that leads the dock and the bottom bar.
+fn voyage_entry(ctx: &GameContext) -> (String, CityAction, Color, Color) {
+    if ctx.city.is_mode_unlocked(PlayMode::Voyage) {
+        (
+            drawers::voyage_progress_label(ctx),
+            CityAction::OpenVoyage,
+            COLOR_ACCENT_GOLD,
+            COLOR_TEXT_DARK,
+        )
+    } else {
+        (
+            ctx.data.i18n.t("voyage.ui.dock_locked").to_string(),
+            CityAction::ShowVoyageHint,
+            COLOR_BUTTON_DISABLED,
+            COLOR_TEXT_MUTED,
+        )
+    }
+}
+
+fn spawn_ascend_button(parent: &mut ChildBuilder, i18n: &I18nCatalog) {
+    spawn_small_button_colored(
+        parent,
+        i18n.t("city.quick.ascend"),
+        CityAction::ToggleModal(ActiveModal::Ascension),
+        COLOR_ACCENT_GOLD,
+        COLOR_TEXT_DARK,
+        true,
+    );
+}
+
+/// What the action dock shows beyond the context.
+struct DockState {
+    active_drawer: CityDrawer,
+    ready_harvests: usize,
+    ascend_ready: bool,
+}
+
 /// Bottom-right tray in landscape; a column beside the map on phones.
 fn spawn_action_dock(
     viewport: &mut ChildBuilder,
     ctx: &GameContext,
     hud_mode: HudLayoutMode,
     safe: SafeAreaInsets,
-    active_drawer: CityDrawer,
-    ready_harvests: usize,
+    state: DockState,
     window: (f32, f32),
 ) {
+    let DockState {
+        active_drawer,
+        ready_harvests,
+        ascend_ready,
+    } = state;
     let i18n = &ctx.data.i18n;
     let phone = hud_mode.is_phone_landscape();
     let (edge, edge_bottom) = if phone {
@@ -2069,13 +2254,9 @@ fn spawn_action_dock(
     let max_width = if phone {
         Val::Auto
     } else {
-        Val::Px(desktop_dock_max_px(
-            window.0,
-            window.1,
-            i18n,
-            &ctx.data.balance,
-        ))
+        Val::Px(desktop_dock_max_px(window.0, window.1, &ctx.data, safe))
     };
+    let voyage_display = phone || desktop_dock_has_voyage(window.0, window.1, safe);
     let daily_ready = ctx.city.is_mode_unlocked(PlayMode::DailyTrial)
         && ctx.city.is_daily_available(today_day_index());
     let clan_badge = ctx.city.claimable_achievement_count(
@@ -2132,7 +2313,39 @@ fn spawn_action_dock(
             ZIndex(39),
         ))
         .with_children(|dock| {
-            spawn_supply_buttons(dock, ctx, ready_harvests, hud_mode);
+            // A phone always has room for it; a narrow desktop window leaves the Voyage to
+            // its map pin and the Modes drawer.
+            let (label, action, bg, fg) = voyage_entry(ctx);
+            dock.spawn((
+                DockVoyageButton,
+                Node {
+                    display: if voyage_display {
+                        Display::Flex
+                    } else {
+                        Display::None
+                    },
+                    flex_direction: FlexDirection::Column,
+                    ..default()
+                },
+            ))
+            .with_children(|slot| {
+                spawn_hub_button(
+                    slot,
+                    hud_mode,
+                    &label,
+                    action,
+                    bg,
+                    fg,
+                    true,
+                    Some(i18n.t("voyage.ui.pin_tooltip")),
+                );
+            });
+            // On a landscape phone the supplies stand in the left column instead.
+            if !phone {
+                spawn_supply_buttons(dock, ctx, ready_harvests, hud_mode);
+            } else if ascend_ready {
+                spawn_ascend_button(dock, i18n);
+            }
             let mut drawer_button =
                 |drawer: CityDrawer, key: &str, badge: usize, ready_bg: Color, tip: &str| {
                     let open = active_drawer == drawer;
@@ -4451,6 +4664,17 @@ pub fn handle_city_buttons(
                     haptics.send(HapticEvent(HapticKind::Victory));
                     rebuild = true;
                 }
+            }
+            CityAction::OpenVoyage => {
+                ctx.open_voyage();
+                play_sfx(&mut commands, &sound_bank, SfxKind::Upgrade);
+                next_state.set(AppState::Voyage);
+                return;
+            }
+            CityAction::ShowVoyageHint => {
+                ctx.status_notice_key = Some(PlayMode::Voyage.unlock_hint_key().to_string());
+                play_sfx(&mut commands, &sound_bank, SfxKind::Invalid);
+                rebuild = true;
             }
             CityAction::ShowWonderHint => {
                 ctx.status_notice_key = Some("city.wonder.locked".to_string());

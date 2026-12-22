@@ -32,16 +32,18 @@ use crate::retention::{
     EndlessDecreeKind, EndlessDecreeState, OfflineVaultSummary, PaidDays, PlayMode, RealmTheme,
     SkaldPassState, ValhallaFlameTier, ValkyrieAidTier, WeeklyChallengeState, CLOCK_TOLERANCE_DAYS,
     LEGEND_RANK_GLORY_STEP, LEGEND_SPOILS_MAX_BONUS_PCT, LEGEND_SPOILS_PCT_PER_LEVEL,
-    MAX_PATRON_DEVOTION_TIER, MAX_VALKYRIE_FAIL_STREAK, OFFLINE_VAULT_BASE_MAX_HOURS,
-    OFFLINE_VAULT_CYCLE_SECS, OFFLINE_VAULT_EXTRA_HOURS_PER_HALL_TIER,
-    OFFLINE_VAULT_MIN_ABSENCE_SECS, REALM_ASCENSION_KEEP_RESOURCE_PCT, REALM_BOSS_DMG_PCT_PER_ERA,
-    REALM_BUILDING_COST_PCT_PER_ERA, REALM_MAX_SCALING_ERA, REALM_SCORE_PCT_PER_ERA,
-    REALM_SPOILS_PCT_PER_ERA, WONDER_MAX_STAGE,
+    MAX_PATRON_DEVOTION_TIER, MAX_VALKYRIE_FAIL_STREAK, REALM_ASCENSION_KEEP_RESOURCE_PCT,
+    REALM_BOSS_DMG_PCT_PER_ERA, REALM_BUILDING_COST_PCT_PER_ERA, REALM_MAX_SCALING_ERA,
+    REALM_SCORE_PCT_PER_ERA, REALM_SPOILS_PCT_PER_ERA, WONDER_MAX_STAGE,
 };
 use crate::trials::{TrialDef, TRIAL_PAR_BONUS_GLORY};
 use crate::turn::ClearStatsDelta;
+use crate::voyage::{
+    voyage_chest_id, voyage_stages, VoyageChestDef, VoyageRealmDef, VoyageStageDef,
+    VOYAGE_BUILDING_ID,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// What one Yggdrasil Trial victory earned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +53,20 @@ pub struct TrialVictory {
     pub first_par: bool,
     pub glory: u32,
     pub resources: ResourceBundle,
+}
+
+/// What one voyage victory earned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VoyageVictory {
+    pub first_clear: bool,
+    /// Stars of this run.
+    pub stars: u8,
+    /// Best stars of the stage, this run included.
+    pub best_stars: u8,
+    pub rewards: ResourceBundle,
+    pub glory: u32,
+    /// True when this run cleared the last uncleared stage of its realm.
+    pub realm_completed: bool,
 }
 
 /// Minimum Glory that unlocks Boss Raids early alongside Hall progression.
@@ -544,6 +560,12 @@ pub struct CityState {
     pub wonder_stage: u8,
     #[serde(default)]
     pub realm_era: u32,
+    /// Voyage star chests already opened, as `voyage_chest_id` values.
+    #[serde(default)]
+    pub claimed_voyage_chests: BTreeSet<String>,
+    /// The Fury button tip was shown, or Fury was cast before it could be.
+    #[serde(default)]
+    pub seen_fury_tip: bool,
 }
 
 impl CityState {
@@ -599,6 +621,8 @@ impl CityState {
             endless_decree: EndlessDecreeState::default(),
             wonder_stage: 0,
             realm_era: 0,
+            claimed_voyage_chests: BTreeSet::new(),
+            seen_fury_tip: false,
         }
     }
 
@@ -991,6 +1015,13 @@ impl CityState {
                     || self.stats.total_victories >= 5
                     || self.stats.best_expedition_wave > 0
             }
+            PlayMode::Voyage => {
+                self.building_tiers.values().any(|&tier| tier > 0)
+                    || self
+                        .completed_levels
+                        .iter()
+                        .any(|id| id.starts_with(VOYAGE_BUILDING_ID))
+            }
         }
     }
 
@@ -1002,7 +1033,7 @@ impl CityState {
             .count()
     }
 
-    /// Returns a 6-bit mask of unlocked secondary play modes indexed by `PlayMode::ALL`.
+    /// Returns a bit mask of unlocked secondary play modes indexed by `PlayMode::ALL`.
     pub fn unlocked_modes_mask(&self) -> u8 {
         let mut mask = 0u8;
         for (idx, &mode) in PlayMode::ALL.iter().enumerate() {
@@ -1162,31 +1193,36 @@ impl CityState {
         )
     }
 
-    /// Returns the Offline Harvest Vault cap in hours (base 8h + 2h per Great Hall tier).
-    pub fn offline_vault_max_hours(&self) -> u64 {
-        OFFLINE_VAULT_BASE_MAX_HOURS.saturating_add(
+    /// Returns the Offline Harvest Vault cap in hours, raised by each Great Hall tier.
+    pub fn offline_vault_max_hours(&self, balance: &BalanceConfig) -> u64 {
+        let vault = &balance.offline_vault;
+        vault.base_max_hours.saturating_add(
             u64::from(self.building_tier(HUB_BUILDING_ID))
-                .saturating_mul(OFFLINE_VAULT_EXTRA_HOURS_PER_HALL_TIER),
+                .saturating_mul(vault.extra_hours_per_hall_tier),
         )
     }
 
-    /// Computes accumulated passive harvests earned while offline (`None` if < 30 min or no rebuilt buildings).
+    /// Computes accumulated passive harvests earned while offline (`None` if the absence is too
+    /// short or no building is rebuilt).
     pub fn compute_offline_vault(
         &self,
         buildings: &[BuildingDef],
         last_saved_unix_secs: u64,
         now_secs: u64,
+        balance: &BalanceConfig,
     ) -> Option<OfflineVaultSummary> {
         if last_saved_unix_secs == 0 || now_secs <= last_saved_unix_secs {
             return None;
         }
         let elapsed_secs = now_secs.saturating_sub(last_saved_unix_secs);
-        if elapsed_secs < OFFLINE_VAULT_MIN_ABSENCE_SECS {
+        if elapsed_secs < balance.offline_vault.min_absence_secs {
             return None;
         }
-        let max_hours = self.offline_vault_max_hours();
+        let max_hours = self.offline_vault_max_hours(balance);
         let capped_secs = elapsed_secs.min(max_hours.saturating_mul(3_600));
-        let cycles = (capped_secs / OFFLINE_VAULT_CYCLE_SECS) as u32;
+        let cycles = capped_secs
+            .checked_div(balance.offline_vault.cycle_secs)
+            .map_or(0, |cycles| u32::try_from(cycles).unwrap_or(u32::MAX));
         if cycles == 0 {
             return None;
         }
@@ -1854,6 +1890,153 @@ impl CityState {
         self.glory = self.glory.saturating_add(balance.victory_glory);
         self.stats.total_victories = self.stats.total_victories.saturating_add(1);
         self.bump_win_streak();
+    }
+
+    /// True when the stage can be played: the voyage is open and every earlier stage is
+    /// cleared. A cleared stage stays open.
+    pub fn is_voyage_stage_unlocked(&self, voyage: &[VoyageRealmDef], stage_id: &str) -> bool {
+        if !self.is_mode_unlocked(PlayMode::Voyage) {
+            return false;
+        }
+        let mut previous_cleared = true;
+        for (_, stage) in voyage_stages(voyage) {
+            let cleared = self.completed_levels.contains(&stage.id);
+            if stage.id == stage_id {
+                return cleared || previous_cleared;
+            }
+            previous_cleared = cleared;
+        }
+        false
+    }
+
+    /// First unlocked stage not yet cleared, `None` when the voyage is locked or finished.
+    pub fn voyage_next_stage<'a>(
+        &self,
+        voyage: &'a [VoyageRealmDef],
+    ) -> Option<&'a VoyageStageDef> {
+        voyage_stages(voyage)
+            .map(|(_, stage)| stage)
+            .find(|stage| !self.completed_levels.contains(&stage.id))
+            .filter(|stage| self.is_voyage_stage_unlocked(voyage, &stage.id))
+    }
+
+    /// Best stars held across the stages of a realm.
+    pub fn voyage_realm_stars(&self, realm: &VoyageRealmDef) -> u32 {
+        realm
+            .stages
+            .iter()
+            .map(|stage| u32::from(self.level_stars(&stage.id)))
+            .sum()
+    }
+
+    /// Best stars held across the whole voyage.
+    pub fn voyage_total_stars(&self, voyage: &[VoyageRealmDef]) -> u32 {
+        voyage
+            .iter()
+            .map(|realm| self.voyage_realm_stars(realm))
+            .sum()
+    }
+
+    fn is_voyage_realm_cleared(&self, realm: &VoyageRealmDef) -> bool {
+        realm
+            .stages
+            .iter()
+            .all(|stage| self.completed_levels.contains(&stage.id))
+    }
+
+    /// Records a voyage victory: the whole reward on a first clear, a share of it on a replay,
+    /// plus a bonus for each newly earned star. Boss stages pay no raid reward.
+    ///
+    /// `rewards` is what the session earned. Returns `None` for an unknown stage. Board
+    /// progress shared by every mode (bounties, Skald XP) stays with the caller, as for
+    /// village levels.
+    pub fn record_voyage_victory(
+        &mut self,
+        voyage: &[VoyageRealmDef],
+        stage_id: &str,
+        stars: u8,
+        rewards: &ResourceBundle,
+        balance: &BalanceConfig,
+    ) -> Option<VoyageVictory> {
+        let (realm, _) = voyage_stages(voyage).find(|(_, stage)| stage.id == stage_id)?;
+        let tuning = &balance.voyage;
+        let was_realm_cleared = self.is_voyage_realm_cleared(realm);
+        let first_clear = self.completed_levels.insert(stage_id.to_string());
+        let stars = stars.clamp(1, MAX_LEVEL_STARS);
+        let previous_stars = self.level_stars(stage_id);
+        let best_stars = previous_stars.max(stars);
+        self.level_best_stars
+            .insert(stage_id.to_string(), best_stars);
+
+        let share_pct = if first_clear {
+            100
+        } else {
+            tuning.replay_reward_pct
+        };
+        let share = |amount: u32| -> u32 {
+            u32::try_from(u64::from(amount) * u64::from(share_pct) / 100).unwrap_or(u32::MAX)
+        };
+        let mut granted = ResourceBundle {
+            wood: share(rewards.wood),
+            stone: share(rewards.stone),
+            gold: share(rewards.gold),
+            mead: share(rewards.mead),
+        };
+        let mut glory = share(balance.victory_glory);
+        for _ in previous_stars..best_stars {
+            granted.add(&tuning.new_star_reward);
+            glory = glory.saturating_add(tuning.new_star_glory);
+        }
+
+        self.resources.add(&granted);
+        self.glory = self.glory.saturating_add(glory);
+        self.stats.total_victories = self.stats.total_victories.saturating_add(1);
+        self.bump_win_streak();
+        self.clear_level_fail_streak(stage_id);
+        Some(VoyageVictory {
+            first_clear,
+            stars,
+            best_stars,
+            rewards: granted,
+            glory,
+            realm_completed: !was_realm_cleared && self.is_voyage_realm_cleared(realm),
+        })
+    }
+
+    /// Chests whose star total is reached and that are still closed, as `(chest id, chest)`.
+    pub fn claimable_voyage_chests<'a>(
+        &self,
+        voyage: &'a [VoyageRealmDef],
+    ) -> Vec<(String, &'a VoyageChestDef)> {
+        let mut claimable = Vec::new();
+        for realm in voyage {
+            let stars = self.voyage_realm_stars(realm);
+            for (index, chest) in realm.chests.iter().enumerate() {
+                let id = voyage_chest_id(&realm.id, index);
+                if stars >= chest.stars && !self.claimed_voyage_chests.contains(&id) {
+                    claimable.push((id, chest));
+                }
+            }
+        }
+        claimable
+    }
+
+    /// Opens a claimable chest and grants its content.
+    pub fn try_claim_voyage_chest<'a>(
+        &mut self,
+        voyage: &'a [VoyageRealmDef],
+        chest_id: &str,
+    ) -> Option<&'a VoyageChestDef> {
+        let chest = self
+            .claimable_voyage_chests(voyage)
+            .into_iter()
+            .find(|(id, _)| id == chest_id)
+            .map(|(_, chest)| chest)?;
+        self.claimed_voyage_chests.insert(chest_id.to_string());
+        self.resources.add(&chest.reward);
+        self.tools.add(&chest.tools);
+        self.glory = self.glory.saturating_add(chest.glory);
+        Some(chest)
     }
 
     /// Returns true when today's Daily Trial has not yet been completed.

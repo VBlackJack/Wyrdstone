@@ -1050,7 +1050,10 @@ fn tick_board_toasts(
     }
     let measured = text_height > 0.0;
     for (entity, mut toast, mut node, mut visibility) in &mut toasts.lines {
-        toast.elapsed += dt;
+        // A covered message is not being read: it keeps its time for after the modal.
+        if !covered_by_modal {
+            toast.elapsed += dt;
+        }
         if toast.elapsed >= toast.lifetime || newest.is_some_and(|keep| keep != entity) {
             commands.entity(entity).despawn_recursive();
             continue;
@@ -2465,6 +2468,7 @@ pub(super) fn finalize_level_transition(
     )) = finished
     {
         let aid_eligible = building_id == wyrdstone_core::BOSS_RAID_BUILDING_ID
+            || building_id == wyrdstone_core::VOYAGE_BUILDING_ID
             || ctx.data.level_by_id(&level_id).is_some();
         ctx.last_outcome = Some(outcome);
         ctx.last_rewards = rewards;
@@ -2581,6 +2585,9 @@ pub(super) fn finalize_level_transition(
                 ctx.persist();
                 next_state.set(AppState::FjordCity);
                 return false;
+            } else if building_id == wyrdstone_core::VOYAGE_BUILDING_ID {
+                // Ahead of the boss branch: a voyage boss never pays raid rewards.
+                ctx.record_voyage_win(&level_id, stars, &rewards);
             } else if let Some(ref boss) = boss_def {
                 ctx.city.record_boss_victory_with_rewards(boss, &rewards);
                 ctx.last_rewards = rewards;
@@ -3026,6 +3033,29 @@ mod tests {
     }
 
     #[test]
+    fn a_board_toast_does_not_expire_behind_a_modal() {
+        fn tick(mut commands: Commands, mut toasts: BoardToasts, covered: Res<Covered>) {
+            let long = BOARD_TOAST_MAX_LIFETIME_SECS * 2.0;
+            tick_board_toasts(&mut commands, &mut toasts, long, covered.0, false);
+        }
+        #[derive(Resource)]
+        struct Covered(bool);
+        let mut app = App::new();
+        app.insert_resource(Covered(true));
+        app.add_systems(Update, tick);
+        let layout = Match3InputState::default();
+        spawn_board_toast(&mut app.world_mut().commands(), "up".to_string(), &layout);
+        app.update();
+        let world = app.world_mut();
+        assert_eq!(world.query::<&BoardToastText>().iter(world).count(), 1);
+
+        world.resource_mut::<Covered>().0 = false;
+        app.update();
+        let world = app.world_mut();
+        assert_eq!(world.query::<&BoardToastText>().iter(world).count(), 0);
+    }
+
+    #[test]
     fn a_newer_board_toast_replaces_the_older_one() {
         fn tick(mut commands: Commands, mut toasts: BoardToasts) {
             tick_board_toasts(&mut commands, &mut toasts, 0.1, false, false);
@@ -3105,5 +3135,53 @@ mod tests {
             app.world().get_entity(shadow).is_err(),
             "shadow child must be despawned recursively when FloatingScore expires"
         );
+    }
+}
+
+#[cfg(test)]
+mod voyage_finish_tests {
+    use super::*;
+    use bevy::ecs::system::RunSystemOnce;
+
+    fn finish(mut ctx: ResMut<GameContext>, mut commands: Commands, sound: Res<SoundBank>) {
+        let mut input = Match3InputState::default();
+        let mut next = NextState::<AppState>::default();
+        finalize_level_transition(&mut commands, &mut ctx, &sound, &mut input, &mut next);
+    }
+
+    #[test]
+    fn a_voyage_boss_victory_is_recorded_as_a_stage_and_not_as_a_raid() {
+        let mut ctx = GameContext::for_tests();
+        let hub = ctx.data.buildings[0].id.clone();
+        ctx.city.building_tiers.insert(hub, 1);
+        let boss_stage = wyrdstone_core::voyage_stages(&ctx.data.voyage)
+            .find(|(_, stage)| stage.boss_id.is_some())
+            .map(|(_, stage)| stage.id.clone())
+            .expect("a boss stage");
+        let before: Vec<String> = wyrdstone_core::voyage_stages(&ctx.data.voyage)
+            .map(|(_, stage)| stage.id.clone())
+            .take_while(|id| *id != boss_stage)
+            .collect();
+        ctx.city.completed_levels.extend(before);
+        ctx.city.energy = 5;
+        ctx.start_voyage_stage(&boss_stage)
+            .expect("boss stage starts");
+        if let Some(session) = ctx.active_session.as_mut() {
+            session.outcome = LevelOutcome::Victory;
+        }
+
+        let mut world = World::new();
+        world.init_resource::<Assets<AudioSource>>();
+        world.insert_resource(ctx);
+        world
+            .run_system_once(crate::audio::init_sound_bank)
+            .expect("sounds build");
+        world.run_system_once(finish).expect("the board finishes");
+
+        let ctx = world.resource::<GameContext>();
+        assert!(ctx.city.completed_levels.contains(&boss_stage));
+        assert!(ctx.city.defeated_bosses.is_empty());
+        assert_eq!(ctx.city.stats.bosses_defeated, 0);
+        assert!(ctx.last_voyage.is_some_and(|v| v.first_clear));
     }
 }

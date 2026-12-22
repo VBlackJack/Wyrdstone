@@ -17,7 +17,10 @@
 //! Match-3 2D board rendering, stepped animations, particles, HUD, and mouse + Android touch input.
 
 mod anim;
+mod fury_tip;
 mod hud;
+
+pub use fury_tip::update_fury_tip;
 
 pub use anim::{animate_board_toast, animate_particles, secure_weekly_medal, tick_board_animation};
 
@@ -31,6 +34,7 @@ use crate::scroll::UiScrollMemory;
 use crate::state::{ActiveModal, AppState, GameContext, WeeklyReceipt};
 use crate::theme::*;
 use crate::vfx_art::{VfxTextures, BOARD_FRAME_SLICE_PX};
+use crate::voyage_ui::RealmBackdrops;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 #[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
@@ -82,6 +86,9 @@ pub(super) const BOARD_TOAST_FONT_SIZE: f32 = 28.0;
 pub(super) const BOARD_TOAST_MAX_WIDTH_RATIO: f32 = 0.86;
 pub(super) const SHAKE_DURATION_SECS: f32 = 0.18;
 pub(super) const SHAKE_AMPLITUDE_PX: f32 = 6.5;
+
+/// Keeps the board and HUD readable over the brightest realm paintings.
+const VOYAGE_BACKDROP_TINT: Color = Color::srgb(0.66, 0.66, 0.72);
 
 /// Unified cleanup marker for all entities belonging to the Match-3 scene.
 #[derive(Component)]
@@ -558,6 +565,7 @@ pub fn setup_match3_scene(
     mut scroll_mem: ResMut<UiScrollMemory>,
     safe_area: Res<SafeAreaInsets>,
     windows: Query<&Window, With<PrimaryWindow>>,
+    (mut backdrops, mut images): (ResMut<RealmBackdrops>, ResMut<Assets<Image>>),
 ) {
     scroll_mem.left_rail_offset_y = 0.0;
     scroll_mem.right_rail_offset_y = 0.0;
@@ -570,11 +578,21 @@ pub fn setup_match3_scene(
     if let Ok(window) = windows.get_single() {
         let bg_w = window.width().max(window.height() * (16.0 / 9.0));
         let bg_h = window.height().max(window.width() * (9.0 / 16.0));
+        // A voyage board is played over the painting of its realm.
+        let realm_painting = ctx
+            .voyage_result_realm()
+            .and_then(|realm| backdrops.get(&mut images, &realm.id));
+        let on_voyage = realm_painting.is_some();
         commands.spawn((
             Match3Cleanup,
             Match3Backdrop,
             Sprite {
-                image: fjord_art.match3_bg.clone(),
+                color: if on_voyage {
+                    VOYAGE_BACKDROP_TINT
+                } else {
+                    Color::WHITE
+                },
+                image: realm_painting.unwrap_or_else(|| fjord_art.match3_bg.clone()),
                 custom_size: Some(Vec2::new(bg_w, bg_h)),
                 ..default()
             },
@@ -587,7 +605,7 @@ pub fn setup_match3_scene(
             (0.332, -0.015, 2.4_f32, 185.0_f32),
             (0.415, -0.175, 4.1_f32, 160.0_f32),
         ];
-        for (nx, ny, phase, base_size) in torch_defs {
+        for (nx, ny, phase, base_size) in torch_defs.into_iter().filter(|_| !on_voyage) {
             commands.spawn((
                 Match3Cleanup,
                 SanctuaryTorchGlow {
@@ -1540,6 +1558,8 @@ fn execute_patron_fury(
         wyrdstone_core::EndlessDecreeKind::TriggerBoostersOrFury,
         1,
     );
+    // Someone who has cast Fury needs no tip about its button.
+    s.city.seen_fury_tip = true;
     input_state.undo_snapshot = None;
     input_state.clear_hint();
     play_sfx(commands, sound_bank, SfxKind::FuryUnleash);
@@ -2013,13 +2033,18 @@ pub fn handle_match3_hud_buttons(
                     );
                     return;
                 }
+                let origin = if ctx.voyage_result_realm().is_some() {
+                    AppState::Voyage
+                } else {
+                    AppState::FjordCity
+                };
                 if let Some((rewards, glory)) = ctx.abandon_active_session() {
                     ctx.celebration_message = Some(forfeit_text(&ctx.data.i18n, rewards, glory));
                     ctx.celebration_timer_secs = FORFEIT_NOTICE_SECS;
                 }
                 ctx.active_modal = ActiveModal::None;
                 scroll_mem.modal_offset_y = 0.0;
-                next_state.set(AppState::FjordCity);
+                next_state.set(origin);
                 return;
             }
             Match3UiAction::Undo => {

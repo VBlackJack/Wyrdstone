@@ -24,6 +24,7 @@ use crate::expedition::ExpeditionRun;
 use crate::i18n::{I18nCatalog, Language};
 use crate::level::LevelDef;
 use crate::trials::TrialDef;
+use crate::voyage::VoyageRealmDef;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -128,6 +129,7 @@ const BUNDLED_TOOL_SHOP_RON: &str = include_str!("../../../assets/data/tool_shop
 const BUNDLED_BOSSES_RON: &str = include_str!("../../../assets/data/bosses.ron");
 const BUNDLED_ACHIEVEMENTS_RON: &str = include_str!("../../../assets/data/achievements.ron");
 const BUNDLED_TRIALS_RON: &str = include_str!("../../../assets/data/trials.ron");
+const BUNDLED_VOYAGE_RON: &str = include_str!("../../../assets/data/voyage.ron");
 
 /// All static game definitions loaded once at startup.
 #[derive(Debug, Clone)]
@@ -142,6 +144,8 @@ pub struct GameDataBundle {
     pub bosses: Vec<BossDef>,
     pub achievements: Vec<AchievementDef>,
     pub trials: Vec<TrialDef>,
+    /// Realms of the Great Voyage, in sailing order.
+    pub voyage: Vec<VoyageRealmDef>,
     pub i18n: I18nCatalog,
 }
 
@@ -168,6 +172,8 @@ impl GameDataBundle {
             .map_err(|e| format!("Failed to parse achievements.ron: {e}"))?;
         let trials: Vec<TrialDef> = ron::from_str(BUNDLED_TRIALS_RON)
             .map_err(|e| format!("Failed to parse trials.ron: {e}"))?;
+        let voyage: Vec<VoyageRealmDef> = ron::from_str(BUNDLED_VOYAGE_RON)
+            .map_err(|e| format!("Failed to parse voyage.ron: {e}"))?;
         let i18n = I18nCatalog::from_json_strs(BUNDLED_EN_JSON, BUNDLED_FR_JSON, initial_language)
             .map_err(|e| format!("Failed to parse locales: {e}"))?;
 
@@ -182,6 +188,7 @@ impl GameDataBundle {
             bosses,
             achievements,
             trials,
+            voyage,
             i18n,
         };
         crate::validate::validate_bundle(&bundle)

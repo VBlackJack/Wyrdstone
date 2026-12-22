@@ -29,7 +29,10 @@ use bevy::winit::{UpdateMode, WinitSettings};
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 use std::path::PathBuf;
-use wyrdstone_core::{CityState, Language, LevelOutcome, ResourceBundle, HUB_BUILDING_ID};
+use wyrdstone_core::{
+    voyage_chest_id, voyage_stage_id, CityState, Language, LevelOutcome, ResourceBundle,
+    HUB_BUILDING_ID,
+};
 
 /// Directory receiving the PNG files (created when missing).
 const ENV_CAPTURE_DIR: &str = "WYRDSTONE_CAPTURE_DIR";
@@ -290,9 +293,12 @@ fn all_shots() -> Vec<Shot> {
         }),
         ("modal_welcome", |c| {
             let now = now_unix_secs();
-            c.pending_offline_vault =
-                c.city
-                    .compute_offline_vault(&c.data.buildings, now.saturating_sub(36_000), now);
+            c.pending_offline_vault = c.city.compute_offline_vault(
+                &c.data.buildings,
+                now.saturating_sub(36_000),
+                now,
+                &c.data.balance,
+            );
             c.active_modal = ActiveModal::WelcomeBack;
         }),
     ];
@@ -344,7 +350,138 @@ fn all_shots() -> Vec<Shot> {
         |c| fake_result(c, LevelOutcome::Defeat),
         &[],
     );
+    let voyage_views = [DESKTOP, WIDE, PORTRAIT, TALL, PHONE];
+    let screens: [(&'static str, Prepare); 7] = [
+        ("voyage_midgard", |c| voyage_progress(c, 0, 3)),
+        ("voyage_locked", |c| {
+            voyage_progress(c, 0, 3);
+            c.voyage_realm = 2;
+        }),
+        ("voyage_boss", |c| voyage_progress(c, 3, 5)),
+        ("voyage_asgard", |c| voyage_progress(c, 8, 2)),
+        ("voyage_card", |c| {
+            voyage_progress(c, 0, 3);
+            c.voyage_card = Some(voyage_stage_id("midgard", 4));
+        }),
+        ("voyage_story", |c| {
+            voyage_progress(c, 1, 0);
+            c.city.seen_chapters.clear();
+            c.voyage_realm = 1;
+        }),
+        ("voyage_outro", |c| {
+            voyage_progress(c, 1, 0);
+            c.city.seen_chapters.remove("voyage_midgard_outro");
+            c.voyage_realm = 0;
+        }),
+    ];
+    for (name, prepare) in screens {
+        add(
+            name,
+            &voyage_views,
+            Profile::Mid,
+            AppState::Voyage,
+            prepare,
+            &[],
+        );
+    }
+    add(
+        "voyage_bosscard",
+        &voyage_views,
+        Profile::Mid,
+        AppState::Voyage,
+        |c| {
+            voyage_progress(c, 3, 5);
+            c.voyage_card = Some(voyage_stage_id("jotunheim", 6));
+        },
+        &[],
+    );
+    add(
+        "voyage_play",
+        &voyage_views,
+        Profile::Mid,
+        AppState::Match3,
+        |c| {
+            voyage_progress(c, 3, 5);
+            start_voyage(c, &voyage_stage_id("jotunheim", 3));
+        },
+        &[],
+    );
+    add(
+        "voyage_bossplay",
+        &voyage_views,
+        Profile::Mid,
+        AppState::Match3,
+        |c| {
+            voyage_progress(c, 3, 5);
+            start_voyage(c, &voyage_stage_id("jotunheim", 6));
+        },
+        &[],
+    );
+    add(
+        "voyage_furytip",
+        &voyage_views,
+        Profile::Mid,
+        AppState::Match3,
+        |c| {
+            voyage_progress(c, 3, 5);
+            start_voyage(c, &voyage_stage_id("jotunheim", 6));
+            if let Some(session) = c.active_session.as_mut() {
+                session.fury = session.fury_max;
+            }
+        },
+        &[],
+    );
+    add(
+        "voyage_result",
+        &voyage_views,
+        Profile::Mid,
+        AppState::LevelResult,
+        |c| {
+            voyage_progress(c, 0, 3);
+            start_voyage(c, &voyage_stage_id("midgard", 4));
+            fake_outcome(c, LevelOutcome::Victory);
+            let reward = c.last_rewards;
+            c.record_voyage_win(&voyage_stage_id("midgard", 4), 2, &reward);
+        },
+        &[],
+    );
     shots
+}
+
+/// Opens the voyage with `realms` realms conquered and `stages` stages of the next one.
+fn voyage_progress(ctx: &mut GameContext, realms: usize, stages: usize) {
+    let voyage = ctx.data.voyage.clone();
+    for (index, realm) in voyage.iter().enumerate().take(realms + 1) {
+        let cleared = if index < realms {
+            realm.stages.len()
+        } else {
+            stages
+        };
+        for (number, stage) in realm.stages.iter().take(cleared).enumerate() {
+            ctx.city.completed_levels.insert(stage.id.clone());
+            ctx.city
+                .level_best_stars
+                .insert(stage.id.clone(), [3, 2, 3, 1][number % 4]);
+        }
+        ctx.city
+            .seen_chapters
+            .insert(format!("voyage_{}_intro", realm.id));
+        if index < realms {
+            ctx.city
+                .seen_chapters
+                .insert(format!("voyage_{}_outro", realm.id));
+            ctx.city
+                .claimed_voyage_chests
+                .insert(voyage_chest_id(&realm.id, 0));
+        }
+    }
+    ctx.voyage_realm = realms.min(voyage.len().saturating_sub(1));
+}
+
+fn start_voyage(ctx: &mut GameContext, stage_id: &str) {
+    if let Err(key) = ctx.start_voyage_stage(stage_id) {
+        error!("Capture could not start {stage_id}: {key}");
+    }
 }
 
 /// Sets every building to `tier` and the wonder to `wonder_stage`.
@@ -363,6 +500,11 @@ fn start_level(ctx: &mut GameContext, level_id: &str) {
 
 fn fake_result(ctx: &mut GameContext, outcome: LevelOutcome) {
     start_level(ctx, "forge_1");
+    fake_outcome(ctx, outcome);
+}
+
+/// Fills the result fields of the running board.
+fn fake_outcome(ctx: &mut GameContext, outcome: LevelOutcome) {
     let victory = outcome == LevelOutcome::Victory;
     ctx.last_outcome = Some(outcome);
     ctx.last_score = 12_450;
@@ -396,6 +538,9 @@ fn install_profile(ctx: &mut GameContext, profile: Profile) {
     ctx.last_unlocked_modes.clear();
     ctx.pending_dialogue = None;
     ctx.pending_offline_vault = None;
+    ctx.voyage_realm = 0;
+    ctx.voyage_card = None;
+    ctx.last_voyage = None;
     ctx.celebration_message = None;
     ctx.status_notice_key = None;
     ctx.selected_building_id = HUB_BUILDING_ID.to_string();

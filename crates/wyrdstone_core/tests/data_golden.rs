@@ -1092,7 +1092,7 @@ fn golden_daily_challenge_covers_every_archetype_and_frost() {
 // 16. Expedition
 // ---------------------------------------------------------------------------
 
-const EXPEDITION_DIGEST_EXPECTED: u64 = 0x52bf_fa44_bd90_8f7b;
+const EXPEDITION_DIGEST_EXPECTED: u64 = 0x8b7b_3a12_58d2_eeab;
 const BOON_DIGEST_EXPECTED: u64 = 0xca63_fe59_8bfc_d2e5;
 
 fn run_at(wave: u32, extra_moves: u32) -> ExpeditionRun {
@@ -1229,7 +1229,7 @@ fn golden_expedition_boon_pool_order() {
 // 17. Bosses
 // ---------------------------------------------------------------------------
 
-const BOSS_DIGEST_EXPECTED: u64 = 0x855e_7c07_4c34_e9fa;
+const BOSS_DIGEST_EXPECTED: u64 = 0x94d5_3f86_39ea_aa96;
 
 #[test]
 fn golden_boss_level_defs_digest() {
@@ -1332,12 +1332,12 @@ fn golden_boss_damage_formula() {
 fn golden_boss_phase_two_boundary() {
     let d = data();
     let def = d.boss_by_id("boss_fenrir").unwrap().clone();
-    assert_eq!(def.max_hp, 4500);
+    assert_eq!(def.max_hp, 14_000);
     let mut boss = BossState::new(def);
     assert!(!boss.is_phase2());
-    boss.hp = 2250;
+    boss.hp = 7_000;
     assert!(!boss.is_phase2(), "exactly half is not phase 2");
-    boss.hp = 2249;
+    boss.hp = 6_999;
     assert!(boss.is_phase2());
     boss.hp = 0;
     assert!(!boss.is_phase2(), "a defeated boss is not in phase 2");
@@ -1348,14 +1348,14 @@ fn golden_boss_phase_two_entry_flag() {
     let d = data();
     let def = d.boss_by_id("boss_fenrir").unwrap().clone();
     let mut boss = BossState::new(def);
-    boss.hp = 2300;
+    boss.hp = 7_050;
     // 100 weakness-free obstacles-free tiles: deal enough to cross below half.
     let off_rune = RuneType::ALL
         .iter()
         .copied()
         .find(|r| *r != boss.def.weakness)
         .unwrap();
-    boss.apply_step_damage(&step_with(off_rune, 2, 1, 0), 0); // 90 damage: 2210 < 2250
+    boss.apply_step_damage(&step_with(off_rune, 2, 1, 0), 0); // 90 damage: 6960 < 7000
     assert!(boss.phase2_triggered);
     assert!(boss.just_entered_phase2);
     boss.apply_step_damage(&step_with(off_rune, 1, 1, 0), 0);

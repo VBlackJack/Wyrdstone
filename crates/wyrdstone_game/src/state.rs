@@ -29,8 +29,8 @@ use wyrdstone_core::save::{DEFAULT_BGM_VOLUME, DEFAULT_SFX_VOLUME};
 use wyrdstone_core::{
     last_stand_cost, ActiveTool, BalanceConfig, CityState, DailyBlessing, DailyBountyKind,
     EndlessDecreeKind, ExpeditionRun, GameDataBundle, GauntletRun, Language, LevelOutcome,
-    LevelSession, OfflineVaultSummary, ResourceBundle, SaveData, HUB_BUILDING_ID,
-    OFFLINE_VAULT_MIN_ABSENCE_SECS,
+    LevelSession, OfflineVaultSummary, ResourceBundle, SaveData, VoyageRealmDef, VoyageVictory,
+    HUB_BUILDING_ID,
 };
 
 /// File name of the primary save inside the platform data directory.
@@ -73,6 +73,7 @@ pub enum AppState {
     Boot,
     Title,
     FjordCity,
+    Voyage,
     Match3,
     LevelResult,
 }
@@ -175,6 +176,12 @@ pub struct GameContext {
     pub last_trial_par: Option<bool>,
     pub last_trial_first_clear: bool,
     pub last_gauntlet_stages: Option<(u32, u32)>,
+    /// Index of the realm shown on the voyage screen.
+    pub voyage_realm: usize,
+    /// Stage whose card is open on the voyage screen.
+    pub voyage_card: Option<String>,
+    /// What the last voyage victory earned, for the result screen.
+    pub last_voyage: Option<VoyageVictory>,
     pub last_defeat_out_of_time: bool,
     pub open_inspector_on_city_enter: bool,
     pub open_inspector_upgrade_tab: bool,
@@ -422,6 +429,9 @@ impl GameContext {
             last_trial_par: None,
             last_trial_first_clear: false,
             last_gauntlet_stages: None,
+            voyage_realm: 0,
+            voyage_card: None,
+            last_voyage: None,
             last_defeat_out_of_time: false,
             open_inspector_on_city_enter: false,
             open_inspector_upgrade_tab: false,
@@ -463,9 +473,9 @@ impl GameContext {
         let seen = self.wall_clock_seen_unix_secs;
         // Moved first: the save below looks at the clock again.
         self.wall_clock_seen_unix_secs = seen.max(now);
-        let Some(summary) = self
-            .city
-            .compute_offline_vault(&self.data.buildings, seen, now)
+        let Some(summary) =
+            self.city
+                .compute_offline_vault(&self.data.buildings, seen, now, &self.data.balance)
         else {
             return;
         };
@@ -633,19 +643,7 @@ impl GameContext {
             .city
             .discover_next_relic_for_building(building_id, &self.data.collections);
         self.roll_daily_bounties(today_day_index());
-        self.city
-            .daily_bounties
-            .record_progress(DailyBountyKind::WinBoards, 1);
-        self.city
-            .record_endless_decree_progress(&self.data.quests, EndlessDecreeKind::WinRaids, 1);
-        if beats_boss {
-            self.city.record_endless_decree_progress(
-                &self.data.quests,
-                EndlessDecreeKind::DefeatBosses,
-                1,
-            );
-        }
-        self.city.skald_pass.add_xp(skald_xp);
+        credit_board_progress(&mut self.city, &self.data, beats_boss, skald_xp);
         self.last_skald_xp_gained = skald_xp;
     }
 
@@ -694,9 +692,7 @@ impl GameContext {
     /// the resources and Glory paid, when there were any.
     pub fn forfeit_gauntlet(&mut self) -> Option<(ResourceBundle, u32)> {
         let run = self.active_gauntlet.take()?;
-        let glory =
-            self.city
-                .record_gauntlet_result(run.stages_cleared(), false, &run.total_rewards);
+        let glory = forfeit_payout(&mut self.city, &run);
         (glory > 0 || !run.total_rewards.is_zero()).then_some((run.total_rewards, glory))
     }
 
@@ -943,6 +939,16 @@ impl GameContext {
     }
 
     fn build_save_snapshot(&self) -> SaveData {
+        // Neither a Gauntlet run nor a board is saved. The file holds what a retreat would pay,
+        // so closing the game keeps it. The win streak stays: closing is not a retreat. The live
+        // run goes on and the next save replaces this one, so nothing is paid twice.
+        let mut city = self.city.clone();
+        if let Some(run) = &self.active_gauntlet {
+            forfeit_payout(&mut city, run);
+        }
+        if let Some(session) = &self.active_session {
+            settle_medalled_weekly(&mut city, &self.data, session);
+        }
         SaveData {
             schema_version: wyrdstone_core::save::SAVE_SCHEMA_VERSION,
             language: self.data.i18n.language(),
@@ -956,7 +962,7 @@ impl GameContext {
             reduced_motion: self.reduced_motion,
             tutorial_step: self.tutorial_step,
             active_expedition: self.active_expedition.clone(),
-            city: self.city.clone(),
+            city,
         }
     }
 
@@ -1051,6 +1057,8 @@ impl GameContext {
         self.last_trial_par = None;
         self.last_trial_first_clear = false;
         self.last_gauntlet_stages = None;
+        self.voyage_card = None;
+        self.last_voyage = None;
         self.last_defeat_out_of_time = false;
         self.open_inspector_on_city_enter = false;
         self.open_inspector_upgrade_tab = false;
@@ -1126,6 +1134,8 @@ impl GameContext {
         self.last_trial_par = None;
         self.last_trial_first_clear = false;
         self.last_gauntlet_stages = None;
+        self.voyage_card = None;
+        self.last_voyage = None;
         self.last_defeat_out_of_time = false;
         self.open_inspector_on_city_enter = false;
         self.open_inspector_upgrade_tab = false;
@@ -1354,6 +1364,108 @@ impl GameContext {
         Ok(())
     }
 
+    /// Shows the realm of the next stage to sail, or the last realm once all are cleared.
+    pub fn open_voyage(&mut self) {
+        let next = self.city.voyage_next_stage(&self.data.voyage);
+        self.voyage_realm = next
+            .and_then(|stage| self.voyage_realm_of(&stage.id))
+            .unwrap_or_else(|| self.data.voyage.len().saturating_sub(1));
+        self.voyage_card = None;
+    }
+
+    fn voyage_realm_of(&self, stage_id: &str) -> Option<usize> {
+        self.data
+            .voyage
+            .iter()
+            .position(|realm| realm.stages.iter().any(|stage| stage.id == stage_id))
+    }
+
+    /// Realm of the voyage board last launched, `None` after any other board.
+    pub fn voyage_result_realm(&self) -> Option<&VoyageRealmDef> {
+        let index = self.voyage_realm_of(self.active_level_id.as_deref()?)?;
+        self.data.voyage.get(index)
+    }
+
+    /// Stage that follows the voyage board just won, within its realm. `None` after the last
+    /// stage of a realm, which leads back to the voyage screen for the outro.
+    pub fn voyage_following_stage(&self) -> Option<String> {
+        let current = self.active_level_id.as_deref()?;
+        let stages = &self.voyage_result_realm()?.stages;
+        let index = stages.iter().position(|stage| stage.id == current)?;
+        let next = &stages.get(index + 1)?.id;
+        self.city
+            .is_voyage_stage_unlocked(&self.data.voyage, next)
+            .then(|| next.clone())
+    }
+
+    /// Launches a voyage board, costing Endurance like a village level. Voyage boards never
+    /// receive the Realm Ascension scaling.
+    pub fn start_voyage_stage(&mut self, stage_id: &str) -> Result<(), &'static str> {
+        let stage = wyrdstone_core::voyage_stage_by_id(&self.data.voyage, stage_id)
+            .filter(|stage| {
+                self.city
+                    .is_voyage_stage_unlocked(&self.data.voyage, &stage.id)
+            })
+            .cloned()
+            .ok_or("city.error.level_not_found")?;
+        if self.city.energy < self.data.balance.energy_cost_per_level {
+            return Err("city.error.not_enough_energy");
+        }
+        let amulet = self.city.active_amulet_effect(&self.data.amulets);
+        let city_bonuses = self.city.compute_bonuses(&self.data.balance);
+        let mut session = LevelSession::start_voyage(
+            &stage,
+            &self.data.bosses,
+            &self.data.balance,
+            amulet,
+            city_bonuses,
+            self.city.selected_patron,
+            &mut self.rng,
+        )
+        .map_err(|err| {
+            error!("Voyage board could not start: {err}");
+            "city.error.level_not_found"
+        })?;
+        if !self.city.try_spend_energy(&self.data.balance) {
+            return Err("city.error.not_enough_energy");
+        }
+        self.prepare_launch();
+        session.apply_daily_blessing_with(self.today_blessing(), &self.data.balance.session);
+        let aid = self.city.valkyrie_aid_for_level(stage_id);
+        // The stage already has its gauge; flat Fury is worded for the default one.
+        session.apply_flat_fury_bonuses(|session| {
+            self.apply_loadout_extras(session);
+            session.apply_valkyrie_aid(aid, &mut self.rng);
+        });
+        self.voyage_realm = self.voyage_realm_of(stage_id).unwrap_or(0);
+        self.voyage_card = None;
+        self.last_voyage = None;
+        self.active_gauntlet = None;
+        self.active_level_id = Some(stage_id.to_string());
+        self.active_session = Some(session);
+        self.active_modal = ActiveModal::None;
+        self.armed_tool = None;
+        self.status_notice_key = None;
+        self.shortage_guidance = None;
+        self.last_unlocked_modes.clear();
+        self.persist();
+        Ok(())
+    }
+
+    /// Records the victory of a voyage board and keeps what it granted for the result screen.
+    pub fn record_voyage_win(&mut self, stage_id: &str, stars: u8, rewards: &ResourceBundle) {
+        self.last_voyage = self.city.record_voyage_victory(
+            &self.data.voyage,
+            stage_id,
+            stars,
+            rewards,
+            &self.data.balance,
+        );
+        if let Some(victory) = self.last_voyage {
+            self.last_rewards = victory.rewards;
+        }
+    }
+
     /// Launches a Mythological Boss Raid encounter by boss ID.
     pub fn start_boss_raid(&mut self, boss_id: &str) -> Result<(), &'static str> {
         let Some(boss_def) = self.data.boss_by_id(boss_id).cloned() else {
@@ -1382,6 +1494,7 @@ impl GameContext {
         self.apply_realm_era_scaling(&mut session);
         let aid = self.city.valkyrie_aid_for_level(boss_id);
         session.apply_valkyrie_aid(aid, &mut self.rng);
+        session.set_fury_cost(self.data.balance.boss_fury_cost);
         self.active_gauntlet = None;
         self.active_level_id = Some(boss_id.to_string());
         self.active_session = Some(session);
@@ -1531,6 +1644,8 @@ impl GameContext {
             }
         } else if level_id.starts_with("weekly_") {
             self.start_weekly_challenge()
+        } else if level_id.starts_with(wyrdstone_core::VOYAGE_BUILDING_ID) {
+            self.start_voyage_stage(&level_id)
         } else if level_id.starts_with("trial_") {
             self.start_trial(&level_id)
         } else if level_id.starts_with("gauntlet_") {
@@ -1578,6 +1693,7 @@ impl GameContext {
         session.apply_daily_blessing_with(self.today_blessing(), &self.data.balance.session);
         self.apply_loadout_extras(&mut session);
         self.apply_realm_era_scaling(&mut session);
+        session.set_fury_cost(self.data.balance.boss_fury_cost);
         self.active_level_id = Some(session.level.id.clone());
         self.active_gauntlet = Some(run);
         self.active_session = Some(session);
@@ -1631,6 +1747,50 @@ impl GameContext {
         self.persist();
         Ok(boss_def.name_key)
     }
+}
+
+/// Pays the cleared stages of a Gauntlet given up, as a defeat would. Returns the Glory paid.
+fn forfeit_payout(city: &mut CityState, run: &GauntletRun) -> u32 {
+    city.record_gauntlet_result(run.stages_cleared(), false, &run.total_rewards)
+}
+
+/// The bounty, Decree and Skald progress of a won board.
+fn credit_board_progress(
+    city: &mut CityState,
+    data: &GameDataBundle,
+    beats_boss: bool,
+    skald_xp: u32,
+) {
+    city.daily_bounties
+        .record_progress(DailyBountyKind::WinBoards, 1);
+    city.record_endless_decree_progress(&data.quests, EndlessDecreeKind::WinRaids, 1);
+    if beats_boss {
+        city.record_endless_decree_progress(&data.quests, EndlessDecreeKind::DefeatBosses, 1);
+    }
+    city.skald_pass.add_xp(skald_xp);
+}
+
+/// Records on `city` what retreating from a medalled Weekly board would bank, without breaking or
+/// extending the win streak. Any other board leaves `city` as it is.
+fn settle_medalled_weekly(city: &mut CityState, data: &GameDataBundle, session: &LevelSession) {
+    if !session.can_bank_weekly_run() {
+        return;
+    }
+    let mut board = session.clone();
+    board.bank_weekly_run();
+    let today = today_day_index();
+    let week = wyrdstone_core::weekly_week_from_level_id(&board.level.id)
+        .unwrap_or_else(|| wyrdstone_core::weekly_challenge_week_index(today));
+    let streaks = (city.stats.win_streak, city.stats.best_win_streak);
+    city.record_weekly_challenge_run(week, board.score, &board.earned_rewards(&data.balance));
+    city.discover_next_relic_for_building(
+        wyrdstone_core::WEEKLY_CHALLENGE_BUILDING_ID,
+        &data.collections,
+    );
+    city.settle_claim_days(today);
+    city.ensure_daily_bounties(today);
+    credit_board_progress(city, data, false, wyrdstone_core::SKALD_XP_DAILY_WIN);
+    (city.stats.win_streak, city.stats.best_win_streak) = streaks;
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1801,7 +1961,7 @@ pub fn watch_wall_clock(mut ctx: ResMut<GameContext>) {
     if now <= seen {
         return;
     }
-    if seen > 0 && now - seen >= OFFLINE_VAULT_MIN_ABSENCE_SECS {
+    if seen > 0 && now - seen >= ctx.data.balance.offline_vault.min_absence_secs {
         ctx.observe_wall_clock(now);
     } else {
         ctx.bypass_change_detection().wall_clock_seen_unix_secs = now;
@@ -1907,7 +2067,7 @@ pub fn tick_energy_regen(mut ctx: ResMut<GameContext>) {
 #[cfg(test)]
 impl GameContext {
     /// A fresh in-memory context that never touches a save file.
-    fn for_tests() -> Self {
+    pub(crate) fn for_tests() -> Self {
         let data = GameDataBundle::load_bundled(Language::En).expect("bundled data loads");
         let city = CityState::new(&data.balance);
         Self {
@@ -1948,6 +2108,9 @@ impl GameContext {
             last_trial_par: None,
             last_trial_first_clear: false,
             last_gauntlet_stages: None,
+            voyage_realm: 0,
+            voyage_card: None,
+            last_voyage: None,
             last_defeat_out_of_time: false,
             open_inspector_on_city_enter: false,
             open_inspector_upgrade_tab: false,
@@ -1978,6 +2141,159 @@ impl GameContext {
             newer_backup_preserved: false,
             rng: StdRng::seed_from_u64(42),
         }
+    }
+}
+
+#[cfg(test)]
+mod voyage_state_tests {
+    use super::*;
+
+    use wyrdstone_core::WarDraught;
+
+    const TEST_ENERGY: u32 = 20;
+
+    fn open_voyage() -> GameContext {
+        let mut ctx = GameContext::for_tests();
+        let hub = ctx.data.buildings[0].id.clone();
+        ctx.city.building_tiers.insert(hub, 1);
+        ctx.city.energy = TEST_ENERGY;
+        ctx
+    }
+
+    fn clear_midgard_up_to(ctx: &mut GameContext, last: usize) {
+        for number in 1..=last {
+            ctx.city
+                .completed_levels
+                .insert(wyrdstone_core::voyage_stage_id("midgard", number));
+        }
+    }
+
+    #[test]
+    fn a_voyage_win_records_the_stage_and_chains_to_the_next_one() {
+        let mut ctx = open_voyage();
+        ctx.start_voyage_stage("voyage_midgard_1")
+            .expect("the first stage starts");
+        assert_eq!(
+            ctx.city.energy,
+            TEST_ENERGY - ctx.data.balance.energy_cost_per_level
+        );
+        ctx.record_voyage_win("voyage_midgard_1", 2, &ResourceBundle::default());
+        assert!(ctx.city.completed_levels.contains("voyage_midgard_1"));
+        assert_eq!(
+            ctx.voyage_following_stage().as_deref(),
+            Some("voyage_midgard_2")
+        );
+        ctx.restart_active_level().expect("replay starts");
+        assert_eq!(ctx.active_level_id.as_deref(), Some("voyage_midgard_1"));
+    }
+
+    #[test]
+    fn a_locked_stage_costs_nothing() {
+        let mut ctx = open_voyage();
+        assert!(ctx.start_voyage_stage("voyage_midgard_3").is_err());
+        assert_eq!(ctx.city.energy, TEST_ENERGY);
+    }
+
+    #[test]
+    fn the_last_stage_of_a_realm_leads_back_to_the_voyage() {
+        let mut ctx = open_voyage();
+        clear_midgard_up_to(&mut ctx, 5);
+        ctx.start_voyage_stage("voyage_midgard_6")
+            .expect("the last stage starts");
+        ctx.record_voyage_win("voyage_midgard_6", 3, &ResourceBundle::default());
+        assert_eq!(ctx.voyage_following_stage(), None);
+        ctx.open_voyage();
+        assert_eq!(ctx.voyage_realm, 1);
+    }
+
+    #[test]
+    fn flat_fury_bonuses_fill_the_same_share_of_every_voyage_gauge() {
+        /// Flame, Devotion, Valkyrie's Aid and, when asked, a full-gauge War Draught.
+        fn arm(ctx: &mut GameContext, board_id: &str, draught: Option<WarDraught>) {
+            ctx.city.stats.win_streak = 10;
+            ctx.city.patron_devotion.insert(ctx.city.selected_patron, 3);
+            ctx.city.active_war_draught = draught;
+            for _ in 0..5 {
+                ctx.city.record_level_defeat(board_id);
+            }
+        }
+        fn share(ctx: &GameContext) -> u32 {
+            let session = ctx.active_session.as_ref().expect("session");
+            session.fury * 100 / session.fury_max
+        }
+
+        for draught in [None, Some(WarDraught::MeadOfPoetry)] {
+            // A village level applies its bonuses on the default gauge before resizing it.
+            let mut ctx = open_voyage();
+            let level = ctx.data.levels[0].id.clone();
+            arm(&mut ctx, &level, draught);
+            ctx.start_level(&level).expect("village level starts");
+            let reference = share(&ctx);
+            assert!(reference >= 40, "the bonuses must weigh: {reference}");
+
+            let boss = wyrdstone_core::voyage_stages(&ctx.data.voyage)
+                .find(|(_, stage)| stage.boss_id.is_some())
+                .map(|(_, stage)| stage.id.clone())
+                .expect("a boss stage");
+            for stage in ["voyage_midgard_1".to_string(), boss] {
+                let mut ctx = open_voyage();
+                let before: Vec<String> = wyrdstone_core::voyage_stages(&ctx.data.voyage)
+                    .map(|(_, other)| other.id.clone())
+                    .take_while(|id| *id != stage)
+                    .collect();
+                ctx.city.completed_levels.extend(before);
+                arm(&mut ctx, &stage, draught);
+                ctx.start_voyage_stage(&stage).expect("stage starts");
+                assert!(share(&ctx).abs_diff(reference) <= 1, "{stage}");
+            }
+        }
+    }
+
+    #[test]
+    fn closing_during_a_voyage_stage_pays_nothing_and_keeps_what_the_voyage_recorded() {
+        let mut ctx = open_voyage();
+        ctx.city.stats.win_streak = 4;
+        ctx.city.seen_fury_tip = true;
+        ctx.city
+            .completed_levels
+            .insert("voyage_midgard_1".to_string());
+        ctx.start_voyage_stage("voyage_midgard_2")
+            .expect("stage starts");
+        let saved = ctx.build_save_snapshot().city;
+        assert_eq!(saved.resources, ctx.city.resources);
+        assert_eq!(saved.glory, ctx.city.glory);
+        assert_eq!(saved.stats.win_streak, 4);
+        assert!(saved.seen_fury_tip);
+        assert!(saved.completed_levels.contains("voyage_midgard_1"));
+        assert!(!saved.completed_levels.contains("voyage_midgard_2"));
+    }
+
+    #[test]
+    fn voyage_puzzles_and_bosses_use_their_own_fury_gauge() {
+        let mut ctx = open_voyage();
+        ctx.start_voyage_stage("voyage_midgard_1")
+            .expect("puzzle stage starts");
+        let session = ctx.active_session.as_ref().expect("session");
+        assert_eq!(session.fury_max, ctx.data.balance.puzzle_fury_cost);
+
+        let boss = ctx
+            .data
+            .voyage
+            .iter()
+            .flat_map(|realm| &realm.stages)
+            .find(|stage| stage.boss_id.is_some())
+            .map(|stage| stage.id.clone())
+            .expect("a boss stage");
+        let before: Vec<String> = wyrdstone_core::voyage_stages(&ctx.data.voyage)
+            .map(|(_, stage)| stage.id.clone())
+            .take_while(|id| *id != boss)
+            .collect();
+        ctx.city.completed_levels.extend(before);
+        ctx.city.energy = TEST_ENERGY;
+        ctx.start_voyage_stage(&boss).expect("boss stage starts");
+        let session = ctx.active_session.as_ref().expect("session");
+        assert!(session.boss.is_some());
+        assert_eq!(session.fury_max, ctx.data.balance.boss_fury_cost);
     }
 }
 
@@ -2068,7 +2384,7 @@ mod defect_tests {
     }
 
     #[test]
-    fn only_village_levels_use_the_bigger_fury_gauge() {
+    fn village_boards_and_boss_fights_use_their_own_fury_gauge() {
         let mut ctx = GameContext::for_tests();
         let level_id = ctx.data.levels[0].id.clone();
         ctx.start_level(&level_id).expect("level starts");
@@ -2083,11 +2399,29 @@ mod defect_tests {
         ctx.city.glory = 1_000_000;
         let boss_id = ctx.data.bosses[0].id.clone();
         ctx.start_boss_raid(&boss_id).expect("boss starts");
-        assert_eq!(fury_max(&ctx), wyrdstone_core::FURY_CHARGE_MAX);
+        assert_eq!(fury_max(&ctx), ctx.data.balance.boss_fury_cost);
         ctx.start_gauntlet().expect("gauntlet starts");
-        assert_eq!(fury_max(&ctx), wyrdstone_core::FURY_CHARGE_MAX);
+        assert_eq!(fury_max(&ctx), ctx.data.balance.boss_fury_cost);
         ctx.start_expedition().expect("expedition starts");
         assert_eq!(fury_max(&ctx), wyrdstone_core::FURY_CHARGE_MAX);
+    }
+
+    #[test]
+    fn the_carried_fury_keeps_its_share_of_the_boss_gauge() {
+        let mut ctx = GameContext::for_tests();
+        ctx.city.glory = 1_000_000;
+        ctx.start_gauntlet().expect("gauntlet starts");
+        let carried = ctx.data.balance.boss_fury_cost - 1;
+        ctx.active_gauntlet
+            .as_mut()
+            .expect("run")
+            .advance_after_stage(12, carried, 0, 100, ResourceBundle::default());
+
+        ctx.advance_gauntlet_stage().expect("stage 2");
+
+        let session = ctx.active_session.as_ref().expect("stage 2");
+        assert_eq!(session.fury, carried);
+        assert_eq!(session.fury_max, ctx.data.balance.boss_fury_cost);
     }
 
     #[test]
@@ -2135,10 +2469,215 @@ mod defect_tests {
         );
     }
 
+    /// Starts a Gauntlet that saves to `dir` and clears `stages` of its bosses.
+    fn gauntlet_saved_after(dir: &TempSaveDir, stages: u32) -> GameContext {
+        let mut ctx = GameContext::for_tests();
+        ctx.save_path = Some(dir.path.join("save.json"));
+        ctx.city.glory = wyrdstone_core::GAUNTLET_UNLOCK_GLORY;
+        ctx.city.stats.win_streak = 4;
+        ctx.start_gauntlet().expect("gauntlet starts");
+        for _ in 0..stages {
+            let rewards = ResourceBundle {
+                gold: 70,
+                ..Default::default()
+            };
+            let run = ctx.active_gauntlet.as_mut().expect("run");
+            assert!(run.advance_after_stage(12, 0, 0, 100, rewards));
+            ctx.advance_gauntlet_stage().expect("next boss");
+        }
+        ctx
+    }
+
+    fn read_save(dir: &TempSaveDir) -> SaveData {
+        let json = std::fs::read_to_string(dir.path.join("save.json")).expect("saved");
+        SaveData::from_json(&json).expect("readable")
+    }
+
+    fn assert_same_pay(saved: &CityState, live: &CityState) {
+        assert_eq!(saved.resources, live.resources);
+        assert_eq!(saved.glory, live.glory);
+        assert_eq!(format!("{:?}", saved.stats), format!("{:?}", live.stats));
+    }
+
+    #[test]
+    fn closing_during_a_gauntlet_keeps_the_pay_of_the_cleared_stages() {
+        let dir = TempSaveDir::new("gauntlet_close");
+        let ctx = gauntlet_saved_after(&dir, 3);
+        let (resources, glory) = (ctx.city.resources, ctx.city.glory);
+
+        // The game closes here: only the file is left.
+        let mut reloaded = GameContext::for_tests();
+        reloaded
+            .apply_imported_save(read_save(&dir))
+            .expect("loads");
+
+        assert!(reloaded.active_gauntlet.is_none());
+        assert_eq!(reloaded.city.resources.gold, resources.gold + 210);
+        assert_eq!(
+            reloaded.city.glory,
+            glory + 3 * wyrdstone_core::GAUNTLET_STAGE_PARTIAL_GLORY
+        );
+        assert_eq!(reloaded.city.stats.best_gauntlet_stage, 3);
+        assert_eq!(reloaded.city.stats.win_streak, 4);
+    }
+
+    #[test]
+    fn a_gauntlet_saved_then_ended_is_paid_once() {
+        for ending in ["retreat", "clear"] {
+            let dir = TempSaveDir::new(ending);
+            let mut ctx = gauntlet_saved_after(&dir, 3);
+            let gold = ctx.city.resources.gold;
+            if ending == "retreat" {
+                ctx.abandon_active_session().expect("paid");
+            } else {
+                let run = ctx.active_gauntlet.take().expect("run");
+                ctx.city.record_gauntlet_result(4, true, &run.total_rewards);
+                ctx.persist();
+            }
+            let saved = read_save(&dir);
+            assert_eq!(saved.city.resources.gold, gold + 210, "{ending}");
+            assert_same_pay(&saved.city, &ctx.city);
+        }
+    }
+
+    #[test]
+    fn suspending_and_resuming_leaves_the_live_gauntlet_alone() {
+        let dir = TempSaveDir::new("gauntlet_suspend");
+        let ctx = gauntlet_saved_after(&dir, 2);
+        let city = ctx.city.clone();
+        let mut app = bevy::app::App::new();
+        app.add_event::<bevy::window::AppLifecycle>()
+            .insert_resource(ctx)
+            .add_systems(bevy::app::Update, crate::audio::handle_app_lifecycle);
+        app.world_mut()
+            .send_event(bevy::window::AppLifecycle::WillSuspend);
+        app.update();
+        app.world_mut()
+            .send_event(bevy::window::AppLifecycle::WillResume);
+        app.update();
+
+        let ctx = app.world().resource::<GameContext>();
+        let run = ctx.active_gauntlet.as_ref().expect("run goes on");
+        assert_eq!((run.stage_index, run.total_rewards.gold), (2, 140));
+        assert!(ctx.active_session.is_some());
+        assert_same_pay(&ctx.city, &city);
+        assert_eq!(
+            read_save(&dir).city.resources.gold,
+            city.resources.gold + 140
+        );
+    }
+
+    #[test]
+    fn closing_before_the_first_stage_is_won_pays_nothing() {
+        let dir = TempSaveDir::new("gauntlet_empty");
+        let mut ctx = gauntlet_saved_after(&dir, 0);
+        let (resources, glory) = (ctx.city.resources, ctx.city.glory);
+        let saved = read_save(&dir);
+        assert_eq!((saved.city.resources, saved.city.glory), (resources, glory));
+        assert_eq!(saved.city.stats.win_streak, 4, "closing is not a retreat");
+        assert_eq!(ctx.abandon_active_session(), None);
+        assert_eq!(ctx.city.stats.win_streak, 0, "retreating still breaks it");
+        ctx.city.stats.win_streak = saved.city.stats.win_streak;
+        assert_same_pay(&saved.city, &ctx.city);
+    }
+
     fn weekly_at_bronze(ctx: &mut GameContext) {
         ctx.start_weekly_challenge().expect("weekly starts");
         ctx.active_session.as_mut().expect("session").score =
             wyrdstone_core::WEEKLY_MEDAL_THRESHOLDS[0];
+    }
+
+    /// A Weekly board holding Bronze, saved to `dir` when the medal was reached.
+    fn weekly_saved_at_bronze(dir: &TempSaveDir) -> GameContext {
+        let mut ctx = GameContext::for_tests();
+        ctx.save_path = Some(dir.path.join("save.json"));
+        ctx.city.stats.win_streak = 4;
+        ctx.city.stats.best_win_streak = 4;
+        weekly_at_bronze(&mut ctx);
+        assert_eq!(ctx.secure_weekly_medal(), Some(1));
+        ctx
+    }
+
+    /// Everything a banked board changes, the win streak aside.
+    fn assert_same_banking(saved: &CityState, live: &CityState) {
+        let mut stats = live.stats;
+        stats.win_streak = saved.stats.win_streak;
+        stats.best_win_streak = saved.stats.best_win_streak;
+        assert_eq!(saved.stats, stats);
+        assert_eq!(saved.resources, live.resources);
+        assert_eq!(saved.glory, live.glory);
+        for (a, b) in [
+            (
+                format!("{:?}", saved.weekly_challenge),
+                format!("{:?}", live.weekly_challenge),
+            ),
+            (
+                format!("{:?}", saved.daily_bounties),
+                format!("{:?}", live.daily_bounties),
+            ),
+            (
+                format!("{:?}", saved.skald_pass),
+                format!("{:?}", live.skald_pass),
+            ),
+            (
+                format!("{:?}", saved.endless_decree),
+                format!("{:?}", live.endless_decree),
+            ),
+        ] {
+            assert_eq!(a, b);
+        }
+        assert_eq!(saved.found_relics, live.found_relics);
+    }
+
+    #[test]
+    fn closing_a_medalled_weekly_run_keeps_what_a_retreat_would_bank() {
+        let dir = TempSaveDir::new("weekly_close");
+        let mut ctx = weekly_saved_at_bronze(&dir);
+        let (resources, victories) = (ctx.city.resources, ctx.city.stats.total_victories);
+        let saved = read_save(&dir).city;
+
+        assert!(saved.resources.gold > resources.gold, "board rewards");
+        assert_eq!(saved.stats.total_victories, victories + 1);
+        assert_eq!(
+            (saved.stats.win_streak, saved.stats.best_win_streak),
+            (4, 4)
+        );
+        // The live run is untouched and goes on.
+        assert_eq!(ctx.city.stats.total_victories, victories);
+        assert!(ctx
+            .active_session
+            .as_ref()
+            .is_some_and(|s| s.can_bank_weekly_run()));
+
+        ctx.bank_active_weekly_run();
+        assert_same_banking(&saved, &ctx.city);
+    }
+
+    #[test]
+    fn a_weekly_run_saved_then_finished_is_paid_once() {
+        let dir = TempSaveDir::new("weekly_finish");
+        let mut ctx = weekly_saved_at_bronze(&dir);
+        ctx.active_session.as_mut().expect("session").score =
+            wyrdstone_core::WEEKLY_MEDAL_THRESHOLDS[1];
+        assert_eq!(ctx.secure_weekly_medal(), Some(2));
+        ctx.persist();
+
+        ctx.bank_active_weekly_run();
+        let saved = read_save(&dir).city;
+        assert_same_banking(&saved, &ctx.city);
+        assert_eq!(saved.stats.win_streak, ctx.city.stats.win_streak);
+    }
+
+    #[test]
+    fn closing_a_weekly_run_without_a_medal_pays_nothing() {
+        let dir = TempSaveDir::new("weekly_no_medal");
+        let mut ctx = GameContext::for_tests();
+        ctx.save_path = Some(dir.path.join("save.json"));
+        ctx.start_weekly_challenge().expect("weekly starts");
+        ctx.active_session.as_mut().expect("session").score =
+            wyrdstone_core::WEEKLY_MEDAL_THRESHOLDS[0] - 1;
+        ctx.persist();
+        assert_same_banking(&read_save(&dir).city, &ctx.city);
     }
 
     fn medal_rewards(medals: std::ops::RangeInclusive<u8>) -> (ResourceBundle, u32) {
@@ -2168,10 +2707,15 @@ mod defect_tests {
         let (medals, medal_glory) = medal_rewards(1..=2);
         let mut expected = resources;
         expected.add(&medals);
+        // The file also holds what a retreat would bank for the board itself.
+        let mut banked = ctx.active_session.clone().expect("session");
+        assert!(banked.bank_weekly_run());
+        expected.add(&banked.earned_rewards(&ctx.data.balance));
         assert_eq!(saved.city.weekly_challenge.claimed_medal, 2);
         assert_eq!(saved.city.resources, expected);
         assert_eq!(saved.city.glory, glory + medal_glory);
-        assert_eq!(saved.city.stats.total_victories, 0, "the run is not over");
+        assert_eq!(saved.city.stats.total_victories, 1);
+        assert_eq!(ctx.city.stats.total_victories, 0, "the run is not over");
     }
 
     #[test]
@@ -2325,7 +2869,7 @@ mod defect_tests {
         let mut ctx = GameContext::for_tests();
         city_with_a_harvesting_building(&mut ctx);
         let now = now_unix_secs();
-        ctx.wall_clock_seen_unix_secs = now - 4 * OFFLINE_VAULT_MIN_ABSENCE_SECS;
+        ctx.wall_clock_seen_unix_secs = now - 4 * ctx.data.balance.offline_vault.min_absence_secs;
         let before = ctx.city.resources;
 
         ctx.observe_wall_clock(now);
@@ -2347,7 +2891,8 @@ mod defect_tests {
     fn saving_after_a_wake_up_credits_the_sleep_first() {
         let mut ctx = GameContext::for_tests();
         city_with_a_harvesting_building(&mut ctx);
-        ctx.wall_clock_seen_unix_secs = now_unix_secs() - 4 * OFFLINE_VAULT_MIN_ABSENCE_SECS;
+        ctx.wall_clock_seen_unix_secs =
+            now_unix_secs() - 4 * ctx.data.balance.offline_vault.min_absence_secs;
 
         ctx.persist();
 
@@ -2488,6 +3033,9 @@ mod read_only_notice_tests {
             last_trial_par: None,
             last_trial_first_clear: false,
             last_gauntlet_stages: None,
+            voyage_realm: 0,
+            voyage_card: None,
+            last_voyage: None,
             last_defeat_out_of_time: false,
             open_inspector_on_city_enter: false,
             open_inspector_upgrade_tab: false,

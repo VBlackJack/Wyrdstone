@@ -29,6 +29,17 @@ use serde::{Deserialize, Serialize};
 const DEFAULT_WIN_STREAK_BOOSTER_THRESHOLD: u32 = 2;
 /// Default number of starting boosters granted once the win streak threshold is reached.
 const DEFAULT_WIN_STREAK_STARTING_BOOSTERS: u32 = 1;
+// Great Voyage defaults.
+const DEFAULT_VOYAGE_REPLAY_REWARD_PCT: u32 = 25;
+const DEFAULT_VOYAGE_NEW_STAR_GLORY: u32 = 3;
+const DEFAULT_VOYAGE_NEW_STAR_REWARD: ResourceBundle = ResourceBundle {
+    wood: 10,
+    stone: 10,
+    gold: 15,
+    mead: 3,
+};
+const DEFAULT_VOYAGE_CURSE_TURNS: u8 = 7;
+
 /// Default Clan Rank spoils bonus (percent) per rank.
 const DEFAULT_CLAN_RANK_SCOUT_RESOURCE_BONUS_PCT: u32 = 0;
 const DEFAULT_CLAN_RANK_HUSCARL_RESOURCE_BONUS_PCT: u32 = 5;
@@ -90,9 +101,9 @@ const DEFAULT_EXPEDITION_WAVE_ONE_RUNE_TYPES: usize = 5;
 const DEFAULT_EXPEDITION_ICE_BASE: u32 = 6;
 const DEFAULT_EXPEDITION_ICE_PER_WAVE: u32 = 2;
 const DEFAULT_EXPEDITION_ICE_CAP: u32 = 16;
-const DEFAULT_EXPEDITION_RUNE_TARGET_BASE: u32 = 14;
-const DEFAULT_EXPEDITION_RUNE_TARGET_PER_WAVE: u32 = 3;
-const DEFAULT_EXPEDITION_RUNE_TARGET_CAP: u32 = 36;
+const DEFAULT_EXPEDITION_RUNE_TARGET_BASE: u32 = 16;
+const DEFAULT_EXPEDITION_RUNE_TARGET_PER_WAVE: u32 = 2;
+const DEFAULT_EXPEDITION_RUNE_TARGET_PER_MOVE_MAX: u32 = 4;
 const DEFAULT_EXPEDITION_SCORE_BASE: u32 = 3000;
 const DEFAULT_EXPEDITION_SCORE_PER_WAVE: u32 = 900;
 const DEFAULT_EXPEDITION_SCORE_WAVE_INTERVAL: u32 = 3;
@@ -238,6 +249,29 @@ impl Default for SessionTuning {
     }
 }
 
+/// Passive income paid for the time spent away.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OfflineVaultTuning {
+    /// Seconds of absence that pay one round of every building's tribute.
+    pub cycle_secs: u64,
+    /// Shortest absence that pays anything.
+    pub min_absence_secs: u64,
+    pub base_max_hours: u64,
+    pub extra_hours_per_hall_tier: u64,
+}
+
+impl Default for OfflineVaultTuning {
+    fn default() -> Self {
+        Self {
+            cycle_secs: 3_600,
+            min_absence_secs: 3_600,
+            base_max_hours: 8,
+            extra_hours_per_hall_tier: 2,
+        }
+    }
+}
+
 /// Tunables of the procedural Daily Trial generator. Ranges are inclusive `(min, max)` pairs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -290,7 +324,8 @@ pub struct ExpeditionTuning {
     pub ice_cap: u32,
     pub rune_target_base: u32,
     pub rune_target_per_wave: u32,
-    pub rune_target_cap: u32,
+    /// Most runes a wave asks for per move it grants; the target otherwise grows without end.
+    pub rune_target_per_move_max: u32,
     pub score_base: u32,
     pub score_per_wave: u32,
     pub score_wave_interval: u32,
@@ -320,7 +355,7 @@ impl Default for ExpeditionTuning {
             ice_cap: DEFAULT_EXPEDITION_ICE_CAP,
             rune_target_base: DEFAULT_EXPEDITION_RUNE_TARGET_BASE,
             rune_target_per_wave: DEFAULT_EXPEDITION_RUNE_TARGET_PER_WAVE,
-            rune_target_cap: DEFAULT_EXPEDITION_RUNE_TARGET_CAP,
+            rune_target_per_move_max: DEFAULT_EXPEDITION_RUNE_TARGET_PER_MOVE_MAX,
             score_base: DEFAULT_EXPEDITION_SCORE_BASE,
             score_per_wave: DEFAULT_EXPEDITION_SCORE_PER_WAVE,
             score_wave_interval: DEFAULT_EXPEDITION_SCORE_WAVE_INTERVAL,
@@ -573,11 +608,23 @@ fn default_collection_glory() -> u32 {
     40
 }
 fn default_harvest_interval_seconds() -> u64 {
-    120
+    900
 }
 fn default_watchtower_fury_pct_per_tier() -> u32 {
     15
 }
+fn default_boss_fury_cost() -> u32 {
+    250
+}
+
+fn default_gauntlet_boss_hp_pct() -> u32 {
+    113
+}
+
+fn default_expedition_boss_hp_pct() -> u32 {
+    37
+}
+
 fn default_puzzle_fury_cost() -> u32 {
     250
 }
@@ -589,6 +636,31 @@ fn default_clan_rank_jarl_glory() -> u32 {
 }
 fn default_clan_rank_high_king_glory() -> u32 {
     DEFAULT_CLAN_RANK_HIGH_KING_GLORY
+}
+
+/// Rewards and hazards of the Great Voyage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoyageTuning {
+    /// Share of the stage reward and victory Glory granted when a cleared stage is replayed.
+    pub replay_reward_pct: u32,
+    /// Resources granted for each star earned on a stage for the first time.
+    pub new_star_reward: ResourceBundle,
+    /// Glory granted for each star earned on a stage for the first time.
+    pub new_star_glory: u32,
+    /// Turns before a rune that starts cursed detonates.
+    pub curse_turns: u8,
+}
+
+impl Default for VoyageTuning {
+    fn default() -> Self {
+        Self {
+            replay_reward_pct: DEFAULT_VOYAGE_REPLAY_REWARD_PCT,
+            new_star_reward: DEFAULT_VOYAGE_NEW_STAR_REWARD,
+            new_star_glory: DEFAULT_VOYAGE_NEW_STAR_GLORY,
+            curse_turns: DEFAULT_VOYAGE_CURSE_TURNS,
+        }
+    }
 }
 
 /// Tunable gameplay and animation parameters loaded from `assets/data/balance.ron`.
@@ -693,10 +765,23 @@ pub struct BalanceConfig {
     #[serde(default = "default_trial_replay_reward")]
     pub trial_replay_reward: ResourceBundle,
     /// Fury needed to fill the gauge on village levels; other modes keep `FURY_CHARGE_MAX`.
+    /// Share of its Boss Raid hit points a boss keeps in the Ragnarok Gauntlet, on top of the
+    /// Gauntlet's own stage scale.
+    #[serde(default = "default_gauntlet_boss_hp_pct")]
+    pub gauntlet_boss_hp_pct: u32,
+    /// Share of its Boss Raid hit points a boss keeps on an Expedition boss wave, on top of the
+    /// wave scale.
+    #[serde(default = "default_expedition_boss_hp_pct")]
+    pub expedition_boss_hp_pct: u32,
+    /// Divine Fury gauge of Boss Raids and the Ragnarok Gauntlet.
+    #[serde(default = "default_boss_fury_cost")]
+    pub boss_fury_cost: u32,
     #[serde(default = "default_puzzle_fury_cost")]
     pub puzzle_fury_cost: u32,
     #[serde(default)]
     pub session: SessionTuning,
+    #[serde(default)]
+    pub offline_vault: OfflineVaultTuning,
     #[serde(default)]
     pub daily: DailyTuning,
     #[serde(default)]
@@ -705,6 +790,8 @@ pub struct BalanceConfig {
     pub boss: BossTuning,
     #[serde(default)]
     pub blitz: BlitzTuning,
+    #[serde(default)]
+    pub voyage: VoyageTuning,
 }
 
 impl BalanceConfig {

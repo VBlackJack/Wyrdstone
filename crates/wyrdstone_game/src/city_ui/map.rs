@@ -21,14 +21,16 @@ use super::{
     FjordBeaconGlow, FjordEmber, FjordMapBackdrop, FjordMapContainer, FjordSmokePuff,
     QuestBeaconPin, EMBER_RISE_PCT, FJORD_MAP_ASPECT, SMOKE_RISE_PCT,
 };
-use crate::fjord_art::{FjordTextures, MapSprite};
+use crate::fjord_art::{FjordTextures, MapSprite, CAMPAIGN_PIN_PCT};
 use crate::state::{ActiveModal, GameContext};
 use crate::theme::*;
 use crate::vfx_art::VfxTextures;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::text::LineBreak;
-use wyrdstone_core::{format_building_bonus, BuildingDef, ResourceBundle, WONDER_MAX_STAGE};
+use wyrdstone_core::{
+    format_building_bonus, BuildingDef, PlayMode, ResourceBundle, WONDER_MAX_STAGE,
+};
 
 /// Base of the Yggdrasil sprite on the left headland, in map percentages.
 const WONDER_MAP_X_PCT: f32 = 33.2;
@@ -453,13 +455,16 @@ pub(super) fn spawn_map_pins(map: &mut ChildBuilder, view: &MapView) {
         .collect();
     entries.push((WONDER_MAP_Y_PCT, None));
     entries.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let overlays: Vec<PinOverlay> = entries
+    // The voyage gate floats out on the bay, behind every building.
+    let gate = spawn_voyage_pin(map, view);
+    let mut overlays: Vec<PinOverlay> = entries
         .into_iter()
         .filter_map(|(_, entry)| match entry {
             Some(building) => spawn_building_pin(map, view, building),
             None => Some(spawn_wonder_pin(map, view)),
         })
         .collect();
+    overlays.push(gate);
     for overlay in overlays {
         spawn_overlay(map, view, overlay);
     }
@@ -1139,6 +1144,84 @@ fn spawn_wonder_pin(map: &mut ChildBuilder, view: &MapView) -> PinOverlay<'stati
     }
 }
 
+fn voyage_anchor(sprite: &MapSprite) -> MapBuildingPin {
+    let (map_x_pct, map_y_pct, _) = CAMPAIGN_PIN_PCT;
+    MapBuildingPin {
+        map_x_pct,
+        map_y_pct,
+        width_pct: sprite.width_pct,
+        aspect: sprite.aspect,
+        plate_nudge_pct: 0.0,
+        phone_nudge_pct: 0.0,
+        phone_plate_max_px: f32::INFINITY,
+    }
+}
+
+/// The Bifrost gate, glowing while a stage or a star chest waits.
+fn spawn_voyage_pin(map: &mut ChildBuilder, view: &MapView) -> PinOverlay<'static> {
+    let ctx = view.ctx;
+    let i18n = &ctx.data.i18n;
+    let unlocked = ctx.city.is_mode_unlocked(PlayMode::Voyage);
+    let waiting = unlocked
+        && (ctx.city.voyage_next_stage(&ctx.data.voyage).is_some()
+            || !ctx
+                .city
+                .claimable_voyage_chests(&ctx.data.voyage)
+                .is_empty());
+    let sprite = &view.art.bifrost_gate;
+    let anchor = voyage_anchor(sprite);
+    let layout = compute_pin_layout(&anchor, view.map_w, view.map_h);
+    let (action, tip) = if unlocked {
+        (CityAction::OpenVoyage, i18n.t("voyage.ui.pin_tooltip"))
+    } else {
+        (
+            CityAction::ShowVoyageHint,
+            i18n.t(PlayMode::Voyage.unlock_hint_key()),
+        )
+    };
+    let tip = tip.to_string();
+    map.spawn((
+        anchor,
+        Button,
+        action.clone(),
+        CityTooltipTarget(tip.clone()),
+        pin_node(layout),
+        BackgroundColor(Color::NONE),
+    ))
+    .with_children(|pin| {
+        pin.spawn((MapBuildingStage, stage_node(layout)))
+            .with_children(|stage| {
+                if waiting {
+                    spawn_halo(stage, view.vfx, Color::srgba(0.98, 0.84, 0.46, 0.62), 96.0);
+                }
+                let tint = if unlocked { Color::WHITE } else { DIMMED_TINT };
+                spawn_sprite(stage, sprite, tint, false, |_| {});
+            });
+    });
+    PinOverlay {
+        anchor,
+        action,
+        tooltip: tip,
+        harvest: None,
+        style: PlateStyle {
+            full: i18n.t("voyage.ui.pin").to_string(),
+            short: i18n.t("voyage.ui.pin_short").to_string(),
+            text_color: if unlocked {
+                COLOR_ACCENT_GOLD
+            } else {
+                COLOR_TEXT_MUTED
+            },
+            border: if waiting {
+                COLOR_ACCENT_GOLD
+            } else {
+                Color::NONE
+            },
+            pips: None,
+            beacon: false,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1147,9 +1230,9 @@ mod tests {
         PHONE_PADDING_PX, PORTRAIT_PADDING_PX, PORTRAIT_SIZE_PX, TITLE_GAP_PX,
     };
     use crate::city_ui::{
-        compute_fjord_canvas_size, compute_portrait_map_top_px, desktop_dock_max_px,
-        landscape_quest_card_spot, DESKTOP_DOCK_BOTTOM_PX, DESKTOP_DOCK_EDGE_PX,
-        DESKTOP_DOCK_HEIGHT_PX, PORTRAIT_TOP_BAR_ESTIMATE_PX,
+        compute_fjord_canvas_size, compute_portrait_map_top_px, desktop_dock_has_voyage,
+        desktop_dock_max_px, landscape_quest_card_spot, DESKTOP_DOCK_BOTTOM_PX,
+        DESKTOP_DOCK_EDGE_PX, DESKTOP_DOCK_HEIGHT_PX, PORTRAIT_TOP_BAR_ESTIMATE_PX,
     };
     use crate::city_ui::{phone_map_shift_px, quest_card_fits_bay};
     use crate::city_ui::{
@@ -1348,6 +1431,18 @@ mod tests {
             anchor,
             sprite,
             (&full, &short, 0),
+            map,
+        ));
+        let gate = &art.bifrost_gate;
+        placed.push(place(
+            "voyage".to_string(),
+            voyage_anchor(gate),
+            gate,
+            (
+                data.i18n.t("voyage.ui.pin"),
+                data.i18n.t("voyage.ui.pin_short"),
+                0,
+            ),
             map,
         ));
         placed
@@ -1779,6 +1874,8 @@ mod tests {
 
     const PHONE_MAX_HEIGHT_PX: f32 = 500.0;
     /// The phone action column at its fullest: width, height and margin to the edges.
+    /// Voyage, the realm ascension, Modes, Clan and Menu: on a phone the supplies stand in the
+    /// left column.
     const DOCK_BUTTONS: usize = 5;
     const PHONE_ACTION_COLUMN_H_PX: f32 = DOCK_BUTTONS as f32 * MIN_TOUCH_TARGET_PX
         + (DOCK_BUTTONS - 1) as f32 * DOCK_ROW_GAP_PX
@@ -1815,7 +1912,7 @@ mod tests {
             .chain(
                 desktop_sweep()
                     .into_iter()
-                    .filter(|&(w, h)| quest_card_fits_bay(w, h)),
+                    .filter(|&(w, h)| quest_card_fits_bay(w, h, SafeAreaInsets::default())),
             );
         for (win_w, win_h) in landscape {
             let is_phone = win_h < PHONE_MAX_HEIGHT_PX;
@@ -1827,8 +1924,8 @@ mod tests {
             for safe in insets.into_iter().take(if is_phone { 2 } else { 1 }) {
                 let map = compute_fjord_canvas_size(win_w, win_h, false);
                 let data = GameDataBundle::load_bundled(Language::Fr).expect("bundled data");
-                let dock_w = desktop_dock_max_px(win_w, win_h, &data.i18n, &data.balance);
-                let spot = landscape_quest_card_spot(win_w, win_h, is_phone, dock_w);
+                let dock_w = desktop_dock_max_px(win_w, win_h, &data, safe);
+                let spot = landscape_quest_card_spot(win_w, win_h, is_phone, dock_w, safe);
                 let (left, width) = (spot.left, spot.width);
                 let mode = if is_phone {
                     CardMode::Phone
@@ -1909,22 +2006,44 @@ mod tests {
             (1920.0, 1080.0),
             (2560.0, 1080.0),
         ];
+        // The reviewed sizes all have room for the sixth button, the Voyage.
+        for (win_w, win_h) in listed {
+            assert!(
+                desktop_dock_has_voyage(win_w, win_h, SafeAreaInsets::default()),
+                "{win_w}x{win_h}"
+            );
+        }
         for lang in [Language::En, Language::Fr] {
             let data = GameDataBundle::load_bundled(lang).expect("bundled data must parse");
-            for (win_w, win_h) in listed.into_iter().chain(desktop_sweep()) {
-                let at = format!("{win_w}x{win_h} {lang:?}");
-                let dock_w = desktop_dock_max_px(win_w, win_h, &data.i18n, &data.balance);
-                let spot = landscape_quest_card_spot(win_w, win_h, false, dock_w);
+            // Android tablets held sideways, where the dock sits inside the right inset.
+            let tablets = [
+                (760.0, 600.0),
+                (800.0, 600.0),
+                (1060.0, 800.0),
+                (1100.0, 800.0),
+                (1200.0, 800.0),
+            ];
+            let windows = listed.into_iter().chain(tablets).chain(desktop_sweep());
+            for (win_w, win_h, safe) in windows.flat_map(|(w, h)| {
+                [
+                    SafeAreaInsets::default(),
+                    SafeAreaInsets::for_android_viewport(w, h),
+                ]
+                .map(|safe| (w, h, safe))
+            }) {
+                let at = format!("{win_w}x{win_h} inset {} {lang:?}", safe.right);
+                let dock_w = desktop_dock_max_px(win_w, win_h, &data, safe);
+                let spot = landscape_quest_card_spot(win_w, win_h, false, dock_w, safe);
                 let dock = Rect4 {
-                    x: win_w - DESKTOP_DOCK_EDGE_PX - dock_w,
-                    y: win_h - DESKTOP_DOCK_BOTTOM_PX - DESKTOP_DOCK_HEIGHT_PX,
+                    x: win_w - safe.right - DESKTOP_DOCK_EDGE_PX - dock_w,
+                    y: win_h - safe.bottom - DESKTOP_DOCK_BOTTOM_PX - DESKTOP_DOCK_HEIGHT_PX,
                     w: dock_w,
                     h: DESKTOP_DOCK_HEIGHT_PX,
                 };
                 let height = tallest_card_px(spot.width, CardMode::Desktop);
                 let card = Rect4 {
                     x: spot.left,
-                    y: win_h - spot.bottom - height,
+                    y: win_h - safe.bottom - spot.bottom - height,
                     w: spot.width,
                     h: height,
                 };
@@ -1935,7 +2054,10 @@ mod tests {
                     h: card.h + 2.0 * CARD_DOCK_CLEAR_PX,
                 };
                 assert!(!grown.overlaps(&dock), "{at}: {card:?} {dock:?}");
-                assert!(card.x >= 0.0 && card.x + card.w <= win_w, "{at}");
+                assert!(
+                    card.x >= safe.left && card.x + card.w <= win_w - safe.right,
+                    "{at}"
+                );
                 assert!(
                     card.w >= QUEST_CARD_READABLE_WIDTH_PX - FIT_EPSILON_PX,
                     "{at}: {}",
@@ -1944,7 +2066,8 @@ mod tests {
             }
             // The dock keeps clear of the name plates above it.
             for (win_w, win_h) in listed {
-                let dock_w = desktop_dock_max_px(win_w, win_h, &data.i18n, &data.balance);
+                let none = SafeAreaInsets::default();
+                let dock_w = desktop_dock_max_px(win_w, win_h, &data, none);
                 let map = compute_fjord_canvas_size(win_w, win_h, false);
                 let top = win_h - DESKTOP_DOCK_BOTTOM_PX - DESKTOP_DOCK_HEIGHT_PX;
                 let dock = Rect4 {
@@ -1968,7 +2091,7 @@ mod tests {
 
     #[test]
     fn phone_dock_stays_below_the_top_bar() {
-        // Two supply buttons, then Modes, Clan and Menu: the quest tap lives on the goal card.
+        // At its fullest, ascension included: the quest tap lives on the goal card.
         let height = PHONE_ACTION_COLUMN_H_PX;
         for &(win_w, win_h) in &[(640.0_f32, 360.0_f32), (780.0, 360.0)] {
             for safe in [

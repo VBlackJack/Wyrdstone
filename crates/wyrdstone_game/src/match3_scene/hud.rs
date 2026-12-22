@@ -233,8 +233,9 @@ fn ftue_coach_key(total_victories: u32, session: &LevelSession) -> Option<&'stat
     if total_victories > 0 || session.is_trial || session.is_blitz {
         return None;
     }
+    // A full Fury gauge has its own one-time bubble, see `fury_tip`.
     if session.can_trigger_fury() {
-        Some("match3.ftue.fury_ready")
+        None
     } else if !session.board.find_booster_combo_pairs().is_empty() {
         Some("match3.ftue.booster_combo")
     } else if !session.board.find_remaining_boosters().is_empty() {
