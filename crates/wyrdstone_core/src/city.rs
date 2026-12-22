@@ -680,14 +680,17 @@ impl CityState {
 
     /// Returns which day (1..=7) of the 7-day Fjord Login Tribute is next to claim.
     pub fn next_login_tribute_day(&self, today_day_index: u64) -> u8 {
-        match self.last_login_claim_day {
-            Some(prev) if prev == today_day_index => {
-                self.login_streak_day.clamp(1, LOGIN_TRIBUTE_DAYS)
-            }
-            Some(prev) if prev.saturating_add(1) == today_day_index => {
-                (self.login_streak_day % LOGIN_TRIBUTE_DAYS) + 1
-            }
-            _ => 1,
+        let paid = |day| self.tribute_paid_days.contains(day);
+        let last = self.last_login_claim_day;
+        if last == Some(today_day_index) || paid(today_day_index) {
+            return self.login_streak_day.clamp(1, LOGIN_TRIBUTE_DAYS);
+        }
+        // The history keeps a streak going when the last claim day was moved by a wrong clock.
+        let yesterday = today_day_index.checked_sub(1);
+        if yesterday.is_some_and(|day| last == Some(day) || paid(day)) {
+            (self.login_streak_day % LOGIN_TRIBUTE_DAYS) + 1
+        } else {
+            1
         }
     }
 
@@ -1898,9 +1901,10 @@ impl CityState {
         let new_streak = if self.stats.last_daily_day_index >= day_index {
             // An older day never breaks the streak.
             self.stats.daily_streak.max(1)
-        } else if self.stats.last_daily_day_index > 0
-            && self.stats.last_daily_day_index.saturating_add(1) == day_index
-        {
+        } else if day_index.checked_sub(1).is_some_and(|yesterday| {
+            (self.stats.last_daily_day_index == yesterday && yesterday > 0)
+                || self.daily_trial_paid_days.contains(yesterday)
+        }) {
             (self.stats.daily_streak % MAX_DAILY_STREAK_CYCLE).saturating_add(1)
         } else {
             1

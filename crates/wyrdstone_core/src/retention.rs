@@ -442,6 +442,16 @@ pub struct DailyBountyBoard {
     /// Bounties already claimed on boards that were replaced, so no day pays twice.
     #[serde(default)]
     pub claimed_log: Vec<(u64, DailyBountyKind)>,
+    /// The board last replaced, which comes back if its own day does.
+    #[serde(default)]
+    pub set_aside: Option<SetAsideBoard>,
+}
+
+/// A bounty board waiting for its day.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetAsideBoard {
+    pub day_index: u64,
+    pub bounties: Vec<DailyBounty>,
 }
 
 impl DailyBountyBoard {
@@ -467,7 +477,29 @@ impl DailyBountyBoard {
         }
         let excess = self.claimed_log.len().saturating_sub(CLAIM_LOG_LEN);
         self.claimed_log.drain(..excess);
+
+        let returning = self.set_aside.take_if(|board| board.day_index == day_index);
+        let keep = !self.bounties.is_empty()
+            && (returning.is_some()
+                || day_index < self.day_index
+                || self
+                    .set_aside
+                    .as_ref()
+                    .is_none_or(|board| self.day_index >= board.day_index));
+        if keep {
+            self.set_aside = Some(SetAsideBoard {
+                day_index: self.day_index,
+                bounties: std::mem::take(&mut self.bounties),
+            });
+        }
         self.day_index = day_index;
+        if let Some(board) = returning {
+            self.bounties = board.bounties;
+            for bounty in &mut self.bounties {
+                bounty.claimed |= self.claimed_log.contains(&(day_index, bounty.kind));
+            }
+            return;
+        }
         self.bounties.clear();
         let mut pool = DailyBountyKind::ALL.to_vec();
         let mut state = day_index
@@ -1271,6 +1303,10 @@ pub struct WeeklyChallengeState {
     /// Medals already paid for other weeks, so no week pays twice.
     #[serde(default)]
     pub claimed_log: Vec<(u64, u8)>,
+    /// The record last replaced, as `(week, best_score, claimed_medal)`, which comes back if
+    /// its own week does.
+    #[serde(default)]
+    pub set_aside: Option<(u64, u32, u8)>,
 }
 
 impl WeeklyChallengeState {
@@ -1289,13 +1325,25 @@ impl WeeklyChallengeState {
             let excess = self.claimed_log.len().saturating_sub(CLAIM_LOG_LEN);
             self.claimed_log.drain(..excess);
         }
+        let returning = self.set_aside.take_if(|&mut (week, ..)| week == week_index);
+        let played = self.best_score > 0 || self.claimed_medal > 0;
+        let keep = played
+            && (returning.is_some()
+                || week_index < self.week_index
+                || self
+                    .set_aside
+                    .is_none_or(|(week, ..)| self.week_index >= week));
+        if keep {
+            self.set_aside = Some((self.week_index, self.best_score, self.claimed_medal));
+        }
         self.week_index = week_index;
-        self.best_score = 0;
+        let (best_score, medal) = returning.map_or((0, 0), |(_, score, medal)| (score, medal));
+        self.best_score = best_score;
         self.claimed_medal = self
             .claimed_log
             .iter()
             .find(|&&(week, _)| week == week_index)
-            .map_or(0, |&(_, medal)| medal);
+            .map_or(medal, |&(_, logged)| logged.max(medal));
     }
 
     /// Records a Weekly Challenge run, granting any newly reached medal tier rewards once per week.
@@ -1339,6 +1387,9 @@ impl WeeklyChallengeState {
 
     pub fn sanitize(&mut self) {
         self.claimed_medal = self.claimed_medal.min(4);
+        if let Some((_, _, medal)) = &mut self.set_aside {
+            *medal = (*medal).min(4);
+        }
     }
 }
 
