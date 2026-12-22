@@ -297,6 +297,8 @@
   "match3.fury.charge": "Fureur ({patron}) : {pct}%",
   "match3.fury.ready": "DÉCHAÎNER {patron} ! [Espace]",
   "match3.boss.hp": "{boss}  PV : {hp}/{max}  |  x{mult} : {rune}  |  Riposte : {turns}",
+  "match3.boss.hp_rail": "{boss}\nPV : {hp}\nx{mult} : {rune}\nRiposte : {turns}",
+  "match3.boss.phase2_rail": "[P2] {boss}\nPV : {hp}\nx{mult} : {rune}\nRiposte : {turns}",
   "match3.boss.riposte": "{boss} contre-attaque !",
   "match3.valhalla.bonus": "Bonus Valhalla ! +{pts}",
   "match3.pause.settings_title": "Réglages rapides",

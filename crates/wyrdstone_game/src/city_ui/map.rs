@@ -64,8 +64,6 @@ const PLATE_FONT_MAX_COMPACT_PX: f32 = 11.0;
 /// Below this size the full name gives way to the short one.
 const PLATE_FONT_MIN_FULL_PX: f32 = 10.0;
 const PLATE_FONT_MIN_PX: f32 = 8.0;
-/// Average advance of the UI font, in em, used to size a name before it is laid out.
-const GLYPH_ADVANCE_EM: f32 = 0.56;
 const PIP_PX: f32 = 6.0;
 const PIP_COMPACT_PX: f32 = 4.0;
 const PIP_GAP_PX: f32 = 2.0;

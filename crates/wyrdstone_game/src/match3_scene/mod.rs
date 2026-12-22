@@ -544,6 +544,7 @@ impl Match3InputState {
         matches!(self.phase, BoardAnimPhase::Idle)
     }
 
+    #[cfg(test)]
     pub fn is_compact_hud(&self) -> bool {
         self.hud_mode.is_compact()
     }
@@ -3053,7 +3054,7 @@ pub fn sync_match3_visuals(
             .map(|s| hud::hud_shape(s, &ctx.data.balance.session, ctx.city.stats.total_victories));
         match new_shape {
             Some(shape) if hud::can_update_in_place(input_state.hud_shape.as_ref(), &shape) => {
-                hud_texts.refresh(&ctx, input_state.is_compact_hud());
+                hud_texts.refresh(&ctx, input_state.hud_mode);
             }
             _ => input_state.dirty_hud = true,
         }
