@@ -87,6 +87,19 @@ fn campaign_holds_nine_realms_of_six_distinct_boards() {
 }
 
 #[test]
+fn no_stage_asks_for_more_ice_than_it_draws() {
+    let data = data();
+    for (_, stage) in voyage_stages(&data.voyage) {
+        let level = stage.to_level_def(&data.balance.voyage).expect("drawing");
+        for objective in &stage.objectives {
+            if let Objective::ClearIce { target } = objective {
+                assert!(*target as usize <= level.ice_cells.len(), "{}", stage.id);
+            }
+        }
+    }
+}
+
+#[test]
 fn boss_stages_start_their_boss_with_the_stage_tuning() {
     let data = data();
     let found: Vec<(&str, &str)> = voyage_stages(&data.voyage)
