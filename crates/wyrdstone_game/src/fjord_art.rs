@@ -180,6 +180,7 @@ impl MapBuildingArt {
 pub struct FjordTextures {
     pub display_font: Handle<Font>,
     pub fjord_map: Handle<Image>,
+    pub fjord_map_aspect: f32,
     pub match3_bg: Handle<Image>,
     pub logo: Handle<Image>,
     pub buildings: HashMap<String, Handle<Image>>,
@@ -299,7 +300,9 @@ pub fn init_fjord_textures(
         }
     };
 
-    let fjord_map = images.add(decode_image(FJORD_MAP_JPG));
+    let fjord_map_image = decode_image(FJORD_MAP_JPG);
+    let fjord_map_aspect = fjord_map_image.width() as f32 / fjord_map_image.height().max(1) as f32;
+    let fjord_map = images.add(fjord_map_image);
     let match3_bg = images.add(decode_image(MATCH3_BG_JPG));
     let logo = images.add(decode_logo(WYRDSTONE_LOGO_PNG));
 
@@ -475,6 +478,7 @@ pub fn init_fjord_textures(
     commands.insert_resource(FjordTextures {
         display_font,
         fjord_map,
+        fjord_map_aspect,
         match3_bg,
         logo,
         buildings,

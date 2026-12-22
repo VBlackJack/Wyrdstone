@@ -1417,12 +1417,13 @@ impl LevelSession {
         if !self.can_trigger_fury() {
             return (None, Vec::new());
         }
-        let (prepared, spawned) = self.board.apply_patron_fury_detailed(
-            self.patron,
-            tuning.thor_fury_strike_cells,
-            tuning.loki_fury_boosters,
-            rng,
-        );
+        let relics_wanted = self
+            .objectives
+            .iter()
+            .any(|p| matches!(p.objective, Objective::DropRelics { .. }) && p.done < p.target);
+        let (prepared, spawned) =
+            self.board
+                .apply_patron_fury_detailed(self.patron, tuning, relics_wanted, rng);
         let effective = match self.patron {
             PatronGod::Thor | PatronGod::Freya => prepared.is_some(),
             PatronGod::Loki => !spawned.is_empty(),

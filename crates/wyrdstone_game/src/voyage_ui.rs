@@ -19,12 +19,11 @@
 use crate::audio::{play_sfx, SfxKind, SoundBank};
 use crate::fjord_art::{decode_image, FjordTextures};
 use crate::platform::{HudLayoutMode, SafeAreaInsets};
-use crate::result_ui::ResultRoot;
 use crate::runes_art::RuneTextures;
 use crate::scroll::{PressArm, UiScrollMemory};
 use crate::state::{AppState, GameContext};
 use crate::theme::*;
-use crate::ui_style::{button_shadow, display_font, modal_shadow, sliced_panel_image};
+use crate::ui_style::{button_shadow, display_font, modal_shadow, sliced_panel_image, CoverImage};
 use crate::ui_style::{NoButtonScale, ScreenFadeOverlay};
 use crate::vfx_art::VfxTextures;
 use bevy::ecs::system::SystemParam;
@@ -241,46 +240,21 @@ fn backdrop_node(win: Vec2) -> Node {
     }
 }
 
-/// Realm the player is shown: its painting replaces the fjord on a voyage result screen.
-#[derive(Component)]
-pub struct ResultBackdrop;
-
+/// Swaps the fjord behind a voyage result for the painting of the realm.
 pub fn paint_result_backdrop(
-    mut commands: Commands,
     ctx: Res<GameContext>,
     mut backdrops: ResMut<RealmBackdrops>,
     mut images: ResMut<Assets<Image>>,
-    windows: Query<&Window, With<PrimaryWindow>>,
-    mut roots: Query<(Entity, &mut ImageNode), Added<ResultRoot>>,
-    mut painted: Query<&mut Node, With<ResultBackdrop>>,
+    mut covers: Query<(&mut ImageNode, &mut CoverImage), Added<CoverImage>>,
 ) {
-    let Ok(window) = windows.get_single() else {
-        return;
-    };
-    let win = Vec2::new(window.width(), window.height());
-    for mut node in &mut painted {
-        let wanted = backdrop_node(win);
-        if node.width != wanted.width || node.top != wanted.top {
-            *node = wanted;
-        }
-    }
     let Some(realm_id) = ctx.voyage_result_realm().map(|realm| realm.id.clone()) else {
         return;
     };
-    for (entity, mut image) in &mut roots {
-        let Some(handle) = backdrops.get(&mut images, &realm_id) else {
-            continue;
-        };
-        image.color = Color::NONE;
-        let child = commands
-            .spawn((
-                ResultBackdrop,
-                ImageNode::new(handle),
-                backdrop_node(win),
-                PickingBehavior::IGNORE,
-            ))
-            .id();
-        commands.entity(entity).insert_children(0, &[child]);
+    for (mut image, mut cover) in &mut covers {
+        if let Some(handle) = backdrops.get(&mut images, &realm_id) {
+            image.image = handle;
+            cover.aspect = BACKDROP_ASPECT;
+        }
     }
 }
 

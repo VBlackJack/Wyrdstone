@@ -138,6 +138,7 @@ pub fn run_app() {
         .init_resource::<scroll::UiScrollMemory>()
         .init_resource::<voyage_ui::RealmBackdrops>()
         .init_resource::<voyage_ui::VoyageScreen>()
+        .init_resource::<title_ui::TitleArt>()
         .init_state::<AppState>();
     ui_style::install_box_shadow_cull_guard(&mut app);
 
@@ -176,6 +177,7 @@ pub fn run_app() {
             scroll::handle_ui_scroll,
             ui_style::tick_screen_fades,
             ui_style::animate_button_feedback,
+            ui_style::fit_cover_images,
             platform::handle_haptic_events,
         ),
     )
@@ -217,6 +219,7 @@ pub fn run_app() {
             city_ui::update_city_hover_tooltip,
             city_ui::sync_map_building_layout,
             city_ui::animate_fjord_harvest_orbs,
+            ui_style::compact_short_inspector,
         )
             .chain()
             .run_if(in_state(AppState::FjordCity)),
@@ -261,6 +264,7 @@ pub fn run_app() {
             match3_scene::handle_match3_hud_buttons,
             match3_scene::handle_board_pointer_input,
             match3_scene::tick_board_animation,
+            match3_scene::secure_weekly_medal,
             match3_scene::sync_match3_visuals,
             match3_scene::animate_particles,
         )
@@ -417,6 +421,7 @@ mod system_param_tests {
         assert_system_valid(match3_scene::handle_match3_hud_buttons);
         assert_system_valid(match3_scene::handle_board_pointer_input);
         assert_system_valid(match3_scene::tick_board_animation);
+        assert_system_valid(match3_scene::secure_weekly_medal);
         assert_system_valid(match3_scene::sync_match3_visuals);
         assert_system_valid(match3_scene::animate_particles);
         assert_system_valid(match3_scene::cleanup_match3_scene);

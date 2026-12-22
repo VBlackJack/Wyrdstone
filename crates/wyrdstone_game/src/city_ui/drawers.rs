@@ -21,7 +21,7 @@ use super::{
 };
 use crate::audio::SoundBank;
 use crate::fjord_art::FjordTextures;
-use crate::scroll::{spawn_scrollbar_track, ScrollMoreHint, ScrollPanelKind, ScrollablePanel};
+use crate::scroll::{spawn_scrollbar_track, ScrollPanelKind, ScrollablePanel};
 use crate::state::{today_day_index, ActiveModal, GameContext};
 use crate::theme::*;
 use crate::ui_style::display_font;
@@ -62,7 +62,7 @@ fn spawn_drawer_shell<F>(
             .with_children(|tbox| {
                 tbox.spawn((
                     Text::new(title),
-                    display_font(fjord_art, FONT_TITLE_MD - 5.0),
+                    display_font(fjord_art, FONT_HEADING - 2.0),
                     TextColor(COLOR_ACCENT_GOLD),
                 ));
             });
@@ -109,30 +109,6 @@ fn spawn_drawer_shell<F>(
                 .with_children(body_builder);
             spawn_scrollbar_track(scroll_row, ScrollPanelKind::Inspector);
         });
-
-    drawer
-        .spawn((
-            ScrollMoreHint {
-                kind: ScrollPanelKind::Inspector,
-            },
-            Node {
-                display: Display::None,
-                flex_shrink: 0.0,
-                justify_content: JustifyContent::Center,
-                padding: UiRect::top(Val::Px(2.0)),
-                ..default()
-            },
-        ))
-        .with_children(|hint| {
-            hint.spawn((
-                Text::new(i18n.t("city.panel.scroll_hint")),
-                TextFont {
-                    font_size: FONT_SMALL,
-                    ..default()
-                },
-                TextColor(COLOR_TEXT_MUTED),
-            ));
-        });
 }
 
 /// Realm and stage the voyage stands at, such as "Alfheim 3/6".
@@ -175,6 +151,7 @@ fn spawn_drawer_action_card(
         .spawn((
             Node {
                 flex_direction: FlexDirection::Column,
+                flex_shrink: 0.0,
                 row_gap: Val::Px(6.0),
                 padding: UiRect::all(Val::Px(10.0)),
                 border: UiRect::all(Val::Px(1.5)),
@@ -289,7 +266,7 @@ fn spawn_clan_card(
                     pill.spawn((
                         Text::new(badge_lbl),
                         TextFont {
-                            font_size: FONT_SMALL - 1.0,
+                            font_size: FONT_SMALL,
                             ..default()
                         },
                         TextColor(accent_fg),
@@ -1190,7 +1167,7 @@ pub(super) fn spawn_menu_drawer(
             body.spawn((
                 Text::new(i18n.t("city.drawer.menu.shortcuts")),
                 TextFont {
-                    font_size: FONT_SMALL - 1.0,
+                    font_size: FONT_SMALL,
                     ..default()
                 },
                 TextColor(COLOR_TEXT_MUTED),

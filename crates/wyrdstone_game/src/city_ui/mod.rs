@@ -17,6 +17,7 @@
 //! Interactive painted Fjord village map, building inspector drawer, passive harvests, and modals.
 
 mod drawers;
+mod goal_card;
 mod inspector;
 mod map;
 pub(crate) mod modals;
@@ -287,6 +288,8 @@ pub(crate) struct CityRightDrawerPanel;
 #[derive(Component, Clone)]
 pub enum CityAction {
     SelectBuilding(String),
+    /// Opens a building on its Upgrade tab.
+    InspectUpgrade(String),
     CloseInspector,
     SelectInspectorTab(InspectorTab),
     SelectDifficulty(u8),
@@ -385,7 +388,6 @@ pub fn setup_city_ui(
     let is_portrait = hud_mode.is_portrait();
     let today = today_day_index();
     ctx.roll_daily_bounties(today);
-    announce_bounty_payout(&mut ctx);
     ctx.city
         .weekly_challenge
         .ensure_for_week(wyrdstone_core::weekly_challenge_week_index(today));
@@ -1140,79 +1142,15 @@ fn spawn_city_tree(
                         }
                     }
 
-                    // 2b. Compact Left-Aligned Quick-Claim Strip (only when hub is clean)
-                    let mut quick_items: Vec<(String, Color, Color, CityAction)> = Vec::new();
-                    if ctx.active_modal == ActiveModal::None
+                    // 2b. Left strip: supplies, and the realm ascension when the hub is clean
+                    let ascend_ready = ctx.active_modal == ActiveModal::None
                         && !right_panel_open
                         && ctx.celebration_message.is_none()
                         && !(ctx.tutorial_step < 3 && !q1_active)
-                    {
-                        if tribute_ready && ctx.city.stats.total_victories >= 1 {
-                            quick_items.push((
-                                i18n.t("city.quick.tribute").to_string(),
-                                COLOR_ACCENT_GOLD,
-                                COLOR_TEXT_DARK,
-                                CityAction::ToggleModal(ActiveModal::LoginCalendar),
-                            ));
-                        }
-                        if claimable_cols > 0 {
-                            quick_items.push((
-                                i18n.t_fmt(
-                                    "city.quick.collections",
-                                    &[("count", claimable_cols.to_string())],
-                                ),
-                                COLOR_ACCENT_GREEN,
-                                COLOR_TEXT_ON_ACCENT,
-                                CityAction::ToggleModal(ActiveModal::Collections),
-                            ));
-                        }
-                        if claimable_bounties > 0 {
-                            quick_items.push((
-                                i18n.t_fmt(
-                                    "city.quick.bounties",
-                                    &[("count", claimable_bounties.to_string())],
-                                ),
-                                COLOR_ACCENT_GOLD,
-                                COLOR_TEXT_DARK,
-                                CityAction::ToggleModal(ActiveModal::Bounties),
-                            ));
-                        }
-                        if claimable_feats > 0 {
-                            quick_items.push((
-                                i18n.t_fmt(
-                                    "city.quick.feats",
-                                    &[("count", claimable_feats.to_string())],
-                                ),
-                                COLOR_ACCENT_TEAL,
-                                COLOR_TEXT_ON_ACCENT,
-                                CityAction::ToggleModal(ActiveModal::Achievements),
-                            ));
-                        }
-                        if ctx.city.is_wonder_unlocked(&ctx.data.buildings)
-                            && ctx
-                                .city
-                                .next_wonder_cost()
-                                .is_some_and(|c| ctx.city.resources.can_afford(&c))
-                        {
-                            quick_items.push((
-                                i18n.t("city.quick.wonder").to_string(),
-                                COLOR_ACCENT_GREEN,
-                                COLOR_TEXT_ON_ACCENT,
-                                CityAction::ToggleModal(ActiveModal::Wonder),
-                            ));
-                        }
-                        if ctx.city.can_ascend_realm(&ctx.data.buildings) {
-                            quick_items.push((
-                                i18n.t("city.quick.ascend").to_string(),
-                                COLOR_ACCENT_GOLD,
-                                COLOR_TEXT_DARK,
-                                CityAction::ToggleModal(ActiveModal::Ascension),
-                            ));
-                        }
-                    }
+                        && ctx.city.can_ascend_realm(&ctx.data.buildings);
                     let supplies =
                         is_portrait && (ready_harvests >= 2 || ctx.city.energy < max_energy);
-                    if supplies || !quick_items.is_empty() {
+                    if supplies || ascend_ready {
                         top_col
                             .spawn((
                                 FocusPolicy::Block,
@@ -1234,360 +1172,23 @@ fn spawn_city_tree(
                                 if supplies {
                                     spawn_supply_buttons(qrow, ctx, ready_harvests, hud_mode);
                                 }
-                                if is_mobile && quick_items.len() > 1 {
-                                    let has_clan_ready =
-                                        claimable_cols + claimable_bounties + claimable_feats > 0;
-                                    let summary_act = if has_clan_ready {
-                                        CityAction::ToggleDrawer(CityDrawer::Clan)
-                                    } else {
-                                        quick_items[0].3.clone()
-                                    };
-                                    let summary_lbl = i18n.t_fmt(
-                                        "city.quick.rewards_summary",
-                                        &[("count", quick_items.len().to_string())],
-                                    );
+                                if ascend_ready {
                                     spawn_small_button_colored(
                                         qrow,
-                                        &summary_lbl,
-                                        summary_act,
+                                        i18n.t("city.quick.ascend"),
+                                        CityAction::ToggleModal(ActiveModal::Ascension),
                                         COLOR_ACCENT_GOLD,
                                         COLOR_TEXT_DARK,
                                         true,
                                     );
-                                } else {
-                                    for (lbl, bg, fg, act) in quick_items {
-                                        spawn_small_button_colored(qrow, &lbl, act, bg, fg, true);
-                                    }
                                 }
                             });
                     }
                 });
 
-            // 3. Compact Floating Bottom-Left Saga Quest Card
+            // 3. Next goal card
             if !(is_mobile && right_panel_open) {
-                let quest_node = if is_portrait {
-                    Node {
-                        position_type: PositionType::Absolute,
-                        left: Val::Px(6.0 + safe.left),
-                        right: Val::Px(6.0 + safe.right),
-                        bottom: Val::Px(PORTRAIT_BOTTOM_NAV_HEIGHT_PX + 10.0 + safe.bottom),
-                        justify_content: JustifyContent::SpaceBetween,
-                        align_items: AlignItems::Center,
-                        padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
-                        column_gap: Val::Px(8.0),
-                        border: UiRect::all(Val::Px(1.5)),
-                        ..default()
-                    }
-                } else if is_phone_landscape {
-                    Node {
-                        position_type: PositionType::Absolute,
-                        left: Val::Px(6.0 + safe.left),
-                        bottom: Val::Px(6.0 + safe.bottom),
-                        max_width: Val::Px(PHONE_QUEST_CARD_MAX_WIDTH_PX),
-                        flex_direction: FlexDirection::Column,
-                        align_items: AlignItems::FlexStart,
-                        padding: UiRect::axes(Val::Px(6.0), Val::Px(4.0)),
-                        row_gap: Val::Px(4.0),
-                        border: UiRect::all(Val::Px(1.5)),
-                        ..default()
-                    }
-                } else {
-                    Node {
-                        position_type: PositionType::Absolute,
-                        left: Val::Px(14.0 + safe.left),
-                        bottom: Val::Px(14.0 + safe.bottom),
-                        max_width: Val::Px(460.0),
-                        justify_content: JustifyContent::SpaceBetween,
-                        align_items: AlignItems::Center,
-                        padding: UiRect::axes(Val::Px(10.0), Val::Px(7.0)),
-                        column_gap: Val::Px(10.0),
-                        border: UiRect::all(Val::Px(1.5)),
-                        ..default()
-                    }
-                };
-                viewport
-                    .spawn((
-                        FocusPolicy::Block,
-                        Interaction::default(),
-                        quest_node,
-                        BackgroundColor(Color::srgba(0.06, 0.09, 0.14, 0.90)),
-                        BorderColor(COLOR_ACCENT_GOLD),
-                        BorderRadius::all(Val::Px(10.0)),
-                        panel_shadow(),
-                        ZIndex(28),
-                    ))
-                    .with_children(|qbar| {
-                        if let Some(quest) = ctx.city.active_quest(&ctx.data.quests) {
-                            let ready = ctx.city.is_quest_ready(quest);
-                            qbar.spawn(Node {
-                                align_items: AlignItems::Center,
-                                column_gap: Val::Px(8.0),
-                                flex_shrink: 1.0,
-                                ..default()
-                            })
-                            .with_children(|left| {
-                                if !is_mobile {
-                                    if let Some(portrait) = fjord_art.portrait(&quest.speaker) {
-                                        left.spawn((
-                                            ImageNode::new(portrait),
-                                            Node {
-                                                width: Val::Px(38.0),
-                                                height: Val::Px(38.0),
-                                                flex_shrink: 0.0,
-                                                border: UiRect::all(Val::Px(1.5)),
-                                                ..default()
-                                            },
-                                            BorderColor(COLOR_ACCENT_GOLD),
-                                            BorderRadius::all(Val::Px(6.0)),
-                                        ));
-                                    }
-                                }
-                                left.spawn(Node {
-                                    flex_direction: FlexDirection::Column,
-                                    row_gap: Val::Px(1.0),
-                                    flex_shrink: 1.0,
-                                    ..default()
-                                })
-                                .with_children(|info| {
-                                    info.spawn((
-                                        Text::new(i18n.t_fmt(
-                                            "city.panel.quests.banner",
-                                            &[
-                                                (
-                                                    "title",
-                                                    i18n.t("city.panel.quests.title").to_string(),
-                                                ),
-                                                ("quest", i18n.t(&quest.title_key).to_string()),
-                                            ],
-                                        )),
-                                        TextFont {
-                                            font_size: FONT_SMALL,
-                                            ..default()
-                                        },
-                                        TextColor(COLOR_ACCENT_GOLD),
-                                    ));
-                                    info.spawn((
-                                        Text::new(i18n.t(&quest.desc_key)),
-                                        TextFont {
-                                            font_size: FONT_SMALL - 1.0,
-                                            ..default()
-                                        },
-                                        TextColor(COLOR_TEXT_PRIMARY),
-                                    ));
-                                    let (q_cur, q_target) = ctx.city.quest_progress(quest);
-                                    let q_pct = ((q_cur as f32 / q_target.max(1) as f32) * 100.0)
-                                        .clamp(0.0, 100.0);
-                                    info.spawn(Node {
-                                        flex_direction: FlexDirection::Row,
-                                        align_items: AlignItems::Center,
-                                        column_gap: Val::Px(6.0),
-                                        margin: UiRect::top(Val::Px(2.0)),
-                                        width: Val::Percent(100.0),
-                                        ..default()
-                                    })
-                                    .with_children(|prow| {
-                                        prow.spawn((
-                                            Node {
-                                                flex_grow: 1.0,
-                                                min_width: Val::Px(110.0),
-                                                height: Val::Px(5.0),
-                                                overflow: Overflow::clip(),
-                                                ..default()
-                                            },
-                                            BackgroundColor(COLOR_PANEL_DARK),
-                                            BorderRadius::all(Val::Px(3.0)),
-                                        ))
-                                        .with_children(
-                                            |track| {
-                                                track.spawn((
-                                                    Node {
-                                                        width: Val::Percent(q_pct),
-                                                        height: Val::Percent(100.0),
-                                                        ..default()
-                                                    },
-                                                    BackgroundColor(if ready {
-                                                        COLOR_ACCENT_GREEN
-                                                    } else {
-                                                        COLOR_ACCENT_TEAL
-                                                    }),
-                                                ));
-                                            },
-                                        );
-                                        prow.spawn((
-                                            Text::new(i18n.t_fmt(
-                                                "city.panel.quests.progress",
-                                                &[
-                                                    ("cur", q_cur.to_string()),
-                                                    ("target", q_target.to_string()),
-                                                ],
-                                            )),
-                                            TextFont {
-                                                font_size: FONT_SMALL - 1.5,
-                                                ..default()
-                                            },
-                                            TextColor(if ready {
-                                                COLOR_ACCENT_GOLD
-                                            } else {
-                                                COLOR_TEXT_MUTED
-                                            }),
-                                        ));
-                                    });
-                                });
-                            });
-
-                            if ready {
-                                spawn_small_button(
-                                    qbar,
-                                    i18n.t("city.panel.quests.complete"),
-                                    CityAction::ClaimQuest(quest.id.clone()),
-                                    COLOR_ACCENT_GREEN,
-                                    true,
-                                );
-                            } else {
-                                spawn_small_button(
-                                    qbar,
-                                    i18n.t("city.panel.quests.go"),
-                                    CityAction::FocusActiveQuest,
-                                    COLOR_ACCENT_TEAL,
-                                    true,
-                                );
-                            }
-                        } else {
-                            let decree = &ctx.city.endless_decree;
-                            let d_target = decree.target();
-                            let d_cur = decree.progress.min(d_target);
-                            let d_ready = decree.is_ready();
-                            let d_pct =
-                                ((d_cur as f32 / d_target.max(1) as f32) * 100.0).clamp(0.0, 100.0);
-                            qbar.spawn(Node {
-                                align_items: AlignItems::Center,
-                                column_gap: Val::Px(8.0),
-                                flex_shrink: 1.0,
-                                ..default()
-                            })
-                            .with_children(|left| {
-                                if !is_mobile {
-                                    if let Some(portrait) = fjord_art.portrait("odin") {
-                                        left.spawn((
-                                            ImageNode::new(portrait),
-                                            Node {
-                                                width: Val::Px(38.0),
-                                                height: Val::Px(38.0),
-                                                flex_shrink: 0.0,
-                                                border: UiRect::all(Val::Px(1.5)),
-                                                ..default()
-                                            },
-                                            BorderColor(COLOR_ACCENT_GOLD),
-                                            BorderRadius::all(Val::Px(6.0)),
-                                        ));
-                                    }
-                                }
-                                left.spawn(Node {
-                                    flex_direction: FlexDirection::Column,
-                                    row_gap: Val::Px(1.0),
-                                    flex_shrink: 1.0,
-                                    ..default()
-                                })
-                                .with_children(|info| {
-                                    info.spawn((
-                                        Text::new(i18n.t_fmt(
-                                            "city.decree.banner",
-                                            &[("num", decree.decree_number().to_string())],
-                                        )),
-                                        TextFont {
-                                            font_size: FONT_SMALL,
-                                            ..default()
-                                        },
-                                        TextColor(COLOR_ACCENT_GOLD),
-                                    ));
-                                    info.spawn((
-                                        Text::new(i18n.t_fmt(
-                                            decree.kind().desc_key(),
-                                            &[("target", d_target.to_string())],
-                                        )),
-                                        TextFont {
-                                            font_size: FONT_SMALL - 1.0,
-                                            ..default()
-                                        },
-                                        TextColor(COLOR_TEXT_PRIMARY),
-                                    ));
-                                    info.spawn(Node {
-                                        flex_direction: FlexDirection::Row,
-                                        align_items: AlignItems::Center,
-                                        column_gap: Val::Px(6.0),
-                                        margin: UiRect::top(Val::Px(2.0)),
-                                        width: Val::Percent(100.0),
-                                        ..default()
-                                    })
-                                    .with_children(|prow| {
-                                        prow.spawn((
-                                            Node {
-                                                flex_grow: 1.0,
-                                                min_width: Val::Px(110.0),
-                                                height: Val::Px(5.0),
-                                                overflow: Overflow::clip(),
-                                                ..default()
-                                            },
-                                            BackgroundColor(COLOR_PANEL_DARK),
-                                            BorderRadius::all(Val::Px(3.0)),
-                                        ))
-                                        .with_children(
-                                            |track| {
-                                                track.spawn((
-                                                    Node {
-                                                        width: Val::Percent(d_pct),
-                                                        height: Val::Percent(100.0),
-                                                        ..default()
-                                                    },
-                                                    BackgroundColor(if d_ready {
-                                                        COLOR_ACCENT_GREEN
-                                                    } else {
-                                                        COLOR_ACCENT_TEAL
-                                                    }),
-                                                ));
-                                            },
-                                        );
-                                        prow.spawn((
-                                            Text::new(i18n.t_fmt(
-                                                "city.panel.quests.progress",
-                                                &[
-                                                    ("cur", d_cur.to_string()),
-                                                    ("target", d_target.to_string()),
-                                                ],
-                                            )),
-                                            TextFont {
-                                                font_size: FONT_SMALL - 1.5,
-                                                ..default()
-                                            },
-                                            TextColor(if d_ready {
-                                                COLOR_ACCENT_GOLD
-                                            } else {
-                                                COLOR_TEXT_MUTED
-                                            }),
-                                        ));
-                                    });
-                                });
-                            });
-
-                            if d_ready {
-                                spawn_small_button(
-                                    qbar,
-                                    i18n.t("city.panel.quests.complete"),
-                                    CityAction::ClaimEndlessDecree,
-                                    COLOR_ACCENT_GREEN,
-                                    true,
-                                );
-                            } else {
-                                spawn_small_button(
-                                    qbar,
-                                    i18n.t("city.panel.quests.go"),
-                                    CityAction::FocusActiveQuest,
-                                    COLOR_ACCENT_TEAL,
-                                    true,
-                                );
-                            }
-                        }
-                    });
+                goal_card::spawn_goal_card(viewport, ctx, fjord_art, hud_mode, safe);
             }
 
             // 4. Unified Slide-Out Drawer (Modes / Clan / Burger Menu / Building Inspector)
@@ -2311,6 +1912,19 @@ fn spawn_action_dock(
                 true,
                 Some(i18n.t("voyage.ui.pin_tooltip")),
             );
+            // The landscape phone card has no room for the quest the main goal displaced.
+            if phone && goal_card::sidelined_quest(ctx).is_some() {
+                spawn_hub_button(
+                    dock,
+                    hud_mode,
+                    i18n.t("city.nav.quest"),
+                    CityAction::FocusActiveQuest,
+                    COLOR_PANEL_CARD,
+                    COLOR_TEXT_PRIMARY,
+                    true,
+                    None,
+                );
+            }
             spawn_supply_buttons(dock, ctx, ready_harvests, hud_mode);
             let mut drawer_button =
                 |drawer: CityDrawer, key: &str, badge: usize, ready_bg: Color, tip: &str| {
@@ -3266,7 +2880,11 @@ pub fn handle_city_buttons(
     }
 
     // Checked first so that an idle frame does not mark the context as changed.
-    if !ctx.pending_bounty_payout.is_zero() && announce_bounty_payout(&mut ctx) {
+    if !ctx.pending_bounty_payout.is_zero()
+        && ctx.active_modal == ActiveModal::None
+        && ctx.celebration_message.is_none()
+        && announce_bounty_payout(&mut ctx)
+    {
         rebuild = true;
     }
 
@@ -3394,14 +3012,16 @@ pub fn handle_city_buttons(
     let has_pin_press = tapped_actions.iter().any(|a| {
         matches!(
             a,
-            CityAction::SelectBuilding(_) | CityAction::CollectHarvest(_)
+            CityAction::SelectBuilding(_)
+                | CityAction::InspectUpgrade(_)
+                | CityAction::CollectHarvest(_)
         )
     });
 
     let before_modes_mask = ctx.city.unlocked_modes_mask();
     for action in tapped_actions {
         match action {
-            CityAction::SelectBuilding(id) => {
+            CityAction::SelectBuilding(id) | CityAction::InspectUpgrade(id) => {
                 if has_harvest_press {
                     continue;
                 }
@@ -3411,7 +3031,11 @@ pub fn handle_city_buttons(
                 ctx.shortage_guidance = None;
                 layout_mode.active_drawer = CityDrawer::None;
                 layout_mode.inspector_open = true;
-                layout_mode.inspector_tab = InspectorTab::Raid;
+                layout_mode.inspector_tab = if matches!(action, CityAction::InspectUpgrade(_)) {
+                    InspectorTab::Upgrade
+                } else {
+                    InspectorTab::Raid
+                };
                 scroll_mem.inspector_offset_y = 0.0;
                 sync_portrait_pan_for_building(&ctx, &layout_mode, &mut scroll_mem, id);
                 play_sfx(&mut commands, &sound_bank, SfxKind::Swap);
@@ -4722,16 +4346,16 @@ enum FocusQuestResult {
 
 /// Tells the player about bounties paid automatically at the last day change.
 fn announce_bounty_payout(ctx: &mut GameContext) -> bool {
-    if ctx.pending_bounty_payout.is_zero() {
+    if ctx.pending_bounty_payout.is_zero() || ctx.active_modal != ActiveModal::None {
         return false;
     }
     let paid = std::mem::take(&mut ctx.pending_bounty_payout);
     let summary = modals::format_reward_summary(&ctx.data.i18n, paid, 0);
-    ctx.celebration_message = Some(
-        ctx.data
-            .i18n
-            .t_fmt("city.bounties.auto_paid_toast", &[("reward", summary)]),
-    );
+    let xp = std::mem::take(&mut ctx.pending_bounty_xp).to_string();
+    ctx.celebration_message = Some(ctx.data.i18n.t_fmt(
+        "city.bounties.auto_paid_toast",
+        &[("reward", summary), ("xp", xp)],
+    ));
     ctx.celebration_timer_secs = CELEBRATION_DURATION_SECS;
     true
 }

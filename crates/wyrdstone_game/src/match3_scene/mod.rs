@@ -19,18 +19,19 @@
 mod anim;
 mod hud;
 
-pub use anim::{animate_particles, tick_board_animation};
+pub use anim::{animate_particles, secure_weekly_medal, tick_board_animation};
 
 use crate::audio::{
     cycle_bgm_volume, cycle_sfx_volume, play_sfx, toggle_mute, BgmTrack, SfxKind, SoundBank,
 };
+use crate::city_ui::modals::format_reward_summary;
 use crate::fjord_art::FjordTextures;
 use crate::platform::{HapticEvent, HapticKind, HudLayoutMode, SafeAreaInsets};
 use crate::runes_art::RuneTextures;
 use crate::scroll::UiScrollMemory;
 use crate::state::{ActiveModal, AppState, GameContext};
 use crate::theme::*;
-use crate::vfx_art::VfxTextures;
+use crate::vfx_art::{VfxTextures, BOARD_FRAME_SLICE_PX};
 use crate::voyage_ui::RealmBackdrops;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
@@ -38,8 +39,8 @@ use bevy::window::PrimaryWindow;
 use bevy::window::{MonitorSelection, WindowMode};
 use std::collections::{HashMap, HashSet};
 use wyrdstone_core::{
-    format_patron_desc, ActiveTool, Booster, CellPos, ClearPreview, DailyBountyKind, LevelOutcome,
-    LevelSession, Turn, TurnStep,
+    format_patron_desc, weekly_medal_name_key, ActiveTool, Booster, CellPos, ClearPreview,
+    DailyBountyKind, LevelOutcome, LevelSession, Turn, TurnStep,
 };
 
 pub(super) const PARTICLES_PER_CLEARED_TILE: usize = 9;
@@ -57,6 +58,9 @@ pub(super) const HINT_IDLE_SECS: f32 = 5.0;
 pub(super) const LOW_MOVES_THRESHOLD: u32 = 3;
 pub(super) const FLOATING_TEXT_LIFETIME_SECS: f32 = 0.85;
 pub(super) const FLOATING_TEXT_RISE_SPEED_PX: f32 = 58.0;
+/// Longer than a score popup: a medal line has to be read.
+pub(super) const BOARD_TOAST_LIFETIME_SECS: f32 = 2.4;
+pub(super) const BOARD_TOAST_FONT_SIZE: f32 = 28.0;
 pub(super) const SHAKE_DURATION_SECS: f32 = 0.18;
 pub(super) const SHAKE_AMPLITUDE_PX: f32 = 6.5;
 
@@ -825,6 +829,12 @@ pub(super) fn spawn_board_static_sprites(
         Sprite {
             image: vfx.board_frame.clone(),
             custom_size: Some(Vec2::new(board_w, board_h)),
+            image_mode: SpriteImageMode::Sliced(TextureSlicer {
+                border: BorderRect::square(BOARD_FRAME_SLICE_PX),
+                center_scale_mode: SliceScaleMode::Stretch,
+                sides_scale_mode: SliceScaleMode::Stretch,
+                ..default()
+            }),
             ..default()
         },
         Transform::from_xyz(0.0, center_y, Z_BOARD_BG),
@@ -2050,6 +2060,29 @@ pub fn handle_match3_hud_buttons(
                 input_state.confirm_restart = false;
                 if ctx.active_level_id.is_some() {
                     let res = ctx.restart_board();
+                    if let Ok(Some(receipt)) = res {
+                        let i18n = &ctx.data.i18n;
+                        let medal = i18n.t(weekly_medal_name_key(receipt.medal)).to_string();
+                        let reward = format_reward_summary(i18n, receipt.rewards, receipt.glory);
+                        anim::spawn_board_toast(
+                            &mut commands,
+                            i18n.t_fmt(
+                                "match3.weekly.banked",
+                                &[("medal", medal), ("reward", reward)],
+                            ),
+                            &input_state,
+                        );
+                    }
+                    if let Err(err_key) = res {
+                        // The toast is drawn on the board, under the pause menu.
+                        ctx.active_modal = ActiveModal::None;
+                        anim::spawn_board_toast(
+                            &mut commands,
+                            ctx.data.i18n.t(err_key).to_string(),
+                            &input_state,
+                        );
+                        input_state.dirty_hud = true;
+                    }
                     if res.is_ok() {
                         *input_state = Match3InputState {
                             reduced_motion: ctx.reduced_motion,

@@ -581,13 +581,13 @@ fn patron_fury_boss_raids_expedition_and_achievements_work() {
     assert!(session.boss.is_some());
     assert_eq!(session.boss.as_ref().unwrap().hp, fenrir.max_hp);
 
-    // Charge Odin's Fury and unleash it (+2 extra moves + Bomb).
+    // Charge Odin's Fury and unleash it (+1 extra move + Bomb).
     let moves_before = session.moves_left;
     session.fury = FURY_CHARGE_MAX;
     assert!(session.can_trigger_fury());
     let _ = session.trigger_patron_fury(&mut rng);
     assert_eq!(session.fury, 0);
-    assert_eq!(session.moves_left, moves_before + 2);
+    assert_eq!(session.moves_left, moves_before + 1);
 
     // Tick 3 turns to trigger Fenrir's chain riposte.
     assert!(session.tick_boss_riposte_if_needed(&mut rng).is_empty());

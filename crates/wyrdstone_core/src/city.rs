@@ -29,8 +29,8 @@ use crate::retention::{
     patron_devotion_upgrade_cost, realm_ascension_glory_reward, wonder_boss_damage_bonus_pct,
     wonder_extra_max_energy, wonder_glory_reward, wonder_harvest_bonus_pct, wonder_milestone_tool,
     wonder_spoils_bonus_pct, wonder_starting_fury, wonder_upgrade_cost, DailyBountyBoard,
-    EndlessDecreeKind, EndlessDecreeState, OfflineVaultSummary, PlayMode, RealmTheme,
-    SkaldPassState, ValhallaFlameTier, ValkyrieAidTier, WeeklyChallengeState,
+    EndlessDecreeKind, EndlessDecreeState, OfflineVaultSummary, PaidDays, PlayMode, RealmTheme,
+    SkaldPassState, ValhallaFlameTier, ValkyrieAidTier, WeeklyChallengeState, CLOCK_TOLERANCE_DAYS,
     LEGEND_RANK_GLORY_STEP, LEGEND_SPOILS_MAX_BONUS_PCT, LEGEND_SPOILS_PCT_PER_LEVEL,
     MAX_PATRON_DEVOTION_TIER, MAX_VALKYRIE_FAIL_STREAK, OFFLINE_VAULT_BASE_MAX_HOURS,
     OFFLINE_VAULT_CYCLE_SECS, OFFLINE_VAULT_EXTRA_HOURS_PER_HALL_TIER,
@@ -537,6 +537,10 @@ pub struct CityState {
     #[serde(default)]
     pub last_login_claim_day: Option<u64>,
     #[serde(default)]
+    pub tribute_paid_days: PaidDays,
+    #[serde(default)]
+    pub daily_trial_paid_days: PaidDays,
+    #[serde(default)]
     pub seen_chapters: HashSet<String>,
     #[serde(default)]
     pub completed_trials: HashSet<String>,
@@ -603,6 +607,8 @@ impl CityState {
             claimed_achievements: HashSet::new(),
             login_streak_day: 0,
             last_login_claim_day: None,
+            tribute_paid_days: PaidDays::default(),
+            daily_trial_paid_days: PaidDays::default(),
             seen_chapters: HashSet::new(),
             completed_trials: HashSet::new(),
             par_trials: HashSet::new(),
@@ -672,10 +678,26 @@ impl CityState {
         self.level_fail_streaks.retain(|_, v| *v > 0);
     }
 
+    /// Brings a stored claim day that only a clock running ahead can explain back to `today`,
+    /// so the next day can be claimed again. The day it held stays paid.
+    pub fn settle_claim_days(&mut self, today: u64) {
+        let latest = today.saturating_add(CLOCK_TOLERANCE_DAYS);
+        if let Some(last) = self.last_login_claim_day.filter(|&last| last > latest) {
+            self.tribute_paid_days.insert(last);
+            self.last_login_claim_day = Some(today);
+        }
+        let last = self.stats.last_daily_day_index;
+        if last > latest {
+            self.daily_trial_paid_days.insert(last);
+            self.stats.last_daily_day_index = today;
+        }
+    }
+
     /// Returns true if the 7-day Fjord Login Tribute has not yet been claimed today.
     pub fn is_login_tribute_available(&self, today_day_index: u64) -> bool {
         self.last_login_claim_day
             .is_none_or(|last| today_day_index > last)
+            && !self.tribute_paid_days.contains(today_day_index)
     }
 
     /// Returns which day (1..=7) of the 7-day Fjord Login Tribute is next to claim.
@@ -748,6 +770,7 @@ impl CityState {
         }
         self.login_streak_day = day;
         self.last_login_claim_day = Some(today_day_index);
+        self.tribute_paid_days.insert(today_day_index);
         Some((day, res, tool))
     }
 
@@ -1248,7 +1271,7 @@ impl CityState {
     /// left unclaimed. Returns what was paid (zero when nothing was).
     pub fn ensure_daily_bounties(&mut self, day_index: u64) -> ResourceBundle {
         let mut paid = ResourceBundle::default();
-        if day_index > self.daily_bounties.day_index {
+        if self.daily_bounties.is_replaced_by(day_index) {
             for idx in 0..self.daily_bounties.bounties.len() {
                 if let Some((reward, _)) = self.try_claim_bounty(idx) {
                     paid.add(&reward);
@@ -2009,6 +2032,7 @@ impl CityState {
     /// Returns true when today's Daily Trial has not yet been completed.
     pub fn is_daily_available(&self, day_index: u64) -> bool {
         self.stats.last_daily_day_index < day_index
+            && !self.daily_trial_paid_days.contains(day_index)
     }
 
     /// Applies the default Daily Trial streak multiplier (`+10%` per consecutive day beyond day 1).
@@ -2060,6 +2084,7 @@ impl CityState {
         let scaled_rewards = Self::scale_daily_rewards_with(rewards, new_streak, balance);
         self.resources.add(&scaled_rewards);
         self.stats.last_daily_day_index = self.stats.last_daily_day_index.max(day_index);
+        self.daily_trial_paid_days.insert(day_index);
         self.stats.daily_streak = new_streak;
         self.stats.best_daily_streak = self.stats.best_daily_streak.max(new_streak);
         self.stats.daily_completions = self.stats.daily_completions.saturating_add(1);

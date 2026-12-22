@@ -61,7 +61,8 @@ const DEFAULT_BLESSING_NJORD_RESOURCE_PCT: u32 = 15;
 const DEFAULT_BLESSING_FENRIR_BOSS_DAMAGE_PCT: u32 = 25;
 const DEFAULT_BLESSING_IDUNN_EXTRA_MOVES: u32 = 1;
 const DEFAULT_FREYA_FURY_RESOURCE_PCT: u32 = 25;
-const DEFAULT_ODIN_FURY_EXTRA_MOVES: u32 = 2;
+const DEFAULT_ODIN_FURY_EXTRA_MOVES: u32 = 1;
+const DEFAULT_FREYA_FURY_MAX_RUNES: usize = 5;
 const DEFAULT_THREE_STAR_MOVES_RATIO: f32 = 0.30;
 const DEFAULT_TWO_STAR_MOVES_RATIO: f32 = 0.12;
 const DEFAULT_THOR_FURY_STRIKE_CELLS: usize = 4;
@@ -205,6 +206,8 @@ pub struct SessionTuning {
     pub blessing_fenrir_boss_damage_pct: u32,
     pub blessing_idunn_extra_moves: u32,
     pub freya_fury_resource_pct: u32,
+    /// Most runes of the most frequent colour that Freya's Fury clears.
+    pub freya_fury_max_runes: usize,
     pub odin_fury_extra_moves: u32,
     pub three_star_moves_ratio: f32,
     pub two_star_moves_ratio: f32,
@@ -228,6 +231,7 @@ impl Default for SessionTuning {
             blessing_fenrir_boss_damage_pct: DEFAULT_BLESSING_FENRIR_BOSS_DAMAGE_PCT,
             blessing_idunn_extra_moves: DEFAULT_BLESSING_IDUNN_EXTRA_MOVES,
             freya_fury_resource_pct: DEFAULT_FREYA_FURY_RESOURCE_PCT,
+            freya_fury_max_runes: DEFAULT_FREYA_FURY_MAX_RUNES,
             odin_fury_extra_moves: DEFAULT_ODIN_FURY_EXTRA_MOVES,
             three_star_moves_ratio: DEFAULT_THREE_STAR_MOVES_RATIO,
             two_star_moves_ratio: DEFAULT_TWO_STAR_MOVES_RATIO,

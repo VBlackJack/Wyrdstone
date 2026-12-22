@@ -24,14 +24,21 @@ use crate::state::{AppState, GameContext};
 use crate::theme::*;
 use crate::ui_style::{
     button_shadow, display_font, gold_glow_shadow, panel_shadow, sliced_gold_button_image,
-    sliced_panel_image, spawn_notice_toast, ToastLife, NOTICE_TOAST_DURATION_SECS,
+    sliced_panel_image, spawn_cover_image, spawn_notice_toast, ToastLife,
+    NOTICE_TOAST_DURATION_SECS,
 };
 use crate::vfx_art::VfxTextures;
+use bevy::image::{CompressedImageFormats, ImageSampler, ImageType};
 use bevy::prelude::*;
+use bevy::render::render_asset::RenderAssetUsages;
 #[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
 use bevy::window::{MonitorSelection, PrimaryWindow, WindowMode, WindowResized};
 #[cfg(any(target_os = "android", target_arch = "wasm32"))]
 use bevy::window::{PrimaryWindow, WindowResized};
+
+const TITLE_WIDE_JPG: &[u8] = include_bytes!("../../../assets/sprites/title_wide.jpg");
+const TITLE_TALL_JPG: &[u8] = include_bytes!("../../../assets/sprites/title_tall.jpg");
+const TITLE_SCRIM_ALPHA: f32 = 0.14;
 
 const TITLE_SNOWFLAKE_COUNT: usize = 26;
 const TITLE_CONTENT_GAP_PX: f32 = 10.0;
@@ -40,14 +47,50 @@ const TITLE_UTIL_BTN_MIN_WIDTH_PX: f32 = 132.0;
 #[derive(Component)]
 pub struct TitleRoot;
 
-#[derive(Component)]
-pub struct TitleLogoFloat;
+/// The title painting in use. Only the one matching the window shape is decoded.
+#[derive(Resource, Default)]
+pub struct TitleArt(Option<TitlePainting>);
+
+#[derive(Clone)]
+struct TitlePainting {
+    tall: bool,
+    image: Handle<Image>,
+    aspect: f32,
+}
+
+impl TitleArt {
+    fn painting(&mut self, images: &mut Assets<Image>, tall: bool) -> Option<TitlePainting> {
+        if self.0.as_ref().is_none_or(|p| p.tall != tall) {
+            let bytes = if tall { TITLE_TALL_JPG } else { TITLE_WIDE_JPG };
+            match Image::from_buffer(
+                bytes,
+                ImageType::Extension("jpg"),
+                CompressedImageFormats::NONE,
+                true,
+                ImageSampler::linear(),
+                RenderAssetUsages::RENDER_WORLD,
+            ) {
+                Ok(image) => {
+                    let aspect = image.width() as f32 / image.height().max(1) as f32;
+                    self.0 = Some(TitlePainting {
+                        tall,
+                        image: images.add(image),
+                        aspect,
+                    });
+                }
+                Err(err) => warn!("Failed to decode the title painting: {err}"),
+            }
+        }
+        self.0.clone()
+    }
+}
+
+fn is_tall(window: Option<&Window>) -> bool {
+    window.is_some_and(|w| w.height() > w.width())
+}
 
 #[derive(Component)]
-pub struct TitleAurora {
-    pub phase: f32,
-    pub base_alpha: f32,
-}
+pub struct TitleLogoFloat;
 
 #[derive(Component)]
 pub struct TitleSnowflake {
@@ -89,6 +132,7 @@ fn title_is_fullscreen(
 }
 
 /// Spawns the Title screen hierarchy.
+#[allow(clippy::too_many_arguments, reason = "Bevy system parameters")]
 pub fn setup_title_ui(
     mut commands: Commands,
     ctx: Res<GameContext>,
@@ -97,6 +141,8 @@ pub fn setup_title_ui(
     sound_bank: Res<SoundBank>,
     safe_area: Res<SafeAreaInsets>,
     windows: Query<&Window, With<PrimaryWindow>>,
+    mut title_art: ResMut<TitleArt>,
+    mut images: ResMut<Assets<Image>>,
 ) {
     let win_opt = windows.get_single().ok();
     let hud_mode = win_opt
@@ -115,6 +161,7 @@ pub fn setup_title_ui(
         *safe_area,
         is_fullscreen,
         hud_mode,
+        title_art.painting(&mut images, is_tall(win_opt)),
     );
 }
 
@@ -123,7 +170,9 @@ pub fn cleanup_title_ui(
     mut commands: Commands,
     mut ctx: ResMut<GameContext>,
     roots: Query<Entity, With<TitleRoot>>,
+    mut title_art: ResMut<TitleArt>,
 ) {
+    title_art.0 = None;
     // A notice shown on the Title screen has been seen: do not repeat it on the hub. The
     // read-only save warning stays until the player restarts.
     if !ctx.save_read_only {
@@ -144,6 +193,7 @@ fn spawn_title_tree(
     safe: SafeAreaInsets,
     is_fullscreen: bool,
     hud_mode: HudLayoutMode,
+    painting: Option<TitlePainting>,
 ) {
     let i18n = &ctx.data.i18n;
     let is_phone_landscape = hud_mode.is_phone_landscape();
@@ -164,7 +214,6 @@ fn spawn_title_tree(
     commands
         .spawn((
             TitleRoot,
-            ImageNode::new(fjord_art.fjord_map.clone()),
             Node {
                 width: Val::Percent(100.0),
                 height: Val::Percent(100.0),
@@ -175,50 +224,8 @@ fn spawn_title_tree(
             },
         ))
         .with_children(|bg| {
-            // Soft textured Aurora Borealis ribbons drifting across the night sky.
-            let auroras = [
-                (
-                    4.0,
-                    2.0,
-                    56.0,
-                    18.0,
-                    Color::srgba(0.20, 0.94, 0.72, 0.34),
-                    0.0,
-                ),
-                (
-                    38.0,
-                    4.0,
-                    58.0,
-                    16.0,
-                    Color::srgba(0.32, 0.80, 0.98, 0.28),
-                    2.1,
-                ),
-                (
-                    18.0,
-                    10.0,
-                    46.0,
-                    13.0,
-                    Color::srgba(0.58, 0.42, 0.98, 0.22),
-                    4.0,
-                ),
-            ];
-            for (left, top, w, h, color, phase) in auroras {
-                bg.spawn((
-                    TitleAurora {
-                        phase,
-                        base_alpha: color.alpha(),
-                    },
-                    ImageNode::new(vfx.aurora_ribbon.clone()).with_color(color),
-                    Node {
-                        position_type: PositionType::Absolute,
-                        left: Val::Percent(left),
-                        top: Val::Percent(top),
-                        width: Val::Percent(w),
-                        height: Val::Percent(h),
-                        ..default()
-                    },
-                    PickingBehavior::IGNORE,
-                ));
+            if let Some(painting) = painting {
+                spawn_cover_image(bg, painting.image, painting.aspect);
             }
 
             // Gentle textured snow drifting over the fjord.
@@ -249,19 +256,14 @@ fn spawn_title_tree(
                 ));
             }
 
-            // Subtle dark vignette overlay for crisp typography contrast.
+            // Light scrim: the logo sits in the sky, the buttons over the calm water.
             bg.spawn((
                 Node {
                     width: Val::Percent(100.0),
                     height: Val::Percent(100.0),
                     flex_direction: FlexDirection::Column,
-                    justify_content: JustifyContent::Center,
+                    justify_content: JustifyContent::SpaceBetween,
                     align_items: AlignItems::Center,
-                    row_gap: Val::Px(if is_phone_landscape {
-                        6.0
-                    } else {
-                        TITLE_CONTENT_GAP_PX
-                    }),
                     padding: UiRect {
                         left: Val::Px(if is_mobile { 10.0 } else { 14.0 } + safe.left),
                         right: Val::Px(if is_mobile { 10.0 } else { 14.0 } + safe.right),
@@ -271,186 +273,217 @@ fn spawn_title_tree(
                     overflow: Overflow::clip(),
                     ..default()
                 },
-                BackgroundColor(Color::srgba(0.03, 0.06, 0.11, 0.46)),
+                BackgroundColor(Color::srgba(0.03, 0.06, 0.11, TITLE_SCRIM_ALPHA)),
             ))
-            .with_children(|parent| {
-                // Floating transparent sculpted WYRDSTONE emblem directly over the fjord sky.
-                parent
-                    .spawn((
-                        TitleLogoFloat,
-                        Node {
-                            max_width: Val::Percent(92.0),
-                            max_height: if is_phone_landscape {
-                                Val::Vh(18.0)
-                            } else {
-                                Val::Vh(24.0)
-                            },
-                            flex_direction: FlexDirection::Column,
-                            align_items: AlignItems::Center,
-                            flex_shrink: 1.0,
-                            margin: UiRect::bottom(Val::Px(2.0)),
-                            ..default()
-                        },
-                    ))
-                    .with_children(|hero| {
-                        hero.spawn((
-                            ImageNode::new(fjord_art.logo.clone()),
+            .with_children(|content| {
+                let group = || Node {
+                    width: Val::Percent(100.0),
+                    flex_direction: FlexDirection::Column,
+                    align_items: AlignItems::Center,
+                    row_gap: Val::Px(if is_phone_landscape {
+                        6.0
+                    } else {
+                        TITLE_CONTENT_GAP_PX
+                    }),
+                    ..default()
+                };
+                content.spawn(group()).with_children(|parent| {
+                    // Floating transparent sculpted WYRDSTONE emblem directly over the fjord sky.
+                    parent
+                        .spawn((
+                            TitleLogoFloat,
                             Node {
-                                width: Val::Px(if is_phone_landscape { 270.0 } else { 520.0 }),
-                                max_width: Val::Percent(100.0),
+                                max_width: Val::Percent(92.0),
                                 max_height: if is_phone_landscape {
                                     Val::Vh(18.0)
                                 } else {
                                     Val::Vh(24.0)
                                 },
+                                flex_direction: FlexDirection::Column,
+                                align_items: AlignItems::Center,
                                 flex_shrink: 1.0,
-                                aspect_ratio: Some(16.0 / 9.0),
+                                margin: UiRect::bottom(Val::Px(2.0)),
                                 ..default()
                             },
-                        ));
-                    });
-
-                // Sleek carved Nordic subtitle & lore plaque (9-slice stone & bronze frame).
-                parent
-                    .spawn((
-                        sliced_panel_image(vfx),
-                        Node {
-                            max_width: Val::Percent(92.0),
-                            flex_direction: FlexDirection::Column,
-                            align_items: AlignItems::Center,
-                            row_gap: Val::Px(4.0),
-                            padding: if is_phone_landscape {
-                                UiRect::axes(Val::Px(14.0), Val::Px(7.0))
-                            } else if is_mobile {
-                                UiRect::axes(Val::Px(16.0), Val::Px(10.0))
-                            } else {
-                                UiRect::axes(Val::Px(24.0), Val::Px(12.0))
-                            },
-                            ..default()
-                        },
-                        panel_shadow(),
-                    ))
-                    .with_children(|plaque| {
-                        plaque.spawn((
-                            Text::new(i18n.t("app.title.subtitle")),
-                            display_font(
-                                fjord_art,
-                                if is_phone_landscape {
-                                    FONT_BODY
-                                } else {
-                                    FONT_HEADING + 2.0
+                        ))
+                        .with_children(|hero| {
+                            hero.spawn((
+                                ImageNode::new(fjord_art.logo.clone()),
+                                Node {
+                                    width: Val::Px(if is_phone_landscape { 270.0 } else { 520.0 }),
+                                    max_width: Val::Percent(100.0),
+                                    max_height: if is_phone_landscape {
+                                        Val::Vh(18.0)
+                                    } else {
+                                        Val::Vh(24.0)
+                                    },
+                                    flex_shrink: 1.0,
+                                    aspect_ratio: Some(16.0 / 9.0),
+                                    ..default()
                                 },
-                            ),
-                            TextColor(COLOR_ACCENT_GOLD),
-                            TextLayout::new_with_justify(JustifyText::Center),
-                        ));
-                        plaque.spawn((
-                            Text::new(i18n.t("app.title.footer")),
-                            TextFont {
-                                font_size: if is_mobile { FONT_SMALL } else { FONT_BODY },
+                            ));
+                        });
+
+                    // Sleek carved Nordic subtitle & lore plaque (9-slice stone & bronze frame).
+                    parent
+                        .spawn((
+                            sliced_panel_image(vfx),
+                            Node {
+                                max_width: Val::Percent(92.0),
+                                flex_direction: FlexDirection::Column,
+                                align_items: AlignItems::Center,
+                                row_gap: Val::Px(4.0),
+                                padding: if is_phone_landscape {
+                                    UiRect::axes(Val::Px(14.0), Val::Px(7.0))
+                                } else if is_mobile {
+                                    UiRect::axes(Val::Px(16.0), Val::Px(10.0))
+                                } else {
+                                    UiRect::axes(Val::Px(24.0), Val::Px(12.0))
+                                },
                                 ..default()
                             },
-                            TextColor(COLOR_TEXT_MUTED),
-                            TextLayout::new_with_justify(JustifyText::Center),
-                        ));
-                    });
+                            panel_shadow(),
+                        ))
+                        .with_children(|plaque| {
+                            plaque.spawn((
+                                Text::new(i18n.t("app.title.subtitle")),
+                                display_font(
+                                    fjord_art,
+                                    if is_phone_landscape {
+                                        FONT_BODY
+                                    } else {
+                                        FONT_HEADING + 2.0
+                                    },
+                                ),
+                                TextColor(COLOR_ACCENT_GOLD),
+                                TextLayout::new_with_justify(JustifyText::Center),
+                            ));
+                            plaque.spawn((
+                                Text::new(i18n.t("app.title.footer")),
+                                TextFont {
+                                    font_size: if is_mobile { FONT_SMALL } else { FONT_BODY },
+                                    ..default()
+                                },
+                                TextColor(COLOR_TEXT_MUTED),
+                                TextLayout::new_with_justify(JustifyText::Center),
+                            ));
+                        });
+                });
+                content.spawn(group()).with_children(|parent| {
+                    // Primary sculpted forged-gold Play button (9-slice).
+                    parent
+                        .spawn((
+                            Button,
+                            TitleAction::EnterFjord,
+                            sliced_gold_button_image(vfx),
+                            Node {
+                                width: Val::Px(if is_phone_landscape { 260.0 } else { 320.0 }),
+                                max_width: Val::Percent(92.0),
+                                height: Val::Px(if is_phone_landscape { 46.0 } else { 58.0 }),
+                                border: UiRect::all(Val::Px(2.5)),
+                                justify_content: JustifyContent::Center,
+                                align_items: AlignItems::Center,
+                                ..default()
+                            },
+                            BackgroundColor(Color::NONE),
+                            BorderColor(Color::NONE),
+                            BorderRadius::all(Val::Px(12.0)),
+                            gold_glow_shadow(),
+                        ))
+                        .with_children(|btn| {
+                            btn.spawn((
+                                Text::new(play_label),
+                                display_font(
+                                    fjord_art,
+                                    if is_phone_landscape {
+                                        FONT_BODY + 1.0
+                                    } else {
+                                        FONT_HEADING + 1.0
+                                    },
+                                ),
+                                TextColor(COLOR_TEXT_DARK),
+                            ));
+                        });
 
-                // Primary sculpted forged-gold Play button (9-slice).
-                parent
-                    .spawn((
-                        Button,
-                        TitleAction::EnterFjord,
-                        sliced_gold_button_image(vfx),
-                        Node {
-                            width: Val::Px(if is_phone_landscape { 260.0 } else { 320.0 }),
-                            max_width: Val::Percent(92.0),
-                            height: Val::Px(if is_phone_landscape { 46.0 } else { 58.0 }),
-                            border: UiRect::all(Val::Px(2.5)),
+                    // Utility buttons row (Language + Audio + Optional New Saga)
+                    parent
+                        .spawn(Node {
+                            column_gap: Val::Px(if is_phone_landscape { 8.0 } else { 12.0 }),
+                            row_gap: Val::Px(if is_phone_landscape { 6.0 } else { 8.0 }),
+                            flex_wrap: FlexWrap::Wrap,
                             justify_content: JustifyContent::Center,
-                            align_items: AlignItems::Center,
                             ..default()
-                        },
-                        BackgroundColor(Color::NONE),
-                        BorderColor(Color::NONE),
-                        BorderRadius::all(Val::Px(12.0)),
-                        gold_glow_shadow(),
-                    ))
-                    .with_children(|btn| {
-                        btn.spawn((
-                            Text::new(play_label),
-                            display_font(
-                                fjord_art,
-                                if is_phone_landscape {
-                                    FONT_BODY + 1.0
+                        })
+                        .with_children(|row| {
+                            let mut util_btns: Vec<(&str, TitleAction, Color)> = vec![
+                                (
+                                    i18n.t("app.title.button.language"),
+                                    TitleAction::ToggleLanguage,
+                                    Color::srgba(0.10, 0.14, 0.22, 0.90),
+                                ),
+                                (
+                                    sound_label,
+                                    TitleAction::ToggleAudio,
+                                    Color::srgba(0.10, 0.14, 0.22, 0.90),
+                                ),
+                            ];
+                            if ctx.has_existing_save {
+                                let (lbl, col) = if ctx.confirm_reset {
+                                    (
+                                        i18n.t("app.title.button.confirm_reset"),
+                                        COLOR_ACCENT_CRIMSON,
+                                    )
                                 } else {
-                                    FONT_HEADING + 1.0
-                                },
-                            ),
-                            TextColor(COLOR_TEXT_DARK),
-                        ));
-                    });
-
-                // Utility buttons row (Language + Audio + Optional New Saga)
-                parent
-                    .spawn(Node {
-                        column_gap: Val::Px(if is_phone_landscape { 8.0 } else { 12.0 }),
-                        row_gap: Val::Px(if is_phone_landscape { 6.0 } else { 8.0 }),
-                        flex_wrap: FlexWrap::Wrap,
-                        justify_content: JustifyContent::Center,
-                        ..default()
-                    })
-                    .with_children(|row| {
-                        let mut util_btns: Vec<(&str, TitleAction, Color)> = vec![
-                            (
-                                i18n.t("app.title.button.language"),
-                                TitleAction::ToggleLanguage,
-                                Color::srgba(0.10, 0.14, 0.22, 0.90),
-                            ),
-                            (
-                                sound_label,
-                                TitleAction::ToggleAudio,
-                                Color::srgba(0.10, 0.14, 0.22, 0.90),
-                            ),
-                        ];
-                        if ctx.has_existing_save {
-                            let (lbl, col) = if ctx.confirm_reset {
-                                (
-                                    i18n.t("app.title.button.confirm_reset"),
-                                    COLOR_ACCENT_CRIMSON,
-                                )
-                            } else {
-                                (
-                                    i18n.t("app.title.button.new_saga"),
-                                    Color::srgba(0.24, 0.12, 0.14, 0.92),
-                                )
-                            };
-                            util_btns.push((lbl, TitleAction::NewSaga, col));
-                        }
-                        #[cfg(target_arch = "wasm32")]
-                        if crate::platform::is_fullscreen_supported() {
-                            if crate::platform::is_orientation_lock_supported() {
-                                util_btns.push((
-                                    i18n.t("app.display.fullscreen_portrait"),
-                                    TitleAction::EnterFullscreen(
-                                        crate::platform::FullscreenOrientation::Portrait,
-                                    ),
-                                    Color::srgba(0.10, 0.14, 0.22, 0.90),
-                                ));
-                                util_btns.push((
-                                    i18n.t("app.display.fullscreen_landscape"),
-                                    TitleAction::EnterFullscreen(
-                                        crate::platform::FullscreenOrientation::Landscape,
-                                    ),
-                                    Color::srgba(0.10, 0.14, 0.22, 0.90),
-                                ));
-                                if is_fullscreen {
+                                    (
+                                        i18n.t("app.title.button.new_saga"),
+                                        Color::srgba(0.24, 0.12, 0.14, 0.92),
+                                    )
+                                };
+                                util_btns.push((lbl, TitleAction::NewSaga, col));
+                            }
+                            #[cfg(target_arch = "wasm32")]
+                            if crate::platform::is_fullscreen_supported() {
+                                if crate::platform::is_orientation_lock_supported() {
                                     util_btns.push((
-                                        i18n.t("app.display.windowed"),
+                                        i18n.t("app.display.fullscreen_portrait"),
+                                        TitleAction::EnterFullscreen(
+                                            crate::platform::FullscreenOrientation::Portrait,
+                                        ),
+                                        Color::srgba(0.10, 0.14, 0.22, 0.90),
+                                    ));
+                                    util_btns.push((
+                                        i18n.t("app.display.fullscreen_landscape"),
+                                        TitleAction::EnterFullscreen(
+                                            crate::platform::FullscreenOrientation::Landscape,
+                                        ),
+                                        Color::srgba(0.10, 0.14, 0.22, 0.90),
+                                    ));
+                                    if is_fullscreen {
+                                        util_btns.push((
+                                            i18n.t("app.display.windowed"),
+                                            TitleAction::ToggleFullscreen,
+                                            COLOR_ACCENT_TEAL,
+                                        ));
+                                    }
+                                } else {
+                                    let fs_lbl = if is_fullscreen {
+                                        i18n.t("app.display.windowed")
+                                    } else {
+                                        i18n.t("app.display.fullscreen")
+                                    };
+                                    util_btns.push((
+                                        fs_lbl,
                                         TitleAction::ToggleFullscreen,
-                                        COLOR_ACCENT_TEAL,
+                                        if is_fullscreen {
+                                            COLOR_ACCENT_TEAL
+                                        } else {
+                                            Color::srgba(0.10, 0.14, 0.22, 0.90)
+                                        },
                                     ));
                                 }
-                            } else {
+                            }
+                            #[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
+                            if crate::platform::is_fullscreen_supported() {
                                 let fs_lbl = if is_fullscreen {
                                     i18n.t("app.display.windowed")
                                 } else {
@@ -466,63 +499,50 @@ fn spawn_title_tree(
                                     },
                                 ));
                             }
-                        }
-                        #[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
-                        if crate::platform::is_fullscreen_supported() {
-                            let fs_lbl = if is_fullscreen {
-                                i18n.t("app.display.windowed")
-                            } else {
-                                i18n.t("app.display.fullscreen")
-                            };
-                            util_btns.push((
-                                fs_lbl,
-                                TitleAction::ToggleFullscreen,
-                                if is_fullscreen {
-                                    COLOR_ACCENT_TEAL
-                                } else {
-                                    Color::srgba(0.10, 0.14, 0.22, 0.90)
-                                },
-                            ));
-                        }
-                        for (label, act, bg_col) in util_btns {
-                            row.spawn((
-                                Button,
-                                act,
-                                Node {
-                                    min_width: Val::Px(if is_mobile {
-                                        112.0
-                                    } else {
-                                        TITLE_UTIL_BTN_MIN_WIDTH_PX
-                                    }),
-                                    min_height: Val::Px(MIN_TOUCH_TARGET_PX),
-                                    padding: if is_phone_landscape {
-                                        UiRect::axes(Val::Px(10.0), Val::Px(6.0))
-                                    } else {
-                                        UiRect::axes(Val::Px(14.0), Val::Px(8.0))
-                                    },
-                                    justify_content: JustifyContent::Center,
-                                    align_items: AlignItems::Center,
-                                    border: UiRect::all(Val::Px(1.5)),
-                                    ..default()
-                                },
-                                BackgroundColor(bg_col),
-                                BorderColor(COLOR_PANEL_BORDER),
-                                BorderRadius::all(Val::Px(10.0)),
-                                button_shadow(),
-                            ))
-                            .with_children(|btn| {
-                                btn.spawn((
-                                    Text::new(label),
-                                    TextFont {
-                                        font_size: if is_mobile { FONT_SMALL } else { FONT_BODY },
+                            for (label, act, bg_col) in util_btns {
+                                row.spawn((
+                                    Button,
+                                    act,
+                                    Node {
+                                        min_width: Val::Px(if is_mobile {
+                                            104.0
+                                        } else {
+                                            TITLE_UTIL_BTN_MIN_WIDTH_PX
+                                        }),
+                                        min_height: Val::Px(MIN_TOUCH_TARGET_PX),
+                                        padding: if is_phone_landscape {
+                                            UiRect::axes(Val::Px(10.0), Val::Px(6.0))
+                                        } else {
+                                            UiRect::axes(Val::Px(14.0), Val::Px(8.0))
+                                        },
+                                        justify_content: JustifyContent::Center,
+                                        align_items: AlignItems::Center,
+                                        border: UiRect::all(Val::Px(1.5)),
                                         ..default()
                                     },
-                                    TextColor(title_util_text_color(bg_col)),
-                                    TextLayout::new_with_justify(JustifyText::Center),
-                                ));
-                            });
-                        }
-                    });
+                                    BackgroundColor(bg_col),
+                                    BorderColor(COLOR_PANEL_BORDER),
+                                    BorderRadius::all(Val::Px(10.0)),
+                                    button_shadow(),
+                                ))
+                                .with_children(|btn| {
+                                    btn.spawn((
+                                        Text::new(label),
+                                        TextFont {
+                                            font_size: if is_mobile {
+                                                FONT_SMALL
+                                            } else {
+                                                FONT_BODY
+                                            },
+                                            ..default()
+                                        },
+                                        TextColor(title_util_text_color(bg_col)),
+                                        TextLayout::new_with_justify(JustifyText::Center),
+                                    ));
+                                });
+                            }
+                        });
+                });
             });
 
             // Save and recovery notices (restored from backup, read-only, unreadable save).
@@ -542,35 +562,17 @@ fn title_util_text_color(bg_col: Color) -> Color {
     }
 }
 
-/// Animates the floating WYRDSTONE emblem, aurora ribbons, and snowfall on the Title screen via GPU transforms.
+/// Animates the floating WYRDSTONE emblem and snowfall on the Title screen via GPU transforms.
 #[allow(clippy::type_complexity)]
 pub fn animate_title_ambience(
     time: Res<Time>,
     ctx: Res<GameContext>,
-    parent_nodes: Query<
-        &ComputedNode,
-        (
-            Without<TitleLogoFloat>,
-            Without<TitleAurora>,
-            Without<TitleSnowflake>,
-        ),
-    >,
+    parent_nodes: Query<&ComputedNode, (Without<TitleLogoFloat>, Without<TitleSnowflake>)>,
     mut logos: Query<
         (&ComputedNode, &mut Transform),
-        (
-            With<TitleLogoFloat>,
-            Without<TitleAurora>,
-            Without<TitleSnowflake>,
-        ),
+        (With<TitleLogoFloat>, Without<TitleSnowflake>),
     >,
-    mut auroras: Query<
-        (&TitleAurora, &Parent, &mut Transform, &mut ImageNode),
-        (Without<TitleLogoFloat>, Without<TitleSnowflake>),
-    >,
-    mut flakes: Query<
-        (&mut TitleSnowflake, &Parent, &mut Transform),
-        (Without<TitleLogoFloat>, Without<TitleAurora>),
-    >,
+    mut flakes: Query<(&mut TitleSnowflake, &Parent, &mut Transform), Without<TitleLogoFloat>>,
 ) {
     if ctx.reduced_motion {
         return;
@@ -582,17 +584,6 @@ pub fn animate_title_ambience(
     for (computed, mut tf) in &mut logos {
         let scale_factor = computed.inverse_scale_factor().max(0.01).recip();
         tf.translation.y += float_px * scale_factor;
-    }
-
-    for (aurora, parent, mut tf, mut img) in &mut auroras {
-        let drift = (elapsed * 0.32 + aurora.phase).sin() * 4.5;
-        let pw = parent_nodes
-            .get(parent.get())
-            .map(|n| n.size().x)
-            .unwrap_or(0.0);
-        tf.translation.x += drift * 0.01 * pw;
-        let shimmer = 0.72 + 0.28 * (elapsed * 0.78 + aurora.phase * 1.4).cos();
-        img.color = img.color.with_alpha(aurora.base_alpha * shimmer);
     }
 
     for (mut flake, parent, mut tf) in &mut flakes {
@@ -659,6 +650,9 @@ pub fn handle_title_buttons(
         mut prev_fullscreen,
         mut prev_hud_mode,
         mut resize_events,
+        mut title_art,
+        mut images,
+        mut prev_tall,
     ): (
         Res<Touches>,
         Res<UiScrollMemory>,
@@ -668,6 +662,9 @@ pub fn handle_title_buttons(
         Local<Option<bool>>,
         Local<Option<HudLayoutMode>>,
         EventReader<WindowResized>,
+        ResMut<TitleArt>,
+        ResMut<Assets<Image>>,
+        Local<Option<bool>>,
     ),
     mut buttons: TitleButtonQuery,
     mut focus_buttons: TitleFocusQuery,
@@ -696,6 +693,12 @@ pub fn handle_title_buttons(
         }
         _ => false,
     };
+
+    let tall_now = is_tall(windows.get_single().ok());
+    let tall_changed = prev_tall
+        .replace(tall_now)
+        .is_some_and(|prev| prev != tall_now);
+    let painting = title_art.painting(&mut images, tall_now);
 
     let fs_now = {
         #[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
@@ -729,7 +732,7 @@ pub fn handle_title_buttons(
         }
     }
 
-    if fs_changed || mode_changed {
+    if fs_changed || mode_changed || tall_changed {
         for entity in &roots {
             commands.entity(entity).try_despawn_recursive();
         }
@@ -742,6 +745,7 @@ pub fn handle_title_buttons(
             *safe_area,
             fs_now,
             hud_mode_now,
+            painting.clone(),
         );
         return;
     }
@@ -761,6 +765,7 @@ pub fn handle_title_buttons(
             *safe_area,
             fs_now,
             hud_mode_now,
+            painting.clone(),
         );
         return;
     }
@@ -828,6 +833,7 @@ pub fn handle_title_buttons(
             *safe_area,
             fs_now,
             hud_mode_now,
+            painting.clone(),
         );
         return;
     }
@@ -872,6 +878,7 @@ pub fn handle_title_buttons(
                             *safe_area,
                             fs_now,
                             hud_mode_now,
+                            painting.clone(),
                         );
                     }
                 } else {
@@ -889,6 +896,7 @@ pub fn handle_title_buttons(
                         *safe_area,
                         fs_now,
                         hud_mode_now,
+                        painting.clone(),
                     );
                 }
                 return;
@@ -909,6 +917,7 @@ pub fn handle_title_buttons(
                     *safe_area,
                     fs_now,
                     hud_mode_now,
+                    painting.clone(),
                 );
                 return;
             }
@@ -938,6 +947,7 @@ pub fn handle_title_buttons(
                         *safe_area,
                         next_fs,
                         hud_mode_now,
+                        painting.clone(),
                     );
                 }
                 #[cfg(not(target_arch = "wasm32"))]
@@ -963,6 +973,7 @@ pub fn handle_title_buttons(
                         *safe_area,
                         next_fs,
                         hud_mode_now,
+                        painting.clone(),
                     );
                 }
                 return;
@@ -985,6 +996,7 @@ pub fn handle_title_buttons(
                     *safe_area,
                     next_fs,
                     hud_mode_now,
+                    painting.clone(),
                 );
                 return;
             }
