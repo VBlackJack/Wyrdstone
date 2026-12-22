@@ -383,7 +383,6 @@ pub fn setup_city_ui(
     let is_portrait = hud_mode.is_portrait();
     let today = today_day_index();
     ctx.roll_daily_bounties(today);
-    announce_bounty_payout(&mut ctx);
     ctx.city
         .weekly_challenge
         .ensure_for_week(wyrdstone_core::weekly_challenge_week_index(today));
@@ -3232,7 +3231,11 @@ pub fn handle_city_buttons(
     }
 
     // Checked first so that an idle frame does not mark the context as changed.
-    if !ctx.pending_bounty_payout.is_zero() && announce_bounty_payout(&mut ctx) {
+    if !ctx.pending_bounty_payout.is_zero()
+        && ctx.active_modal == ActiveModal::None
+        && ctx.celebration_message.is_none()
+        && announce_bounty_payout(&mut ctx)
+    {
         rebuild = true;
     }
 
@@ -4677,16 +4680,16 @@ enum FocusQuestResult {
 
 /// Tells the player about bounties paid automatically at the last day change.
 fn announce_bounty_payout(ctx: &mut GameContext) -> bool {
-    if ctx.pending_bounty_payout.is_zero() {
+    if ctx.pending_bounty_payout.is_zero() || ctx.active_modal != ActiveModal::None {
         return false;
     }
     let paid = std::mem::take(&mut ctx.pending_bounty_payout);
     let summary = modals::format_reward_summary(&ctx.data.i18n, paid, 0);
-    ctx.celebration_message = Some(
-        ctx.data
-            .i18n
-            .t_fmt("city.bounties.auto_paid_toast", &[("reward", summary)]),
-    );
+    let xp = std::mem::take(&mut ctx.pending_bounty_xp).to_string();
+    ctx.celebration_message = Some(ctx.data.i18n.t_fmt(
+        "city.bounties.auto_paid_toast",
+        &[("reward", summary), ("xp", xp)],
+    ));
     ctx.celebration_timer_secs = CELEBRATION_DURATION_SECS;
     true
 }

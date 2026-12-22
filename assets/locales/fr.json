@@ -640,7 +640,7 @@
   "city.panel.bounties.button": "Contrats",
   "city.panel.bounties.title": "Contrats du Jour & Sentier du Skalde",
   "city.drawer.clan.bounties_desc": "3 contrats quotidiens et piste gratuite de 10 paliers (Palier {tier}/{max}).",
-  "city.bounties.auto_paid_toast": "Primes de la veille versées : {reward}",
+  "city.bounties.auto_paid_toast": "Primes versées depuis votre dernière visite : {reward} et {xp} XP Skalde",
   "match3.weekly.progress": "Score {score} / {target} - Médaille : {medal}",
   "match3.weekly.progress_compact": "{score}/{target} - {medal}",
   "city.vault.title": "Bon retour, Jarl !",

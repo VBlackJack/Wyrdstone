@@ -186,6 +186,8 @@ pub struct GameContext {
     /// True once the primary file is known to be good this session (loaded or written by us),
     /// which is the only time its content may be rotated into the `.bak` copy.
     save_file_verified: bool,
+    /// Skald XP that came with `pending_bounty_payout`.
+    pub pending_bounty_xp: u32,
     /// True once the unreadable primary was copied aside this session, so no further
     /// `.corrupt-<unix_secs>` copy is made while resolving the read-only state.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -428,6 +430,7 @@ impl GameContext {
     /// Credits the offline vault for the time the game did not run since it was last seen
     /// (closed, suspended or asleep), saving at once so a period is never paid twice.
     pub fn observe_wall_clock(&mut self, now: u64) {
+            pending_bounty_xp: 0,
         let seen = self.wall_clock_seen_unix_secs;
         // Moved first: the save below looks at the clock again.
         self.wall_clock_seen_unix_secs = seen.max(now);
@@ -457,7 +460,10 @@ impl GameContext {
     /// Rolls the bounty board over, paying what was completed and left unclaimed.
     pub fn roll_daily_bounties(&mut self, today: u64) {
         let paid = self.city.ensure_daily_bounties(today);
-        self.pending_bounty_payout.add(&paid);
+        if !paid.is_zero() {
+            self.pending_bounty_payout.add(&paid);
+            self.pending_bounty_xp = self.pending_bounty_xp.saturating_add(claimable_xp);
+        }
     }
 
     /// Leaves a Trial's fixed seed behind.
@@ -482,6 +488,14 @@ impl GameContext {
             return;
         };
         if !session.bank_weekly_run() {
+        let claimable_xp: u32 = self
+            .city
+            .daily_bounties
+            .bounties
+            .iter()
+            .filter(|b| b.is_claimable())
+            .map(|b| b.skald_xp)
+            .sum();
             return;
         }
         let level_id = session.level.id.clone();
@@ -1034,6 +1048,7 @@ impl GameContext {
         self.defeated_expedition = None;
         self.restore_entropy_rng();
         self.last_stand_pre_defeat_streak = 0;
+        self.pending_bounty_xp = 0;
         self.last_unlocked_modes.clear();
         self.last_mastery_rank_up = None;
         self.shortage_guidance = None;
@@ -1112,6 +1127,7 @@ impl GameContext {
         let city_bonuses = self.city.compute_bonuses(&self.data.balance);
         let mut session = LevelSession::start_full(
             level_def,
+        self.pending_bounty_xp = 0;
             amulet,
             city_bonuses,
             self.city.selected_patron,
@@ -1932,6 +1948,7 @@ mod defect_tests {
         };
         ctx.active_gauntlet
             .as_mut()
+            pending_bounty_xp: 0,
             .expect("run")
             .advance_after_stage(12, 0, 0, 100, rewards);
     }
@@ -2354,3 +2371,4 @@ mod energy_regen_tests {
         assert_eq!(anchor, now);
     }
 }
+            pending_bounty_xp: 0,
