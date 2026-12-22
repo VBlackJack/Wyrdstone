@@ -1011,9 +1011,9 @@ fn spawn_screen(
                 spawn_locked_notice(root, ctx, &layout, screen);
             }
             if let Some(story) = pending_story(ctx, realm) {
-                spawn_story(root, ctx, deps, realm, story, win);
+                spawn_story(root, ctx, deps, realm, story, screen);
             } else if let Some(chest_id) = &screen.opened_chest {
-                spawn_chest_reward(root, ctx, deps, realm, chest_id);
+                spawn_chest_reward(root, ctx, deps, realm, chest_id, safe);
             } else if let Some(stage_id) = &ctx.voyage_card {
                 spawn_card(root, ctx, deps, realm, stage_id, screen);
             }
@@ -1094,11 +1094,7 @@ fn spawn_header(
 
     // Realm name between the two arrows, under the top row on narrow screens.
     let row_top = safe.top + if portrait { 60.0 } else { 4.0 };
-    let row_w = if portrait {
-        win.x - 16.0
-    } else {
-        (win.x - 2.0 * 170.0).min(720.0)
-    };
+    let row_w = title_row_width(win);
     root.spawn((
         Node {
             position_type: PositionType::Absolute,
@@ -1585,13 +1581,56 @@ fn chest_size(preferred: f32, track_w: f32, thresholds: impl Iterator<Item = u32
     })
 }
 
-/// Dimmed full-screen layer above the path, closing with `action`.
-fn overlay(root: &mut ChildBuilder, action: VoyageAction, build: impl FnOnce(&mut ChildBuilder)) {
+/// The window without its system insets.
+fn safe_size(win: Vec2, safe: SafeAreaInsets) -> Vec2 {
+    (win - Vec2::new(safe.left + safe.right, safe.top + safe.bottom)).max(Vec2::ONE)
+}
+
+/// Width of the stage card.
+fn card_width(win: Vec2, safe: SafeAreaInsets) -> f32 {
+    let room = safe_size(win, safe).x;
+    if HudLayoutMode::from_viewport(win.x, win.y).is_portrait() {
+        (room - 20.0).min(440.0)
+    } else {
+        (room - 32.0).min(760.0)
+    }
+}
+
+/// Width of the story panel.
+fn story_width(win: Vec2, safe: SafeAreaInsets) -> f32 {
+    (safe_size(win, safe).x - 24.0).min(620.0)
+}
+
+/// Width of the row that holds the realm name between its arrows.
+fn title_row_width(win: Vec2) -> f32 {
+    if HudLayoutMode::from_viewport(win.x, win.y).is_portrait() {
+        win.x - 16.0
+    } else {
+        (win.x - 2.0 * 170.0).min(720.0)
+    }
+}
+
+/// Dimmed full-screen layer above the path, closing with `action`. Its content is centred
+/// clear of the system insets.
+fn overlay(
+    root: &mut ChildBuilder,
+    safe: SafeAreaInsets,
+    action: VoyageAction,
+    build: impl FnOnce(&mut ChildBuilder),
+) {
     root.spawn((
         Button,
         NoButtonScale,
         action,
-        full_screen(),
+        Node {
+            padding: UiRect {
+                left: Val::Px(safe.left),
+                right: Val::Px(safe.right),
+                top: Val::Px(safe.top),
+                bottom: Val::Px(safe.bottom),
+            },
+            ..full_screen()
+        },
         BackgroundColor(SCRIM),
         ZIndex(MODAL_Z),
     ))
@@ -1679,15 +1718,16 @@ fn spawn_story(
     deps: &VoyageDeps,
     realm: &VoyageRealmDef,
     story: Story,
-    win: Vec2,
+    screen: &VoyageScreen,
 ) {
+    let win = screen.window;
     let i18n = &ctx.data.i18n;
     let narrow = win.x < 600.0;
     let short = win.y < 560.0;
     let portrait_px = if short || narrow { 96.0 } else { 150.0 };
-    let width = (win.x - 24.0).min(620.0);
+    let width = story_width(win, screen.safe);
     let outro = story == Story::Outro;
-    overlay(root, VoyageAction::DismissStory, |layer| {
+    overlay(root, screen.safe, VoyageAction::DismissStory, |layer| {
         if outro && !ctx.reduced_motion {
             for i in 0..SPARK_COUNT {
                 let size = 8.0 + (i % 4) as f32 * 5.0;
@@ -1833,6 +1873,7 @@ fn spawn_chest_reward(
     deps: &VoyageDeps,
     realm: &VoyageRealmDef,
     chest_id: &str,
+    safe: SafeAreaInsets,
 ) {
     let i18n = &ctx.data.i18n;
     let Some(chest) = realm
@@ -1851,7 +1892,7 @@ fn spawn_chest_reward(
         + tools.thor_bolt
         + tools.bifrost_prism
         + tools.drakkar_charge;
-    overlay(root, VoyageAction::DismissChest, |layer| {
+    overlay(root, safe, VoyageAction::DismissChest, |layer| {
         layer
             .spawn((
                 sliced_panel_image(&deps.vfx),
@@ -2052,17 +2093,14 @@ fn spawn_card(
     let mode = HudLayoutMode::from_viewport(win.x, win.y);
     let portrait = mode.is_portrait();
     let phone = mode.is_phone_landscape();
-    let width = if portrait {
-        (win.x - 20.0).min(440.0)
-    } else {
-        (win.x - 32.0).min(760.0)
-    };
+    let width = card_width(win, screen.safe);
+    let room_h = safe_size(win, screen.safe).y;
     let pad = if phone { 12.0 } else { 18.0 };
     let gap = if phone { 5.0 } else { 10.0 };
     let board_px = if portrait {
         (win.y * 0.30).min(width - 2.0 * pad - 40.0)
     } else if phone {
-        (win.y - 90.0).min(250.0)
+        (room_h - 90.0).min(250.0)
     } else {
         330.0
     };
@@ -2088,7 +2126,7 @@ fn spawn_card(
         .as_deref()
         .and_then(|id| ctx.data.boss_by_id(id));
 
-    overlay(root, VoyageAction::CloseCard, |layer| {
+    overlay(root, screen.safe, VoyageAction::CloseCard, |layer| {
         layer
             .spawn((
                 // Taps on the card itself must not close it.
@@ -2097,7 +2135,7 @@ fn spawn_card(
                 sliced_panel_image(&deps.vfx),
                 Node {
                     width: Val::Px(width),
-                    max_height: Val::Px(win.y - 12.0),
+                    max_height: Val::Px(room_h - 12.0),
                     flex_direction: FlexDirection::Column,
                     row_gap: Val::Px(gap),
                     padding: UiRect::all(Val::Px(pad)),
@@ -2357,6 +2395,46 @@ mod tests {
                         a.distance(*b)
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn everything_on_screen_clears_the_android_landscape_insets() {
+        for (w, h) in [
+            (640.0_f32, 360.0_f32),
+            (667.0, 375.0),
+            (780.0, 360.0),
+            (844.0, 390.0),
+        ] {
+            let win = Vec2::new(w, h);
+            let safe = SafeAreaInsets::for_android_viewport(w, h);
+            let layout = compute_layout(win, safe);
+            let half = layout.node_px * 0.5;
+            for (i, c) in layout.centers.iter().enumerate() {
+                assert!(
+                    c.x - half >= safe.left && c.x + half <= w - safe.right,
+                    "{w}x{h}: medallion {i} in a side inset"
+                );
+                assert!(
+                    c.y - half >= safe.top && c.y + half <= h - safe.bottom,
+                    "{w}x{h}: medallion {i} in the top or bottom inset"
+                );
+            }
+            // Arrows, chest bar, stage card and story are all centred on the window.
+            let widths = [
+                title_row_width(win),
+                chest_panel_width(&VoyageScreen {
+                    window: win,
+                    safe,
+                    ..default()
+                }),
+                card_width(win, safe),
+                story_width(win, safe),
+            ];
+            for width in widths {
+                let left = (w - width) * 0.5;
+                assert!(left >= safe.left.max(safe.right), "{w}x{h}: {width} wide");
             }
         }
     }
