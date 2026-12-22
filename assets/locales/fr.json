@@ -60,7 +60,7 @@
   "city.panel.shop.craft": "Forger +1",
   "city.settings.display_fullscreen": "Affichage : Plein écran (F11)",
   "city.settings.display_windowed": "Affichage : Fenêtre (F11)",
-  "city.drawer.menu.shortcuts": "Raccourcis : 1-6 Bâtiments | Tab Suivant | Entrée Raid | Q Quêtes | E Expéd. | G Raids | C Reliques | F1 Aide | Échap Fermer",
+  "city.drawer.menu.shortcuts": "Raccourcis : 1-6 Bâtiments | Tab Suivant | Entrée Jouer | C Récolter | Q Quête | E Modes | G Clan | F1 Guide | Échap Fermer",
   "city.panel.help.title": "Guide de Wyrdstone",
   "city.panel.help.boosters_title": "Boosters & Super-Combos",
   "city.panel.help.boosters_body": "Alignez 4 : Éclair de ligne. Forme en L ou T : Bombe 3x3. Alignez 5 : Éclat du Bifrost. Échangez un Éclat du Bifrost avec un Éclair ou une Bombe pour transformer toute la couleur en boosters !",
