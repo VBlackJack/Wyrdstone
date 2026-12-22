@@ -181,6 +181,13 @@ pub fn run_app() {
             platform::handle_haptic_events,
         ),
     )
+    // The close request is read before the frame that despawns the window.
+    .add_systems(
+        Update,
+        match3_scene::settle_on_exit
+            .after(match3_scene::tick_board_animation)
+            .before(bevy::window::close_when_requested),
+    )
     // Title screen
     .add_systems(
         OnEnter(AppState::Title),
@@ -429,6 +436,7 @@ mod system_param_tests {
         assert_system_valid(match3_scene::sync_match3_visuals);
         assert_system_valid(match3_scene::update_fury_tip);
         assert_system_valid(match3_scene::animate_particles);
+        assert_system_valid(match3_scene::settle_on_exit);
         assert_system_valid(match3_scene::animate_board_toast);
         assert_system_valid(match3_scene::cleanup_match3_scene);
 

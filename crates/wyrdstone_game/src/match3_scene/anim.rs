@@ -39,7 +39,7 @@ use crate::theme::*;
 use crate::vfx_art::VfxTextures;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
-use bevy::window::{PrimaryWindow, WindowResized};
+use bevy::window::{AppLifecycle, PrimaryWindow, WindowCloseRequested, WindowResized};
 use std::collections::{HashMap, HashSet};
 use wyrdstone_core::{
     weekly_medal_name_key, ActiveTool, Booster, CellPos, DailyBountyKind, LevelOutcome, PatronGod,
@@ -2424,6 +2424,55 @@ fn enter_defeat_beat(
     };
 }
 
+/// When the window closes or the app is suspended, records a board still in its celebration, as
+/// a tap skipping it would, and saves. A close saves even with no celebration running, so that a
+/// Weekly or Gauntlet run is settled with its latest score. A read-only session writes nothing.
+///
+/// Bevy runs one more frame for both: the window is despawned the frame after its close request,
+/// and `bevy_winit` forces an update when it suspends.
+pub fn settle_on_exit(
+    mut commands: Commands,
+    mut ctx: ResMut<GameContext>,
+    sound_bank: Res<SoundBank>,
+    input_state: Option<ResMut<Match3InputState>>,
+    mut next_state: ResMut<NextState<AppState>>,
+    mut close_requests: EventReader<WindowCloseRequested>,
+    mut lifecycle: EventReader<AppLifecycle>,
+) {
+    let closing = close_requests.read().count() > 0;
+    let suspending = lifecycle
+        .read()
+        .filter(|e| matches!(e, AppLifecycle::WillSuspend | AppLifecycle::Suspended))
+        .count()
+        > 0;
+    if !(closing || suspending) || ctx.save_read_only {
+        return;
+    }
+    if let Some(mut input_state) = input_state {
+        let won = matches!(input_state.phase, BoardAnimPhase::VictoryCelebration { .. });
+        if won || matches!(input_state.phase, BoardAnimPhase::DefeatBeat { .. }) {
+            if won {
+                flush_remaining_bonus_boosters(ctx.as_mut());
+            }
+            // Recording saves. The phase is left, so a second event records nothing.
+            if !finalize_level_transition(
+                &mut commands,
+                &mut ctx,
+                &sound_bank,
+                &mut input_state,
+                &mut next_state,
+            ) {
+                input_state.phase = BoardAnimPhase::Idle;
+            }
+            return;
+        }
+    }
+    // A suspend with no celebration is saved by the lifecycle handler.
+    if closing {
+        ctx.persist();
+    }
+}
+
 /// Returns true when the Match-3 scene transitions in-place to a new stage (e.g. Ragnarok Gauntlet).
 pub(super) fn finalize_level_transition(
     commands: &mut Commands,
@@ -3183,5 +3232,210 @@ mod voyage_finish_tests {
         assert!(ctx.city.defeated_bosses.is_empty());
         assert_eq!(ctx.city.stats.bosses_defeated, 0);
         assert!(ctx.last_voyage.is_some_and(|v| v.first_clear));
+    }
+}
+
+#[cfg(test)]
+mod exit_tests {
+    use super::*;
+    use bevy::ecs::system::RunSystemOnce;
+    use std::path::PathBuf;
+    use wyrdstone_core::{CityState, SaveData};
+
+    struct SaveDir(PathBuf);
+
+    impl SaveDir {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("wyrdstone_exit_test_{tag}_{}", std::process::id()));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+
+        fn file(&self) -> PathBuf {
+            self.0.join("save.json")
+        }
+
+        fn saved_city(&self) -> CityState {
+            let json = std::fs::read_to_string(self.file()).expect("saved");
+            SaveData::from_json(&json).expect("readable").city
+        }
+    }
+
+    impl Drop for SaveDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn context(dir: &SaveDir) -> GameContext {
+        let mut ctx = GameContext::for_tests();
+        ctx.save_path = Some(dir.file());
+        let hub = ctx.data.buildings[0].id.clone();
+        ctx.city.building_tiers.insert(hub, 1);
+        ctx.city.energy = 9;
+        ctx
+    }
+
+    /// An app holding `ctx` on a board in the given phase.
+    fn board_app(mut ctx: GameContext, outcome: LevelOutcome, phase: BoardAnimPhase) -> App {
+        if let Some(session) = ctx.active_session.as_mut() {
+            session.outcome = outcome;
+        }
+        let mut app = App::new();
+        app.init_resource::<Assets<AudioSource>>()
+            .insert_resource(ctx)
+            .insert_resource(Match3InputState { phase, ..default() })
+            .insert_resource(NextState::<AppState>::default())
+            .add_event::<WindowCloseRequested>()
+            .add_event::<AppLifecycle>()
+            .add_systems(Update, settle_on_exit);
+        app.world_mut()
+            .run_system_once(crate::audio::init_sound_bank)
+            .expect("sounds build");
+        app
+    }
+
+    fn celebrating() -> BoardAnimPhase {
+        BoardAnimPhase::VictoryCelebration {
+            elapsed: 0.0,
+            duration: 2.0,
+            next_burst_at: 0.3,
+            burst_index: 0,
+        }
+    }
+
+    fn close(app: &mut App) {
+        app.world_mut().send_event(WindowCloseRequested {
+            window: Entity::PLACEHOLDER,
+        });
+        app.update();
+    }
+
+    fn suspend(app: &mut App) {
+        app.world_mut().send_event(AppLifecycle::Suspended);
+        app.update();
+    }
+
+    /// Closes, suspends and closes again, checking that only the first one records the board.
+    fn settle_three_times(app: &mut App, dir: &SaveDir) -> CityState {
+        close(app);
+        let first = dir.saved_city();
+        suspend(app);
+        close(app);
+        assert_same_pay(&dir.saved_city(), &first);
+        first
+    }
+
+    fn assert_same_pay(city: &CityState, first: &CityState) {
+        assert_eq!(city.resources, first.resources);
+        assert_eq!(city.glory, first.glory);
+        assert_eq!(city.stats.total_victories, first.stats.total_victories);
+        assert_eq!(city.energy, first.energy);
+    }
+
+    #[test]
+    fn a_won_village_board_is_recorded_once_when_the_window_closes() {
+        let dir = SaveDir::new("village");
+        let mut ctx = context(&dir);
+        let level_id = ctx.data.levels[0].id.clone();
+        ctx.start_level(&level_id).expect("starts");
+        let (resources, energy) = (ctx.city.resources, ctx.city.energy);
+        let mut app = board_app(ctx, LevelOutcome::Victory, celebrating());
+
+        let saved = settle_three_times(&mut app, &dir);
+
+        assert!(saved.completed_levels.contains(&level_id));
+        assert!(saved.level_best_stars[&level_id] > 0);
+        assert!(saved.resources.gold > resources.gold);
+        assert_eq!(saved.stats.total_victories, 1);
+        assert_eq!(saved.energy, energy, "Endurance is not spent again");
+        assert_same_pay(&app.world().resource::<GameContext>().city, &saved);
+    }
+
+    #[test]
+    fn a_won_raid_is_recorded_once_when_the_app_is_suspended() {
+        let dir = SaveDir::new("raid");
+        let mut ctx = context(&dir);
+        let boss = ctx.data.bosses[0].clone();
+        ctx.city.glory = boss.required_glory;
+        ctx.start_boss_raid(&boss.id).expect("raid starts");
+        let mut app = board_app(ctx, LevelOutcome::Victory, celebrating());
+
+        suspend(&mut app);
+        let first = dir.saved_city();
+        let again = settle_three_times(&mut app, &dir);
+
+        assert!(first.defeated_bosses.contains(&boss.id));
+        assert_eq!(again.stats.total_victories, first.stats.total_victories);
+        assert_eq!(again.resources, first.resources);
+    }
+
+    #[test]
+    fn a_won_voyage_stage_is_recorded_once() {
+        let dir = SaveDir::new("voyage");
+        let mut ctx = context(&dir);
+        let stage_id = ctx.data.voyage[0].stages[0].id.clone();
+        ctx.start_voyage_stage(&stage_id).expect("stage starts");
+        let mut app = board_app(ctx, LevelOutcome::Victory, celebrating());
+
+        let saved = settle_three_times(&mut app, &dir);
+
+        assert!(saved.completed_levels.contains(&stage_id));
+        assert!(saved.level_best_stars[&stage_id] > 0);
+        assert_eq!(saved.stats.total_victories, 1);
+    }
+
+    #[test]
+    fn a_won_gauntlet_stage_is_paid_once_and_the_run_moves_on() {
+        let dir = SaveDir::new("gauntlet");
+        let mut ctx = context(&dir);
+        ctx.city.glory = wyrdstone_core::GAUNTLET_UNLOCK_GLORY;
+        ctx.start_gauntlet().expect("gauntlet starts");
+        let glory = ctx.city.glory;
+        let mut app = board_app(ctx, LevelOutcome::Victory, celebrating());
+
+        let saved = settle_three_times(&mut app, &dir);
+
+        assert_eq!(
+            saved.glory,
+            glory + wyrdstone_core::GAUNTLET_STAGE_PARTIAL_GLORY
+        );
+        assert_eq!(saved.stats.best_gauntlet_stage, 1);
+        let ctx = app.world().resource::<GameContext>();
+        assert_eq!(ctx.active_gauntlet.as_ref().map(|r| r.stage_index), Some(1));
+    }
+
+    #[test]
+    fn closing_without_a_celebration_saves_and_suspending_leaves_it_to_the_lifecycle() {
+        let dir = SaveDir::new("idle");
+        let ctx = context(&dir);
+        let mut app = board_app(ctx, LevelOutcome::InProgress, BoardAnimPhase::Idle);
+        suspend(&mut app);
+        assert!(!dir.file().exists());
+        close(&mut app);
+        assert!(dir.file().exists());
+    }
+
+    #[test]
+    fn closing_a_read_only_session_writes_nothing() {
+        let dir = SaveDir::new("read_only");
+        std::fs::write(dir.file(), "a newer save").expect("seed");
+        let mut ctx = context(&dir);
+        let level_id = ctx.data.levels[0].id.clone();
+        ctx.start_level(&level_id).expect("starts");
+        std::fs::write(dir.file(), "a newer save").expect("seed");
+        ctx.save_read_only = true;
+        let mut app = board_app(ctx, LevelOutcome::Victory, celebrating());
+
+        close(&mut app);
+        suspend(&mut app);
+
+        assert_eq!(
+            std::fs::read_to_string(dir.file()).expect("kept"),
+            "a newer save"
+        );
+        let ctx = app.world().resource::<GameContext>();
+        assert!(!ctx.city.completed_levels.contains(&level_id));
     }
 }

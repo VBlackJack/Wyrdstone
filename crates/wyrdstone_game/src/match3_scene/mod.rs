@@ -22,7 +22,10 @@ mod hud;
 
 pub use fury_tip::update_fury_tip;
 
-pub use anim::{animate_board_toast, animate_particles, secure_weekly_medal, tick_board_animation};
+pub use anim::{
+    animate_board_toast, animate_particles, secure_weekly_medal, settle_on_exit,
+    tick_board_animation,
+};
 
 use crate::audio::{
     cycle_bgm_volume, cycle_sfx_volume, play_sfx, toggle_mute, BgmTrack, SfxKind, SoundBank,
