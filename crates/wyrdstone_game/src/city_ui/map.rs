@@ -387,7 +387,8 @@ impl PinNodes<'_, '_> {
             }
         }
         for (plate, mut node) in &mut self.plates {
-            node.max_width = Val::Px(compute_pin_layout(&plate.pin, map_w, map_h).box_w);
+            let box_w = compute_pin_layout(&plate.pin, map_w, map_h).box_w;
+            node.max_width = Val::Px(plate.pin.plate_max_px(box_w, map_h < COMPACT_MAP_HEIGHT_PX));
             node.left = Val::Px(plate.pin.plate_shift_px(map_w, map_h));
         }
         for (bubble, mut node) in &mut self.bubbles {
@@ -1141,11 +1142,22 @@ fn spawn_wonder_pin(map: &mut ChildBuilder, view: &MapView) -> PinOverlay<'stati
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::city_ui::goal_card::{
+        CARD_BORDER_PX, CARD_GAP_PX, CHIP_PAD_X_PX, DESKTOP_PADDING_PX, FACE_MIN_CARD_WIDTH_PX,
+        PHONE_PADDING_PX, PORTRAIT_PADDING_PX, PORTRAIT_SIZE_PX, TITLE_GAP_PX,
+    };
     use crate::city_ui::{
-        compute_fjord_canvas_size, compute_portrait_map_top_px, landscape_quest_card_span,
-        PORTRAIT_TOP_BAR_ESTIMATE_PX,
+        compute_fjord_canvas_size, compute_portrait_map_top_px, desktop_dock_max_px,
+        landscape_quest_card_spot, DESKTOP_DOCK_BOTTOM_PX, DESKTOP_DOCK_EDGE_PX,
+        DESKTOP_DOCK_HEIGHT_PX, PORTRAIT_TOP_BAR_ESTIMATE_PX,
+    };
+    use crate::city_ui::{phone_map_shift_px, quest_card_fits_bay};
+    use crate::city_ui::{
+        DOCK_BORDER_PX, DOCK_ROW_GAP_PX, PHONE_DOCK_EDGE_PX, PHONE_DOCK_PAD_PX,
+        PHONE_DOCK_WIDTH_PX, QUEST_CARD_READABLE_WIDTH_PX,
     };
     use crate::fjord_art::init_fjord_textures;
+    use crate::platform::HudLayoutMode;
     use crate::platform::SafeAreaInsets;
     use bevy::ecs::system::RunSystemOnce;
     use wyrdstone_core::EndlessDecreeKind;
@@ -1173,8 +1185,9 @@ mod tests {
     const OPAQUE: u8 = 96;
     const SAMPLE_STEP_PX: f32 = 2.0;
     const PHONE_TOP_BAR_PX: f32 = 46.0;
+    const FIT_EPSILON_PX: f32 = 0.01;
 
-    #[derive(Clone, Copy)]
+    #[derive(Debug, Clone, Copy)]
     struct Rect4 {
         x: f32,
         y: f32,
@@ -1259,8 +1272,12 @@ mod tests {
             compact,
         );
         let chars = if use_short { short } else { full }.chars().count();
-        let plate_w = (chars as f32 * font * GLYPH_ADVANCE_EM + plate_chrome_px(pips, compact))
-            .min(anchor.plate_max_px(layout.box_w, compact));
+        let plate_w = chars as f32 * font * GLYPH_ADVANCE_EM + plate_chrome_px(pips, compact);
+        let plate_max = anchor.plate_max_px(layout.box_w, compact);
+        assert!(
+            plate_w <= plate_max + FIT_EPSILON_PX,
+            "{name} at map {map:?}: its name needs {plate_w} px of {plate_max}"
+        );
         let center = layout.left + layout.box_w * 0.5;
         let base = layout.top + layout.sprite_h;
         Placed {
@@ -1656,16 +1673,11 @@ mod tests {
         }
     }
 
-    /// The card's chrome, as `goal_card` lays it out: padding and border around the content.
-    const CARD_PAD: (f32, f32) = (10.0, 7.0);
-    const PHONE_CARD_PAD: (f32, f32) = (6.0, 3.0);
-    const PORTRAIT_CARD_PAD: (f32, f32) = (8.0, 4.0);
-    const CARD_BORDER_PX: f32 = 1.5;
-    const CARD_GAP_PX: f32 = 8.0;
+    /// Button chrome around its label: padding and border.
     const BUTTON_PAD_PX: f32 = 24.0;
     /// Bar and counter under the text, with their margin.
     const CARD_PROGRESS_PX: f32 = 2.0 + FONT_SMALL * 1.2;
-    const CHIP_PAD_PX: f32 = 14.0;
+    const CHIP_PAD_PX: f32 = 2.0 * (CHIP_PAD_X_PX + 1.0);
 
     fn text_px(text: &str) -> f32 {
         text.chars().count() as f32 * FONT_SMALL * GLYPH_ADVANCE_EM
@@ -1674,13 +1686,13 @@ mod tests {
     /// Height of the tallest card the data can produce, in either language.
     fn tallest_card_px(width: f32, mode: CardMode) -> f32 {
         let (pad_x, pad_y) = match mode {
-            CardMode::Desktop => CARD_PAD,
-            CardMode::Phone => PHONE_CARD_PAD,
-            CardMode::Portrait => PORTRAIT_CARD_PAD,
+            CardMode::Desktop => DESKTOP_PADDING_PX,
+            CardMode::Phone => PHONE_PADDING_PX,
+            CardMode::Portrait => PORTRAIT_PADDING_PX,
         };
         let portrait = match mode {
-            CardMode::Desktop => 38.0 + CARD_GAP_PX,
-            CardMode::Phone | CardMode::Portrait => 0.0,
+            CardMode::Desktop if width >= FACE_MIN_CARD_WIDTH_PX => PORTRAIT_SIZE_PX + CARD_GAP_PX,
+            _ => 0.0,
         };
         let line = FONT_SMALL * PLATE_LINE;
         let lines = |text: &str, room: f32| (text_px(text) / room).ceil().max(1.0) * line;
@@ -1742,11 +1754,17 @@ mod tests {
                 plain.push(i18n.t_fmt("city.goal.boss", &[("boss", name)]));
             }
             let title_room = match mode {
-                CardMode::Desktop => room - chip - 6.0,
-                _ => room,
+                CardMode::Portrait => room,
+                CardMode::Phone => room,
+                _ => room - chip - TITLE_GAP_PX,
+            };
+            let tag_line = match mode {
+                CardMode::Phone => FONT_SMALL * PLATE_LINE + 2.0 + 1.0,
+                _ => 0.0,
             };
             for title in &plain {
-                tallest = tallest.max(lines(title, title_room) + 1.0 + CARD_PROGRESS_PX);
+                let head = lines(title, title_room) + 1.0 + tag_line;
+                tallest = tallest.max(head + CARD_PROGRESS_PX);
             }
         }
         tallest + 2.0 * (pad_y + CARD_BORDER_PX)
@@ -1761,12 +1779,27 @@ mod tests {
 
     const PHONE_MAX_HEIGHT_PX: f32 = 500.0;
     /// The phone action column at its fullest: width, height and margin to the edges.
-    const PHONE_ACTION_COLUMN_W_PX: f32 = 70.0;
-    const PHONE_ACTION_COLUMN_H_PX: f32 = 266.0;
     const DOCK_BUTTONS: usize = 5;
-    const DOCK_GAP_PX: f32 = 4.0;
-    const DOCK_CHROME_PX: f32 = 6.0;
-    const PHONE_ACTION_COLUMN_MARGIN_PX: f32 = 4.0;
+    const PHONE_ACTION_COLUMN_H_PX: f32 = DOCK_BUTTONS as f32 * MIN_TOUCH_TARGET_PX
+        + (DOCK_BUTTONS - 1) as f32 * DOCK_ROW_GAP_PX
+        + 2.0 * (PHONE_DOCK_PAD_PX + DOCK_BORDER_PX);
+    const CARD_DOCK_CLEAR_PX: f32 = 4.0;
+
+    /// Every 32 px of width of the landscape desktop windows, at the common heights.
+    fn desktop_sweep() -> Vec<(f32, f32)> {
+        let mut sizes = Vec::new();
+        for win_h in [600.0_f32, 720.0, 768.0, 860.0, 1080.0] {
+            for step in 0..=36 {
+                let win_w = 760.0 + 32.0 * step as f32;
+                let mode = HudLayoutMode::from_viewport(win_w, win_h);
+                if !mode.is_mobile() && win_w <= 1920.0 {
+                    sizes.push((win_w, win_h));
+                }
+            }
+            sizes.push((1920.0, win_h));
+        }
+        sizes
+    }
 
     #[test]
     fn quest_card_covers_no_pin() {
@@ -1777,7 +1810,13 @@ mod tests {
             .iter()
             .filter(|size| !size.2)
             .map(|size| (size.0, size.1))
-            .chain([(1600.0, 900.0), (780.0, 360.0)]);
+            .chain([(1600.0, 900.0), (780.0, 360.0)])
+            // Where no bay is wide enough the card moves to the left edge, over the map.
+            .chain(
+                desktop_sweep()
+                    .into_iter()
+                    .filter(|&(w, h)| quest_card_fits_bay(w, h)),
+            );
         for (win_w, win_h) in landscape {
             let is_phone = win_h < PHONE_MAX_HEIGHT_PX;
             let insets = [
@@ -1787,13 +1826,16 @@ mod tests {
             // Only phones have insets.
             for safe in insets.into_iter().take(if is_phone { 2 } else { 1 }) {
                 let map = compute_fjord_canvas_size(win_w, win_h, false);
-                let (left, width) = landscape_quest_card_span(win_w, win_h, is_phone);
-                let (mode, margin) = if is_phone {
-                    (CardMode::Phone, 6.0)
+                let data = GameDataBundle::load_bundled(Language::Fr).expect("bundled data");
+                let dock_w = desktop_dock_max_px(win_w, win_h, &data.i18n, &data.balance);
+                let spot = landscape_quest_card_spot(win_w, win_h, is_phone, dock_w);
+                let (left, width) = (spot.left, spot.width);
+                let mode = if is_phone {
+                    CardMode::Phone
                 } else {
-                    (CardMode::Desktop, 14.0)
+                    CardMode::Desktop
                 };
-                let reach = tallest_card_px(width, mode) + margin + safe.bottom;
+                let reach = tallest_card_px(width, mode) + spot.bottom + safe.bottom;
                 // The map is centred in the window; the card hangs from the window's bottom.
                 let card = Rect4 {
                     x: left - (win_w - map.0) * 0.5,
@@ -1857,18 +1899,83 @@ mod tests {
     }
 
     #[test]
+    fn goal_card_never_touches_the_action_dock() {
+        let world = art_world();
+        let listed = [
+            (1280.0_f32, 720.0_f32),
+            (1360.0, 860.0),
+            (1366.0, 768.0),
+            (1600.0, 900.0),
+            (1920.0, 1080.0),
+            (2560.0, 1080.0),
+        ];
+        for lang in [Language::En, Language::Fr] {
+            let data = GameDataBundle::load_bundled(lang).expect("bundled data must parse");
+            for (win_w, win_h) in listed.into_iter().chain(desktop_sweep()) {
+                let at = format!("{win_w}x{win_h} {lang:?}");
+                let dock_w = desktop_dock_max_px(win_w, win_h, &data.i18n, &data.balance);
+                let spot = landscape_quest_card_spot(win_w, win_h, false, dock_w);
+                let dock = Rect4 {
+                    x: win_w - DESKTOP_DOCK_EDGE_PX - dock_w,
+                    y: win_h - DESKTOP_DOCK_BOTTOM_PX - DESKTOP_DOCK_HEIGHT_PX,
+                    w: dock_w,
+                    h: DESKTOP_DOCK_HEIGHT_PX,
+                };
+                let height = tallest_card_px(spot.width, CardMode::Desktop);
+                let card = Rect4 {
+                    x: spot.left,
+                    y: win_h - spot.bottom - height,
+                    w: spot.width,
+                    h: height,
+                };
+                let grown = Rect4 {
+                    x: card.x - CARD_DOCK_CLEAR_PX,
+                    y: card.y - CARD_DOCK_CLEAR_PX,
+                    w: card.w + 2.0 * CARD_DOCK_CLEAR_PX,
+                    h: card.h + 2.0 * CARD_DOCK_CLEAR_PX,
+                };
+                assert!(!grown.overlaps(&dock), "{at}: {card:?} {dock:?}");
+                assert!(card.x >= 0.0 && card.x + card.w <= win_w, "{at}");
+                assert!(
+                    card.w >= QUEST_CARD_READABLE_WIDTH_PX - FIT_EPSILON_PX,
+                    "{at}: {}",
+                    card.w
+                );
+            }
+            // The dock keeps clear of the name plates above it.
+            for (win_w, win_h) in listed {
+                let dock_w = desktop_dock_max_px(win_w, win_h, &data.i18n, &data.balance);
+                let map = compute_fjord_canvas_size(win_w, win_h, false);
+                let top = win_h - DESKTOP_DOCK_BOTTOM_PX - DESKTOP_DOCK_HEIGHT_PX;
+                let dock = Rect4 {
+                    x: win_w - DESKTOP_DOCK_EDGE_PX - dock_w - (win_w - map.0) * 0.5,
+                    y: top - CARD_DOCK_CLEAR_PX - (win_h - map.1) * 0.5,
+                    w: dock_w,
+                    h: DESKTOP_DOCK_HEIGHT_PX,
+                };
+                for tier in 0..=TOP_TIER {
+                    for pin in village(&world, lang, tier, map) {
+                        assert!(
+                            !pin.plate.overlaps(&dock),
+                            "{win_w}x{win_h} {lang:?} tier {tier}: dock over {}",
+                            pin.name
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn phone_dock_stays_below_the_top_bar() {
         // Two supply buttons, then Modes, Clan and Menu: the quest tap lives on the goal card.
-        let height = DOCK_BUTTONS as f32 * MIN_TOUCH_TARGET_PX
-            + (DOCK_BUTTONS - 1) as f32 * DOCK_GAP_PX
-            + DOCK_CHROME_PX;
-        assert!(height <= PHONE_ACTION_COLUMN_H_PX);
+        let height = PHONE_ACTION_COLUMN_H_PX;
         for &(win_w, win_h) in &[(640.0_f32, 360.0_f32), (780.0, 360.0)] {
             for safe in [
                 SafeAreaInsets::default(),
                 SafeAreaInsets::for_android_viewport(win_w, win_h),
             ] {
-                let top = win_h - PHONE_ACTION_COLUMN_MARGIN_PX - safe.bottom - height;
+                let top = win_h - PHONE_DOCK_EDGE_PX - safe.bottom - height;
                 assert!(
                     top >= TOP_BAR_CLEAR_PX + safe.top,
                     "dock top {top} at {win_w}x{win_h}, inset {}",
@@ -1882,21 +1989,36 @@ mod tests {
     fn phone_action_column_covers_no_name_plate() {
         let world = art_world();
         let mut clashes = Vec::new();
-        for &(win_w, win_h) in &[(640.0_f32, 360.0_f32), (844.0, 390.0), (915.0, 412.0)] {
+        for &(win_w, win_h) in &[
+            (640.0_f32, 360.0_f32),
+            (667.0, 375.0),
+            (844.0, 390.0),
+            (915.0, 412.0),
+        ] {
             let map = compute_fjord_canvas_size(win_w, win_h, false);
-            let right = win_w - PHONE_ACTION_COLUMN_MARGIN_PX - (win_w - map.0) * 0.5;
-            let bottom = win_h - PHONE_ACTION_COLUMN_MARGIN_PX - (win_h - map.1) * 0.5;
-            let column = Rect4 {
-                x: right - PHONE_ACTION_COLUMN_W_PX,
-                y: bottom - PHONE_ACTION_COLUMN_H_PX,
-                w: PHONE_ACTION_COLUMN_W_PX,
-                h: PHONE_ACTION_COLUMN_H_PX,
-            };
-            for lang in [Language::En, Language::Fr] {
-                for tier in 0..=TOP_TIER {
-                    for pin in village(&world, lang, tier, map) {
-                        if column.overlaps(&pin.plate) {
-                            clashes.push(format!("{win_w}x{win_h} tier {tier}: {}", pin.name));
+            for safe in [
+                SafeAreaInsets::default(),
+                SafeAreaInsets::for_android_viewport(win_w, win_h),
+            ] {
+                let map_left = (win_w - map.0) * 0.5 - phone_map_shift_px(win_w, map.0, safe.right);
+                let right = win_w - PHONE_DOCK_EDGE_PX - safe.right - map_left;
+                let bottom = win_h - PHONE_DOCK_EDGE_PX - safe.bottom - (win_h - map.1) * 0.5;
+                let column = Rect4 {
+                    x: right - PHONE_DOCK_WIDTH_PX,
+                    y: bottom - PHONE_ACTION_COLUMN_H_PX,
+                    w: PHONE_DOCK_WIDTH_PX,
+                    h: PHONE_ACTION_COLUMN_H_PX,
+                };
+                for lang in [Language::En, Language::Fr] {
+                    for tier in 0..=TOP_TIER {
+                        for pin in village(&world, lang, tier, map) {
+                            if column.overlaps(&pin.plate) {
+                                let over = pin.plate.x + pin.plate.w - column.x;
+                                clashes.push(format!(
+                                    "{win_w}x{win_h} inset {} tier {tier} {lang:?}: {} by {over}",
+                                    safe.right, pin.name
+                                ));
+                            }
                         }
                     }
                 }

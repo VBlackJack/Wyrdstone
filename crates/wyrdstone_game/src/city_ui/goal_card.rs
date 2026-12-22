@@ -16,7 +16,10 @@
 
 //! The village "next goal" card: one useful thing to do, its progress and one button.
 
-use super::{landscape_quest_card_span, spawn_small_button_colored, CityAction};
+use super::{
+    compute_fjord_canvas_size, desktop_dock_max_px, landscape_quest_card_spot, phone_map_shift_px,
+    spawn_small_button_colored, CityAction,
+};
 use crate::fjord_art::FjordTextures;
 use crate::platform::{HudLayoutMode, SafeAreaInsets};
 use crate::state::{today_day_index, ActiveModal, GameContext};
@@ -26,14 +29,39 @@ use bevy::prelude::*;
 use bevy::ui::FocusPolicy;
 use wyrdstone_core::{next_goal, NextGoal, NextGoalKind, RewardSource};
 
-const PORTRAIT_GAP_PX: f32 = 10.0;
-const DESKTOP_MARGIN_PX: f32 = 14.0;
+pub(super) const PORTRAIT_GAP_PX: f32 = 10.0;
+pub(super) const DESKTOP_PADDING_PX: (f32, f32) = (10.0, 7.0);
+pub(super) const PHONE_PADDING_PX: (f32, f32) = (6.0, 3.0);
+pub(super) const PORTRAIT_PADDING_PX: (f32, f32) = (8.0, 4.0);
+pub(super) const CARD_BORDER_PX: f32 = 1.5;
+pub(super) const CARD_GAP_PX: f32 = 8.0;
+pub(super) const TITLE_GAP_PX: f32 = 6.0;
+/// Narrower cards drop the speaker's face to leave the text room.
+pub(super) const FACE_MIN_CARD_WIDTH_PX: f32 = 360.0;
+pub(super) const CHIP_PAD_X_PX: f32 = 4.0;
 const PHONE_MARGIN_PX: f32 = 6.0;
-const PORTRAIT_SIZE_PX: f32 = 38.0;
+pub(super) const PORTRAIT_SIZE_PX: f32 = 38.0;
 const BAR_HEIGHT_PX: f32 = 5.0;
 const BAR_MIN_WIDTH_PX: f32 = 110.0;
 const CARD_Z: i32 = 28;
-const CHIP_REACH_PX: f32 = 6.0;
+/// Invisible touch margin around the quest tag; it takes no room in the card.
+const CHIP_REACH_PX: f32 = 15.0;
+
+/// Marks the speaker's face, which only a wide card has room for.
+#[derive(Component)]
+pub struct GoalCardFace;
+
+pub(super) fn face_display(card_width: f32) -> Display {
+    if card_width >= FACE_MIN_CARD_WIDTH_PX {
+        Display::Flex
+    } else {
+        Display::None
+    }
+}
+
+/// Marks the card so a window resize can move it again.
+#[derive(Component)]
+pub struct GoalCard;
 
 /// Everything the card shows for one goal.
 struct GoalView {
@@ -182,31 +210,43 @@ fn spawn_quest_chip(parent: &mut ChildBuilder, ctx: &GameContext) {
         "city.goal.quest_chip",
         &[("cur", current.to_string()), ("target", target.to_string())],
     );
+    // The button is larger than the tag it shows: the margin gives the room back.
     parent
         .spawn((
             Button,
             CityAction::FocusActiveQuest,
             Node {
+                align_self: AlignSelf::FlexStart,
                 flex_shrink: 0.0,
-                padding: UiRect::axes(Val::Px(6.0), Val::Px(CHIP_REACH_PX)),
+                padding: UiRect::vertical(Val::Px(CHIP_REACH_PX)),
                 margin: UiRect::vertical(Val::Px(-CHIP_REACH_PX)),
-                border: UiRect::all(Val::Px(1.0)),
                 ..default()
             },
-            BackgroundColor(COLOR_PANEL_CARD),
-            BorderColor(COLOR_PANEL_BORDER),
-            BorderRadius::all(Val::Px(RADIUS_SM)),
+            BackgroundColor(Color::NONE),
         ))
-        .with_children(|chip| spawn_text(chip, label, COLOR_TEXT_PRIMARY));
+        .with_children(|touch| {
+            touch
+                .spawn((
+                    Node {
+                        padding: UiRect::horizontal(Val::Px(CHIP_PAD_X_PX)),
+                        border: UiRect::all(Val::Px(1.0)),
+                        ..default()
+                    },
+                    BackgroundColor(COLOR_PANEL_CARD),
+                    BorderColor(COLOR_PANEL_BORDER),
+                    BorderRadius::all(Val::Px(RADIUS_SM)),
+                ))
+                .with_children(|chip| spawn_text(chip, label, COLOR_TEXT_PRIMARY));
+        });
 }
 
-/// The goal's title; on desktop the set-aside quest sits at the right of it.
+/// The goal's title, with the set-aside quest at its right in landscape.
 fn spawn_title_row(parent: &mut ChildBuilder, ctx: &GameContext, title: String, chip: bool) {
     parent
         .spawn(Node {
             align_items: AlignItems::Center,
             justify_content: JustifyContent::SpaceBetween,
-            column_gap: Val::Px(6.0),
+            column_gap: Val::Px(TITLE_GAP_PX),
             width: Val::Percent(100.0),
             ..default()
         })
@@ -223,15 +263,24 @@ fn spawn_title_row(parent: &mut ChildBuilder, ctx: &GameContext, title: String, 
         });
 }
 
-fn card_node(hud_mode: HudLayoutMode, safe: SafeAreaInsets, window: (f32, f32)) -> Node {
+fn padding_rect((x, y): (f32, f32)) -> UiRect {
+    UiRect::axes(Val::Px(x), Val::Px(y))
+}
+
+fn card_node(
+    ctx: &GameContext,
+    hud_mode: HudLayoutMode,
+    safe: SafeAreaInsets,
+    window: (f32, f32),
+) -> Node {
     let base = Node {
         position_type: PositionType::Absolute,
         justify_content: JustifyContent::SpaceBetween,
         align_items: AlignItems::Center,
-        column_gap: Val::Px(8.0),
+        column_gap: Val::Px(CARD_GAP_PX),
         row_gap: Val::Px(4.0),
-        padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
-        border: UiRect::all(Val::Px(1.5)),
+        padding: padding_rect(PORTRAIT_PADDING_PX),
+        border: UiRect::all(Val::Px(CARD_BORDER_PX)),
         ..default()
     };
     if hud_mode.is_portrait() {
@@ -244,16 +293,24 @@ fn card_node(hud_mode: HudLayoutMode, safe: SafeAreaInsets, window: (f32, f32)) 
     } else {
         // In landscape the card sits in the bay between the shrine and the meadery.
         let is_phone = hud_mode.is_phone_landscape();
-        let (left, width) = landscape_quest_card_span(window.0, window.1, is_phone);
-        let (bottom, padding) = if is_phone {
-            (PHONE_MARGIN_PX, UiRect::axes(Val::Px(6.0), Val::Px(3.0)))
+        let dock_w = desktop_dock_max_px(window.0, window.1, &ctx.data.i18n, &ctx.data.balance);
+        let spot = landscape_quest_card_spot(window.0, window.1, is_phone, dock_w);
+        let padding = padding_rect(if is_phone {
+            PHONE_PADDING_PX
         } else {
-            (DESKTOP_MARGIN_PX, UiRect::axes(Val::Px(10.0), Val::Px(7.0)))
+            DESKTOP_PADDING_PX
+        });
+        // A phone card follows the map where an inset moves it.
+        let shift = if is_phone {
+            let (map_w, _) = compute_fjord_canvas_size(window.0, window.1, false);
+            phone_map_shift_px(window.0, map_w, safe.right)
+        } else {
+            0.0
         };
         Node {
-            left: Val::Px(left),
-            bottom: Val::Px(bottom + safe.bottom),
-            width: Val::Px(width),
+            left: Val::Px(spot.left - shift),
+            bottom: Val::Px(spot.bottom + safe.bottom),
+            width: Val::Px(spot.width),
             padding,
             ..base
         }
@@ -333,10 +390,6 @@ fn spawn_progress(
                     COLOR_TEXT_MUTED,
                 );
             }
-            // A landscape phone has no title row, so the quest shares this one.
-            if hud_mode.is_phone_landscape() {
-                spawn_quest_chip(row, ctx);
-            }
         });
 }
 
@@ -354,11 +407,17 @@ pub(super) fn spawn_goal_card(
     let Some(view) = goal_view(ctx, &goal) else {
         return;
     };
+    let card = card_node(ctx, hud_mode, safe, window);
+    let card_width = match card.width {
+        Val::Px(width) => width,
+        _ => window.0 - 2.0 * PHONE_MARGIN_PX,
+    };
     viewport
         .spawn((
             FocusPolicy::Block,
             Interaction::default(),
-            card_node(hud_mode, safe, window),
+            GoalCard,
+            card,
             BackgroundColor(Color::srgba(0.06, 0.09, 0.14, 0.90)),
             BorderColor(COLOR_ACCENT_GOLD),
             BorderRadius::all(Val::Px(RADIUS_MD)),
@@ -384,8 +443,10 @@ pub(super) fn spawn_goal_card(
                     .and_then(|speaker| fjord_art.portrait(speaker));
                 if let Some(image) = portrait {
                     left.spawn((
+                        GoalCardFace,
                         ImageNode::new(image),
                         Node {
+                            display: face_display(card_width),
                             width: Val::Px(PORTRAIT_SIZE_PX),
                             height: Val::Px(PORTRAIT_SIZE_PX),
                             flex_shrink: 0.0,
@@ -406,19 +467,21 @@ pub(super) fn spawn_goal_card(
                 })
                 .with_children(|info| {
                     // A landscape phone drops the title and keeps what there is to do.
+                    // Portrait has the bottom bar's "Quest" button for the set-aside quest.
                     let phone = hud_mode.is_phone_landscape();
-                    // Portrait has the bottom bar's "Quest" button for the same tap.
-                    let chip_on_title = !phone && !hud_mode.is_portrait();
-                    let title = (!phone).then(|| view.title.clone());
-                    match (title, view.detail.clone()) {
-                        (Some(title), detail) => {
-                            spawn_title_row(info, ctx, title, chip_on_title);
-                            if let Some(detail) = detail {
-                                spawn_text(info, detail, COLOR_TEXT_PRIMARY);
+                    // A phone card is too narrow for the tag beside the title.
+                    let chip = !hud_mode.is_portrait() && !phone;
+                    match view.detail.clone() {
+                        Some(detail) => {
+                            if !phone {
+                                spawn_title_row(info, ctx, view.title.clone(), chip);
                             }
+                            spawn_text(info, detail, COLOR_TEXT_PRIMARY);
                         }
-                        (None, Some(detail)) => spawn_text(info, detail, COLOR_TEXT_PRIMARY),
-                        (None, None) => spawn_text(info, view.title.clone(), COLOR_ACCENT_GOLD),
+                        None => spawn_title_row(info, ctx, view.title.clone(), chip),
+                    }
+                    if phone {
+                        spawn_quest_chip(info, ctx);
                     }
                     spawn_progress(info, ctx, &goal, hud_mode);
                 });

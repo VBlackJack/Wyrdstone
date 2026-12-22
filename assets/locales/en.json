@@ -844,7 +844,7 @@
   "building.longship_dock.short_name": "Dock",
   "building.odin_shrine.short_name": "Shrine",
   "building.meadery.short_name": "Meadery",
-  "building.watchtower.short_name": "Watchtower",
+  "building.watchtower.short_name": "Tower",
   "city.pin.wonder": "Yggdrasil {stage}/{max}",
   "city.pin.wonder_short": "Tree {stage}/{max}",
   "ui.number.decimal_separator": ".",
