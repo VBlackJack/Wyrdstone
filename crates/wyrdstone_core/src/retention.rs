@@ -479,13 +479,14 @@ impl DailyBountyBoard {
         self.claimed_log.drain(..excess);
 
         let returning = self.set_aside.take_if(|board| board.day_index == day_index);
-        let keep = !self.bounties.is_empty()
+        // An untouched board has nothing to come back for and must not take the slot.
+        let played = |bounties: &[DailyBounty]| bounties.iter().any(|b| b.progress > 0);
+        let keep = played(&self.bounties)
             && (returning.is_some()
                 || day_index < self.day_index
-                || self
-                    .set_aside
-                    .as_ref()
-                    .is_none_or(|board| self.day_index >= board.day_index));
+                || self.set_aside.as_ref().is_none_or(|board| {
+                    self.day_index >= board.day_index || !played(&board.bounties)
+                }));
         if keep {
             self.set_aside = Some(SetAsideBoard {
                 day_index: self.day_index,
@@ -547,10 +548,16 @@ impl DailyBountyBoard {
     }
 
     pub fn sanitize(&mut self) {
-        self.bounties.truncate(3);
-        for b in &mut self.bounties {
-            b.target = b.target.max(1);
-            b.progress = b.progress.min(b.target);
+        let clamp = |bounties: &mut Vec<DailyBounty>| {
+            bounties.truncate(3);
+            for b in bounties {
+                b.target = b.target.max(1);
+                b.progress = b.progress.min(b.target);
+            }
+        };
+        clamp(&mut self.bounties);
+        if let Some(board) = &mut self.set_aside {
+            clamp(&mut board.bounties);
         }
     }
 }

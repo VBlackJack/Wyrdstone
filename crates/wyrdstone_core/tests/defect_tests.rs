@@ -360,3 +360,41 @@ fn a_clock_briefly_far_behind_costs_no_streak_and_no_progress() {
     assert_eq!(day, 6);
     assert_eq!(city.record_daily_victory(D + 1, &rewards, &data.balance), 6);
 }
+
+#[test]
+fn a_second_clock_incident_still_keeps_the_bounty_progress() {
+    let data = data();
+    let mut city = CityState::new(&data.balance);
+    city.ensure_daily_bounties(20_000);
+    city.ensure_daily_bounties(18_000);
+    city.ensure_daily_bounties(20_001);
+    city.daily_bounties.bounties[0].progress = 1;
+    let board = city.daily_bounties.bounties.clone();
+
+    city.ensure_daily_bounties(18_000);
+    city.ensure_daily_bounties(20_001);
+
+    assert_eq!(city.daily_bounties.bounties, board);
+}
+
+#[test]
+fn the_board_set_aside_is_sanitized_like_the_current_one() {
+    let data = data();
+    let mut city = CityState::new(&data.balance);
+    city.ensure_daily_bounties(20_000);
+    city.daily_bounties.bounties[0].progress = 1;
+    city.ensure_daily_bounties(18_000);
+    let board = city.daily_bounties.set_aside.as_mut().expect("set aside");
+    board.bounties[0].target = 0;
+    board.bounties[0].progress = 9;
+    board.bounties.push(board.bounties[0].clone());
+
+    city.daily_bounties.sanitize();
+
+    let board = city.daily_bounties.set_aside.expect("set aside");
+    assert_eq!(board.bounties.len(), 3);
+    assert_eq!(
+        (board.bounties[0].target, board.bounties[0].progress),
+        (1, 1)
+    );
+}
