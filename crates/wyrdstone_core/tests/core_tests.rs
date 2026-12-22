@@ -2949,7 +2949,8 @@ fn ragnarok_gauntlet_advances_all_four_bosses_and_persists_stats() {
             assert_eq!(session.fury, 75);
             assert_eq!(session.overdrive_turns_left, 2);
         }
-        let expected_hp = (boss_def.max_hp * wyrdstone_core::GAUNTLET_HP_SCALE_PCT) / 100;
+        let stage_hp = (boss_def.max_hp * wyrdstone_core::GAUNTLET_HP_SCALE_PCT) / 100;
+        let expected_hp = stage_hp * data.balance.gauntlet_boss_hp_pct / 100;
         assert_eq!(session.boss.as_ref().expect("boss").def.max_hp, expected_hp);
 
         let has_next = run.advance_after_stage(

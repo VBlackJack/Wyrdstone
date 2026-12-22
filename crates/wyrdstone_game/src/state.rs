@@ -1428,10 +1428,12 @@ impl GameContext {
         self.apply_loadout_extras(&mut session);
         let aid = self.city.valkyrie_aid_for_level(stage_id);
         session.apply_valkyrie_aid(aid, &mut self.rng);
-        // After every flat starting bonus, as on a village level. Bosses keep their gauge.
-        if session.boss.is_none() {
-            session.set_fury_cost(self.data.balance.puzzle_fury_cost);
-        }
+        // After every flat starting bonus, as on village levels and raids.
+        session.set_fury_cost(if session.boss.is_some() {
+            self.data.balance.boss_fury_cost
+        } else {
+            self.data.balance.puzzle_fury_cost
+        });
         self.voyage_realm = self.voyage_realm_of(stage_id).unwrap_or(0);
         self.voyage_card = None;
         self.last_voyage = None;
@@ -1489,6 +1491,7 @@ impl GameContext {
         self.apply_realm_era_scaling(&mut session);
         let aid = self.city.valkyrie_aid_for_level(boss_id);
         session.apply_valkyrie_aid(aid, &mut self.rng);
+        session.set_fury_cost(self.data.balance.boss_fury_cost);
         self.active_gauntlet = None;
         self.active_level_id = Some(boss_id.to_string());
         self.active_session = Some(session);
@@ -1687,6 +1690,7 @@ impl GameContext {
         session.apply_daily_blessing_with(self.today_blessing(), &self.data.balance.session);
         self.apply_loadout_extras(&mut session);
         self.apply_realm_era_scaling(&mut session);
+        session.set_fury_cost(self.data.balance.boss_fury_cost);
         self.active_level_id = Some(session.level.id.clone());
         self.active_gauntlet = Some(run);
         self.active_session = Some(session);
@@ -2154,7 +2158,7 @@ mod voyage_state_tests {
     }
 
     #[test]
-    fn voyage_puzzles_use_the_bigger_fury_gauge_and_bosses_keep_theirs() {
+    fn voyage_puzzles_and_bosses_use_their_own_fury_gauge() {
         let mut ctx = open_voyage();
         ctx.start_voyage_stage("voyage_midgard_1")
             .expect("puzzle stage starts");
@@ -2178,7 +2182,7 @@ mod voyage_state_tests {
         ctx.start_voyage_stage(&boss).expect("boss stage starts");
         let session = ctx.active_session.as_ref().expect("session");
         assert!(session.boss.is_some());
-        assert_ne!(session.fury_max, ctx.data.balance.puzzle_fury_cost);
+        assert_eq!(session.fury_max, ctx.data.balance.boss_fury_cost);
     }
 }
 
@@ -2259,7 +2263,7 @@ mod defect_tests {
     }
 
     #[test]
-    fn only_village_levels_use_the_bigger_fury_gauge() {
+    fn village_boards_and_boss_fights_use_their_own_fury_gauge() {
         let mut ctx = GameContext::for_tests();
         let level_id = ctx.data.levels[0].id.clone();
         ctx.start_level(&level_id).expect("level starts");
@@ -2274,11 +2278,29 @@ mod defect_tests {
         ctx.city.glory = 1_000_000;
         let boss_id = ctx.data.bosses[0].id.clone();
         ctx.start_boss_raid(&boss_id).expect("boss starts");
-        assert_eq!(fury_max(&ctx), wyrdstone_core::FURY_CHARGE_MAX);
+        assert_eq!(fury_max(&ctx), ctx.data.balance.boss_fury_cost);
         ctx.start_gauntlet().expect("gauntlet starts");
-        assert_eq!(fury_max(&ctx), wyrdstone_core::FURY_CHARGE_MAX);
+        assert_eq!(fury_max(&ctx), ctx.data.balance.boss_fury_cost);
         ctx.start_expedition().expect("expedition starts");
         assert_eq!(fury_max(&ctx), wyrdstone_core::FURY_CHARGE_MAX);
+    }
+
+    #[test]
+    fn the_carried_fury_keeps_its_share_of_the_boss_gauge() {
+        let mut ctx = GameContext::for_tests();
+        ctx.city.glory = 1_000_000;
+        ctx.start_gauntlet().expect("gauntlet starts");
+        let carried = ctx.data.balance.boss_fury_cost - 1;
+        ctx.active_gauntlet
+            .as_mut()
+            .expect("run")
+            .advance_after_stage(12, carried, 0, 100, ResourceBundle::default());
+
+        ctx.advance_gauntlet_stage().expect("stage 2");
+
+        let session = ctx.active_session.as_ref().expect("stage 2");
+        assert_eq!(session.fury, carried);
+        assert_eq!(session.fury_max, ctx.data.balance.boss_fury_cost);
     }
 
     #[test]

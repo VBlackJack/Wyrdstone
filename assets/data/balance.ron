@@ -82,6 +82,9 @@ BalanceConfig(
     ],
     expedition_glory_per_wave: 5,
     puzzle_fury_cost: 250,
+    boss_fury_cost: 250,
+    gauntlet_boss_hp_pct: 113,
+    expedition_boss_hp_pct: 37,
     session: (
         blessing_odin_fury_pct: 20,
         blessing_njord_resource_pct: 15,
