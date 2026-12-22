@@ -600,6 +600,8 @@ pub struct CityLayoutMode {
     pub pan_last_x: f32,
     pub pan_dragging: bool,
     pub pan_mouse_last_x: Option<f32>,
+    /// Button held down; lives here so a press left armed on exit cannot outlast the visit.
+    press_arm: PressArm,
 }
 
 #[derive(Component)]
@@ -764,6 +766,7 @@ pub fn setup_city_ui(
         pan_last_x: 0.0,
         pan_dragging: false,
         pan_mouse_last_x: None,
+        press_arm: PressArm::default(),
     });
     spawn_city_tree(
         &mut commands,
@@ -2838,7 +2841,6 @@ type HarvestTimerQuery<'w, 's> = Query<
 
 type CityInputParams<'w, 's> = (
     Res<'w, Touches>,
-    Local<'s, PressArm>,
     ResMut<'w, UiScrollMemory>,
     Res<'w, SafeAreaInsets>,
     EventWriter<'w, HapticEvent>,
@@ -2988,11 +2990,22 @@ pub fn handle_city_buttons(
     roots: Query<Entity, With<CityRoot>>,
     mut energy_texts: Query<&mut Text, (With<CityEnergyText>, Without<InspectorHarvestTimerText>)>,
     mut harvest_texts: HarvestTimerQuery,
-    (touches, mut press_arm, mut scroll_mem, safe_area, mut haptics, mut windows): CityInputParams,
+    (touches, mut scroll_mem, safe_area, mut haptics, mut windows): CityInputParams,
     buttons: Query<(Entity, &Interaction, &CityAction), Changed<Interaction>>,
 ) {
     let _ = &mut windows;
     let mut rebuild = false;
+
+    // Actions fire on release so a touch that starts a scroll never triggers a button.
+    let tapped = layout_mode.press_arm.completed_taps(
+        buttons.iter().map(|(entity, i, _)| (entity, *i)),
+        &touches,
+        &scroll_mem,
+    );
+    // While a tap is in progress, background changes wait: a redraw would replace the button
+    // under the finger and lose its tap, and a window must not open under a tap. The map is
+    // itself a button, so panning it makes them wait too.
+    let tap_pending = layout_mode.press_arm.is_armed() || !tapped.is_empty();
 
     if keys.just_pressed(KeyCode::Escape) {
         if ctx.active_modal != ActiveModal::None {
@@ -3252,32 +3265,34 @@ pub fn handle_city_buttons(
         }
     }
 
-    // Hub toast: restart its timer on a new notice, clear the notice once the timer runs out.
-    // The read-only save warning is persistent: it is re-asserted instead of timing out.
-    let read_only_notice = ctx.save_read_only_notice();
-    if ctx.status_notice_key.is_none() {
-        ctx.status_notice_key = read_only_notice.map(str::to_string);
-    }
-    let hub_toast_shown = ctx.active_modal == ActiveModal::None && !layout_mode.inspector_open;
-    if ctx.status_notice_key.is_some() && ctx.status_notice_key == layout_mode.last_notice_key {
-        if !hub_toast_shown || rebuild {
-            // Count down only while the toast is visible; a rebuild caused by setting the same
-            // key again restarts the timer.
-            layout_mode.notice_secs_left = NOTICE_TOAST_DURATION_SECS;
-        } else {
-            layout_mode.notice_secs_left -= time.delta_secs();
-            if layout_mode.notice_secs_left <= 0.0
-                && (read_only_notice.is_none()
-                    || ctx.status_notice_key.as_deref() != read_only_notice)
-            {
-                ctx.status_notice_key = None;
+    if !tap_pending {
+        // Hub toast: restart its timer on a new notice, clear the notice once the timer runs out.
+        // The read-only save warning is persistent: it is re-asserted instead of timing out.
+        let read_only_notice = ctx.save_read_only_notice();
+        if ctx.status_notice_key.is_none() {
+            ctx.status_notice_key = read_only_notice.map(str::to_string);
+        }
+        let hub_toast_shown = ctx.active_modal == ActiveModal::None && !layout_mode.inspector_open;
+        if ctx.status_notice_key.is_some() && ctx.status_notice_key == layout_mode.last_notice_key {
+            if !hub_toast_shown || rebuild {
+                // Count down only while the toast is visible; a rebuild caused by setting the same
+                // key again restarts the timer.
+                layout_mode.notice_secs_left = NOTICE_TOAST_DURATION_SECS;
+            } else {
+                layout_mode.notice_secs_left -= time.delta_secs();
+                if layout_mode.notice_secs_left <= 0.0
+                    && (read_only_notice.is_none()
+                        || ctx.status_notice_key.as_deref() != read_only_notice)
+                {
+                    ctx.status_notice_key = None;
+                }
             }
         }
-    }
-    if ctx.status_notice_key != layout_mode.last_notice_key {
-        layout_mode.last_notice_key = ctx.status_notice_key.clone();
-        layout_mode.notice_secs_left = NOTICE_TOAST_DURATION_SECS;
-        rebuild = true;
+        if ctx.status_notice_key != layout_mode.last_notice_key {
+            layout_mode.last_notice_key = ctx.status_notice_key.clone();
+            layout_mode.notice_secs_left = NOTICE_TOAST_DURATION_SECS;
+            rebuild = true;
+        }
     }
 
     if layout_mode.last_muted != sound_bank.muted {
@@ -3285,59 +3300,61 @@ pub fn handle_city_buttons(
         rebuild = true;
     }
 
-    if ctx.celebration_timer_secs > 0.0 {
-        ctx.celebration_timer_secs -= time.delta_secs();
-        if ctx.celebration_timer_secs <= 0.0 {
-            ctx.celebration_message = None;
+    if !tap_pending {
+        if ctx.celebration_timer_secs > 0.0 {
+            ctx.celebration_timer_secs -= time.delta_secs();
+            if ctx.celebration_timer_secs <= 0.0 {
+                ctx.celebration_message = None;
+                rebuild = true;
+            }
+        }
+
+        if ctx.active_modal == ActiveModal::None && !ctx.last_unlocked_modes.is_empty() {
+            let modes = std::mem::take(&mut ctx.last_unlocked_modes);
+            apply_mode_unlock_celebration(&mut ctx, &modes, 4.5);
             rebuild = true;
         }
-    }
 
-    if ctx.active_modal == ActiveModal::None && !ctx.last_unlocked_modes.is_empty() {
-        let modes = std::mem::take(&mut ctx.last_unlocked_modes);
-        apply_mode_unlock_celebration(&mut ctx, &modes, 4.5);
-        rebuild = true;
-    }
-
-    // Checked first so that an idle frame does not mark the context as changed.
-    if !ctx.pending_bounty_payout.is_zero()
-        && ctx.active_modal == ActiveModal::None
-        && ctx.celebration_message.is_none()
-        && announce_bounty_payout(&mut ctx)
-    {
-        rebuild = true;
-    }
-
-    // The vault can be credited while the hub is up, when the app wakes from sleep.
-    if ctx.pending_offline_vault.is_some() && ctx.active_modal == ActiveModal::None {
-        ctx.active_modal = ActiveModal::WelcomeBack;
-        scroll_mem.modal_offset_y = 0.0;
-        rebuild = true;
-    }
-
-    // Open queued Chapter Dialogue once the building rise animation finishes and no other modal is open.
-    if ctx.pending_dialogue.is_some() && ctx.active_modal == ActiveModal::None {
-        if layout_mode.pending_chapter_delay_secs > 0.0 {
-            layout_mode.pending_chapter_delay_secs -= time.delta_secs();
+        // Checked first so that an idle frame does not mark the context as changed.
+        if !ctx.pending_bounty_payout.is_zero()
+            && ctx.active_modal == ActiveModal::None
+            && ctx.celebration_message.is_none()
+            && announce_bounty_payout(&mut ctx)
+        {
+            rebuild = true;
         }
-        if layout_mode.pending_chapter_delay_secs <= 0.0 {
-            ctx.active_modal = ActiveModal::ChapterDialogue;
+
+        // The vault can be credited while the hub is up, when the app wakes from sleep.
+        if ctx.pending_offline_vault.is_some() && ctx.active_modal == ActiveModal::None {
+            ctx.active_modal = ActiveModal::WelcomeBack;
             scroll_mem.modal_offset_y = 0.0;
             rebuild = true;
         }
-    }
 
-    if layout_mode.last_displayed_energy != ctx.city.energy {
-        let max_energy = ctx.city.max_energy(&ctx.data.balance);
-        let prev_below = layout_mode.last_displayed_energy < max_energy;
-        let curr_below = ctx.city.energy < max_energy;
-        layout_mode.last_displayed_energy = ctx.city.energy;
-        if prev_below != curr_below {
-            rebuild = true;
-        } else {
-            let formatted = format_energy_label(&ctx, true);
-            for mut text in &mut energy_texts {
-                text.0 = formatted.clone();
+        // Open queued Chapter Dialogue once the building rise animation finishes and no other modal is open.
+        if ctx.pending_dialogue.is_some() && ctx.active_modal == ActiveModal::None {
+            if layout_mode.pending_chapter_delay_secs > 0.0 {
+                layout_mode.pending_chapter_delay_secs -= time.delta_secs();
+            }
+            if layout_mode.pending_chapter_delay_secs <= 0.0 {
+                ctx.active_modal = ActiveModal::ChapterDialogue;
+                scroll_mem.modal_offset_y = 0.0;
+                rebuild = true;
+            }
+        }
+
+        if layout_mode.last_displayed_energy != ctx.city.energy {
+            let max_energy = ctx.city.max_energy(&ctx.data.balance);
+            let prev_below = layout_mode.last_displayed_energy < max_energy;
+            let curr_below = ctx.city.energy < max_energy;
+            layout_mode.last_displayed_energy = ctx.city.energy;
+            if prev_below != curr_below {
+                rebuild = true;
+            } else {
+                let formatted = format_energy_label(&ctx, true);
+                for mut text in &mut energy_texts {
+                    text.0 = formatted.clone();
+                }
             }
         }
     }
@@ -3384,10 +3401,11 @@ pub fn handle_city_buttons(
         }
     }
 
-    if layout_mode
-        .harvest_poll_timer
-        .tick(time.delta())
-        .just_finished()
+    if !tap_pending
+        && layout_mode
+            .harvest_poll_timer
+            .tick(time.delta())
+            .just_finished()
     {
         let ready = count_ready_harvests(&ctx, now_unix_secs());
         if ready != layout_mode.last_ready_harvests {
@@ -3415,12 +3433,6 @@ pub fn handle_city_buttons(
         }
     }
 
-    // Actions fire on release so a touch that starts a scroll never triggers a button.
-    let tapped = press_arm.completed_taps(
-        buttons.iter().map(|(entity, i, _)| (entity, *i)),
-        &touches,
-        &scroll_mem,
-    );
     let tapped_actions: Vec<&CityAction> = buttons
         .iter()
         .filter(|(entity, _, _)| tapped.contains(entity))
@@ -4731,6 +4743,8 @@ pub fn handle_city_buttons(
     }
 
     if rebuild {
+        // The buttons are replaced, so a press armed on one of them can never complete.
+        layout_mode.press_arm = PressArm::default();
         layout_mode.last_map_size = Vec2::ZERO;
         layout_mode.last_top_bar_height = 0.0;
         layout_mode.last_canvas_window_size = layout_mode.window_size;
@@ -5653,5 +5667,326 @@ mod tests {
         ] {
             assert_eq!(compact_number(&data.i18n, amount), text);
         }
+    }
+
+    use bevy::ecs::system::RunSystemOnce;
+    use std::time::Duration;
+    use wyrdstone_core::{OfflineVaultSummary, ResourceBundle};
+
+    const NOTICE_KEY: &str = "voyage.ui.chest_claimed";
+    /// Long enough for a notice or a celebration to run out in one frame.
+    const PAST_MESSAGE_SECS: f32 = 30.0;
+    const PAST_POLL_SECS: f32 = HARVEST_POLL_SECS + 1.0;
+
+    /// The village hub with real art; building it is slow, so one app serves several visits.
+    fn village_app() -> App {
+        let mut app = App::new();
+        app.init_resource::<Assets<Image>>()
+            .init_resource::<Assets<Font>>()
+            .init_resource::<Assets<AudioSource>>()
+            .init_resource::<Time>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<Touches>()
+            .init_resource::<UiScrollMemory>()
+            .init_resource::<NextState<AppState>>()
+            .insert_resource(SafeAreaInsets::default())
+            .add_event::<WindowResized>()
+            .add_event::<HapticEvent>();
+        let world = app.world_mut();
+        // The sound bank reads the volume settings.
+        world.insert_resource(GameContext::for_tests());
+        world.spawn((Window::default(), PrimaryWindow));
+        world
+            .run_system_once(crate::audio::init_sound_bank)
+            .expect("sounds build");
+        world
+            .run_system_once(crate::fjord_art::init_fjord_textures)
+            .expect("paintings decode");
+        world
+            .run_system_once(crate::vfx_art::init_vfx_textures)
+            .expect("effects build");
+        app.add_systems(Update, handle_city_buttons);
+        app
+    }
+
+    /// Enters the village on a fresh context and runs its first frame.
+    fn visit(app: &mut App, arrange: impl FnOnce(&mut GameContext)) {
+        let world = app.world_mut();
+        world
+            .run_system_once(cleanup_city_ui)
+            .expect("village leaves");
+        let mut ctx = GameContext::for_tests();
+        arrange(&mut ctx);
+        world.insert_resource(ctx);
+        world.run_system_once(setup_city_ui).expect("village opens");
+        frame(app, 0.0);
+    }
+
+    fn frame(app: &mut App, secs: f32) {
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_secs_f32(secs));
+        app.update();
+    }
+
+    fn ctx(app: &mut App) -> Mut<'_, GameContext> {
+        app.world_mut().resource_mut::<GameContext>()
+    }
+
+    fn button(app: &mut App, wanted: fn(&CityAction) -> bool) -> Entity {
+        let world = app.world_mut();
+        world
+            .query::<(Entity, &CityAction)>()
+            .iter(world)
+            .find(|(_, action)| wanted(action))
+            .map(|(entity, _)| entity)
+            .expect("the button is on screen")
+    }
+
+    fn clan_button(app: &mut App) -> Entity {
+        button(app, |a| {
+            matches!(a, CityAction::ToggleDrawer(CityDrawer::Clan))
+        })
+    }
+
+    fn exists(app: &App, entity: Entity) -> bool {
+        app.world().get_entity(entity).is_ok()
+    }
+
+    fn set(app: &mut App, button: Entity, interaction: Interaction) {
+        if let Ok(mut entity) = app.world_mut().get_entity_mut(button) {
+            entity.insert(interaction);
+        }
+    }
+
+    fn is_drawn(app: &mut App, line: &str) -> bool {
+        let world = app.world_mut();
+        world
+            .query::<&Text>()
+            .iter(world)
+            .any(|text| text.0.contains(line))
+    }
+
+    fn notice_line(app: &mut App) -> String {
+        ctx(app).data.i18n.t(NOTICE_KEY).to_string()
+    }
+
+    /// A background change that happens while a button is held.
+    struct Case {
+        name: &'static str,
+        arrange: fn(&mut GameContext),
+        during_hold: fn(&mut GameContext),
+        secs: f32,
+        shown: fn(&mut App) -> bool,
+    }
+
+    fn hub_tier_one(ctx: &mut GameContext) {
+        let hub = ctx.data.buildings[0].id.clone();
+        ctx.city.building_tiers.insert(hub, 1);
+    }
+
+    fn payout(ctx: &mut GameContext) {
+        ctx.pending_bounty_payout = ResourceBundle {
+            gold: 25,
+            ..default()
+        };
+        ctx.pending_bounty_xp = 10;
+    }
+
+    const CASES: [Case; 9] = [
+        Case {
+            name: "notice expiring",
+            arrange: |ctx| ctx.status_notice_key = Some(NOTICE_KEY.into()),
+            during_hold: |_| {},
+            secs: PAST_MESSAGE_SECS,
+            shown: |app| {
+                let line = notice_line(app);
+                ctx(app).status_notice_key.is_none() && !is_drawn(app, &line)
+            },
+        },
+        Case {
+            name: "notice arriving",
+            arrange: |_| {},
+            during_hold: |ctx| ctx.status_notice_key = Some(NOTICE_KEY.into()),
+            secs: 0.0,
+            shown: |app| {
+                let line = notice_line(app);
+                is_drawn(app, &line)
+            },
+        },
+        Case {
+            name: "celebration expiring",
+            arrange: |ctx| {
+                ctx.celebration_message = Some("well done".into());
+                ctx.celebration_timer_secs = CELEBRATION_DURATION_SECS;
+            },
+            during_hold: |_| {},
+            secs: PAST_MESSAGE_SECS,
+            shown: |app| ctx(app).celebration_message.is_none() && !is_drawn(app, "well done"),
+        },
+        Case {
+            name: "modes unlocked",
+            arrange: |_| {},
+            during_hold: |ctx| ctx.last_unlocked_modes = vec![PlayMode::DailyTrial],
+            secs: 0.0,
+            shown: |app| {
+                let message = ctx(app).celebration_message.clone();
+                message.is_some_and(|line| is_drawn(app, &line))
+            },
+        },
+        Case {
+            name: "bounty payout",
+            arrange: |_| {},
+            during_hold: payout,
+            secs: 0.0,
+            shown: |app| {
+                let message = ctx(app).celebration_message.clone();
+                ctx(app).pending_bounty_payout.is_zero()
+                    && message.is_some_and(|line| is_drawn(app, &line))
+            },
+        },
+        Case {
+            name: "offline vault window",
+            arrange: |_| {},
+            during_hold: |ctx| {
+                ctx.pending_offline_vault = Some(OfflineVaultSummary {
+                    elapsed_secs: 3600,
+                    capped_secs: 3600,
+                    max_hours: 8,
+                    cycles: 4,
+                    rewards: ResourceBundle::default(),
+                })
+            },
+            secs: 0.0,
+            shown: |app| ctx(app).active_modal == ActiveModal::WelcomeBack,
+        },
+        Case {
+            name: "chapter window",
+            arrange: |_| {},
+            during_hold: |ctx| {
+                ctx.pending_dialogue = chapter_dialogue_for_building(&ctx.data.buildings[0].id);
+                assert!(ctx.pending_dialogue.is_some(), "the hub has a chapter");
+            },
+            secs: 0.0,
+            shown: |app| ctx(app).active_modal == ActiveModal::ChapterDialogue,
+        },
+        Case {
+            name: "Endurance reaching the cap",
+            arrange: |ctx| ctx.city.energy = ctx.city.max_energy(&ctx.data.balance) - 1,
+            during_hold: |ctx| ctx.city.energy += 1,
+            secs: 0.0,
+            shown: |app| {
+                let label = format_energy_label(&ctx(app), true);
+                let energy = ctx(app).city.energy;
+                app.world()
+                    .resource::<CityLayoutMode>()
+                    .last_displayed_energy
+                    == energy
+                    && is_drawn(app, &label)
+            },
+        },
+        Case {
+            name: "harvest becoming ready",
+            arrange: |ctx| {
+                hub_tier_one(ctx);
+                let hub = ctx.data.buildings[0].id.clone();
+                ctx.city.last_harvest_unix_secs.insert(hub, now_unix_secs());
+            },
+            during_hold: |ctx| ctx.city.last_harvest_unix_secs.clear(),
+            secs: PAST_POLL_SECS,
+            shown: |app| app.world().resource::<CityLayoutMode>().last_ready_harvests == 1,
+        },
+    ];
+
+    #[test]
+    fn a_background_change_waits_for_the_held_button() {
+        let mut app = village_app();
+        let mut failures = Vec::new();
+        for case in &CASES {
+            let mut fail = |what: &str| failures.push(format!("{}: {what}", case.name));
+            visit(&mut app, case.arrange);
+            let held = clan_button(&mut app);
+            set(&mut app, held, Interaction::Pressed);
+            frame(&mut app, 0.0);
+            (case.during_hold)(&mut ctx(&mut app));
+            frame(&mut app, case.secs);
+            if !exists(&app, held) {
+                fail("redrawn under the finger");
+            }
+            set(&mut app, held, Interaction::Hovered);
+            frame(&mut app, 0.0);
+            if app.world().resource::<CityLayoutMode>().active_drawer != CityDrawer::Clan {
+                fail("the tap was lost");
+            }
+            frame(&mut app, case.secs);
+            if !(case.shown)(&mut app) {
+                fail("the change is not shown after the release");
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn a_payout_arriving_on_the_release_frame_is_announced_after_the_tapped_message() {
+        let mut app = village_app();
+        visit(&mut app, |ctx| ctx.city.stats.win_streak = 3);
+        let clan = clan_button(&mut app);
+        set(&mut app, clan, Interaction::Pressed);
+        frame(&mut app, 0.0);
+        set(&mut app, clan, Interaction::Hovered);
+        frame(&mut app, 0.0);
+
+        let flame = button(&mut app, |a| matches!(a, CityAction::ShowFlameInfo));
+        set(&mut app, flame, Interaction::Pressed);
+        frame(&mut app, 0.0);
+        payout(&mut ctx(&mut app));
+        set(&mut app, flame, Interaction::Hovered);
+        frame(&mut app, 0.0);
+        let own = ctx(&mut app).celebration_message.clone();
+        assert!(own.is_some(), "the flame button says nothing");
+
+        frame(&mut app, PAST_MESSAGE_SECS);
+        frame(&mut app, 0.0);
+        let after = ctx(&mut app).celebration_message.clone();
+        assert!(
+            after.is_some() && ctx(&mut app).pending_bounty_payout.is_zero(),
+            "the payout message was overwritten: {after:?}"
+        );
+    }
+
+    #[test]
+    fn a_resize_redraws_under_a_finger_and_later_changes_still_do() {
+        let mut app = village_app();
+        visit(&mut app, |_| {});
+        let held = clan_button(&mut app);
+        set(&mut app, held, Interaction::Pressed);
+        frame(&mut app, 0.0);
+        app.world_mut().send_event(WindowResized {
+            window: Entity::PLACEHOLDER,
+            width: 390.0,
+            height: 844.0,
+        });
+        frame(&mut app, 0.0);
+        assert!(!exists(&app, held), "the new size waited for the release");
+
+        ctx(&mut app).status_notice_key = Some(NOTICE_KEY.into());
+        frame(&mut app, 0.0);
+        let line = notice_line(&mut app);
+        assert!(is_drawn(&mut app, &line), "stuck on the lost press");
+    }
+
+    #[test]
+    fn a_press_left_armed_on_leaving_does_not_block_the_next_visit() {
+        let mut app = village_app();
+        visit(&mut app, |_| {});
+        let held = clan_button(&mut app);
+        set(&mut app, held, Interaction::Pressed);
+        frame(&mut app, 0.0);
+
+        visit(&mut app, |_| {});
+        ctx(&mut app).status_notice_key = Some(NOTICE_KEY.into());
+        frame(&mut app, 0.0);
+        let line = notice_line(&mut app);
+        assert!(is_drawn(&mut app, &line), "stuck on the old press");
     }
 }
