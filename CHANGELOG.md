@@ -4,10 +4,12 @@ All notable changes to Wyrdstone are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-22
+
 ### Fixed
 - **Won Boards**: A win is saved as soon as its celebration starts, so closing the browser tab, a crash or a forced stop during the animation no longer loses it.
 - **Voyage Taps**: A message that appears or disappears on the voyage map no longer swallows the tap in progress.
-- **Village and Board Taps**: A button pressed in the village or around the board still answers when a message, a harvest or the end of a move redraws the screen before the finger lifts. Moves, score and objectives keep counting meanwhile.
+- **Village and Board Taps**: A button pressed in the village or around the board still answers when a message, a harvest or the end of a move redraws the screen before the finger lifts. Moves, score and objectives keep counting meanwhile. If Undo or Divine Fury becomes ready during the press, it is used on release, provided the runes have stopped moving.
 - **Very Short Touches**: A touch that starts and ends within a single frame now presses its button on every screen.
 
 ## [0.2.0] - 2026-12-22
