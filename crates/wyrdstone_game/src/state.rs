@@ -30,7 +30,6 @@ use wyrdstone_core::{
     last_stand_cost, ActiveTool, BalanceConfig, CityState, DailyBlessing, DailyBountyKind,
     EndlessDecreeKind, ExpeditionRun, GameDataBundle, GauntletRun, Language, LevelOutcome,
     LevelSession, OfflineVaultSummary, ResourceBundle, SaveData, HUB_BUILDING_ID,
-    OFFLINE_VAULT_MIN_ABSENCE_SECS,
 };
 
 /// File name of the primary save inside the platform data directory.
@@ -460,9 +459,9 @@ impl GameContext {
         let seen = self.wall_clock_seen_unix_secs;
         // Moved first: the save below looks at the clock again.
         self.wall_clock_seen_unix_secs = seen.max(now);
-        let Some(summary) = self
-            .city
-            .compute_offline_vault(&self.data.buildings, seen, now)
+        let Some(summary) =
+            self.city
+                .compute_offline_vault(&self.data.buildings, seen, now, &self.data.balance)
         else {
             return;
         };
@@ -1791,7 +1790,7 @@ pub fn watch_wall_clock(mut ctx: ResMut<GameContext>) {
     if now <= seen {
         return;
     }
-    if seen > 0 && now - seen >= OFFLINE_VAULT_MIN_ABSENCE_SECS {
+    if seen > 0 && now - seen >= ctx.data.balance.offline_vault.min_absence_secs {
         ctx.observe_wall_clock(now);
     } else {
         ctx.bypass_change_detection().wall_clock_seen_unix_secs = now;
@@ -2305,7 +2304,7 @@ mod defect_tests {
         let mut ctx = GameContext::for_tests();
         city_with_a_harvesting_building(&mut ctx);
         let now = now_unix_secs();
-        ctx.wall_clock_seen_unix_secs = now - 4 * OFFLINE_VAULT_MIN_ABSENCE_SECS;
+        ctx.wall_clock_seen_unix_secs = now - 4 * ctx.data.balance.offline_vault.min_absence_secs;
         let before = ctx.city.resources;
 
         ctx.observe_wall_clock(now);
@@ -2327,7 +2326,8 @@ mod defect_tests {
     fn saving_after_a_wake_up_credits_the_sleep_first() {
         let mut ctx = GameContext::for_tests();
         city_with_a_harvesting_building(&mut ctx);
-        ctx.wall_clock_seen_unix_secs = now_unix_secs() - 4 * OFFLINE_VAULT_MIN_ABSENCE_SECS;
+        ctx.wall_clock_seen_unix_secs =
+            now_unix_secs() - 4 * ctx.data.balance.offline_vault.min_absence_secs;
 
         ctx.persist();
 

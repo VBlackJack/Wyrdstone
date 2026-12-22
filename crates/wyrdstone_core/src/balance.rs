@@ -238,6 +238,29 @@ impl Default for SessionTuning {
     }
 }
 
+/// Passive income paid for the time spent away.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OfflineVaultTuning {
+    /// Seconds of absence that pay one round of every building's tribute.
+    pub cycle_secs: u64,
+    /// Shortest absence that pays anything.
+    pub min_absence_secs: u64,
+    pub base_max_hours: u64,
+    pub extra_hours_per_hall_tier: u64,
+}
+
+impl Default for OfflineVaultTuning {
+    fn default() -> Self {
+        Self {
+            cycle_secs: 3_600,
+            min_absence_secs: 3_600,
+            base_max_hours: 8,
+            extra_hours_per_hall_tier: 2,
+        }
+    }
+}
+
 /// Tunables of the procedural Daily Trial generator. Ranges are inclusive `(min, max)` pairs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -573,7 +596,7 @@ fn default_collection_glory() -> u32 {
     40
 }
 fn default_harvest_interval_seconds() -> u64 {
-    120
+    900
 }
 fn default_watchtower_fury_pct_per_tier() -> u32 {
     15
@@ -697,6 +720,8 @@ pub struct BalanceConfig {
     pub puzzle_fury_cost: u32,
     #[serde(default)]
     pub session: SessionTuning,
+    #[serde(default)]
+    pub offline_vault: OfflineVaultTuning,
     #[serde(default)]
     pub daily: DailyTuning,
     #[serde(default)]
