@@ -273,3 +273,47 @@ fn a_challenge_week_far_in_the_future_is_reset_without_paying_twice() {
     }
     assert_eq!(city.resources, paid);
 }
+
+#[test]
+fn a_claim_day_far_in_the_future_thaws_the_next_day() {
+    let data = data();
+    let mut city = CityState::new(&data.balance);
+    let rewards = wyrdstone_core::ResourceBundle::default();
+    city.try_claim_login_tribute_with(400, &data.balance)
+        .expect("tribute");
+    city.record_daily_victory(400, &rewards, &data.balance);
+
+    city.settle_claim_days(100);
+    assert!(!city.is_login_tribute_available(100));
+    assert!(!city.is_daily_available(100));
+    assert!(city.is_login_tribute_available(101));
+    assert!(city.is_daily_available(101));
+    // The day already paid stays paid.
+    assert!(!city.is_login_tribute_available(400));
+    assert!(!city.is_daily_available(400));
+}
+
+#[test]
+fn rolling_the_clock_back_never_pays_a_day_twice() {
+    let data = data();
+    let mut city = CityState::new(&data.balance);
+    let rewards = wyrdstone_core::ResourceBundle::default();
+    for day in 100..=102 {
+        city.try_claim_login_tribute_with(day, &data.balance)
+            .expect("tribute");
+        city.record_daily_victory(day, &rewards, &data.balance);
+    }
+
+    // One day back is tolerated: nothing moves.
+    city.settle_claim_days(101);
+    assert_eq!(city.last_login_claim_day, Some(102));
+    assert_eq!(city.stats.last_daily_day_index, 102);
+
+    for today in [101, 100, 99, 100, 101, 102] {
+        city.settle_claim_days(today);
+        assert!(!city.is_login_tribute_available(today), "tribute {today}");
+        assert!(!city.is_daily_available(today), "trial {today}");
+    }
+    assert!(city.is_login_tribute_available(103));
+    assert!(city.is_daily_available(103));
+}

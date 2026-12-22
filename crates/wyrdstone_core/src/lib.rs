@@ -70,7 +70,7 @@ pub use retention::{
     weekly_medal_reward, wonder_boss_damage_bonus_pct, wonder_extra_max_energy,
     wonder_glory_reward, wonder_harvest_bonus_pct, wonder_milestone_tool, wonder_spoils_bonus_pct,
     wonder_starting_fury, wonder_upgrade_cost, DailyBounty, DailyBountyBoard, DailyBountyKind,
-    EndlessDecreeKind, EndlessDecreeState, OfflineVaultSummary, PlayMode, RealmTheme,
+    EndlessDecreeKind, EndlessDecreeState, OfflineVaultSummary, PaidDays, PlayMode, RealmTheme,
     SkaldPassState, ValhallaFlameTier, ValkyrieAidTier, WeeklyChallengeState,
     LAST_STAND_EXTRA_MOVES, LAST_STAND_EXTRA_SECS, LAST_STAND_GOLD_COST, LAST_STAND_MEAD_COST,
     LEGEND_RANK_GLORY_STEP, LEGEND_SPOILS_MAX_BONUS_PCT, LEGEND_SPOILS_PCT_PER_LEVEL,
