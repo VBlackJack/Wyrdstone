@@ -45,6 +45,16 @@ pub(crate) const MAX_EXPEDITION_ICE_CELLS: u32 = ((EXPEDITION_ICE_MAX - EXPEDITI
 /// Upper bound applied when sanitizing persisted expedition score bonuses.
 pub const MAX_EXPEDITION_SCORE_BONUS_PCT: u32 = 1_000;
 
+/// Keeps the rune targets of a wave within what its moves can give.
+fn cap_rune_targets(level: &mut LevelDef, t: &ExpeditionTuning) {
+    let most = level.max_moves.saturating_mul(t.rune_target_per_move_max);
+    for objective in &mut level.objectives {
+        if let Objective::CollectRune { target, .. } = objective {
+            *target = (*target).min(most);
+        }
+    }
+}
+
 /// Build-defining roguelite Relic collected during an Endless Drakkar Expedition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ExpeditionRelic {
@@ -233,6 +243,13 @@ impl ExpeditionRun {
 
     /// Generates the current wave board driven by the given expedition tuning.
     pub fn generate_wave_level_with<R: Rng>(&self, t: &ExpeditionTuning, rng: &mut R) -> LevelDef {
+        let mut level = self.build_wave_level(t, rng);
+        cap_rune_targets(&mut level, t);
+        level
+    }
+
+    /// The wave before its rune target is checked against the move budget.
+    fn build_wave_level<R: Rng>(&self, t: &ExpeditionTuning, rng: &mut R) -> LevelDef {
         let w = self.wave.max(1);
         let rune_types_count = if w == 1 {
             t.wave_one_rune_types.min(RuneType::ALL.len())
@@ -246,8 +263,7 @@ impl ExpeditionRun {
             .min(t.ice_cap);
         let rune_target = t
             .rune_target_base
-            .saturating_add(w.saturating_mul(t.rune_target_per_wave))
-            .min(t.rune_target_cap);
+            .saturating_add(w.saturating_mul(t.rune_target_per_wave));
 
         let mut ice_cells = Vec::new();
         for r in EXPEDITION_ICE_ROWS {
@@ -348,7 +364,7 @@ impl ExpeditionRun {
 
     /// Generates an Expedition 2.0 wave with rotating board shapes, Relics, and Skald's Oaths.
     pub fn generate_wave_level_v2<R: Rng>(&self, t: &ExpeditionTuning, rng: &mut R) -> LevelDef {
-        let mut lvl = self.generate_wave_level_with(t, rng);
+        let mut lvl = self.build_wave_level(t, rng);
         let w = self.wave.max(1);
         let mut max_moves = t.base_moves.saturating_add(self.extra_moves);
         if self.relics.contains(&ExpeditionRelic::BifrostCompass) {
@@ -358,6 +374,7 @@ impl ExpeditionRun {
             max_moves = max_moves.saturating_sub(3).max(12);
         }
         lvl.max_moves = max_moves.min(t.moves_cap);
+        cap_rune_targets(&mut lvl, t);
         lvl.blocked_cells = match (w - 1) % 6 {
             0 => vec![(0, 0), (7, 0), (0, 7), (7, 7)],
             1 => vec![(0, 3), (0, 4), (7, 3), (7, 4)],
