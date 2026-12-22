@@ -4,6 +4,8 @@ All notable changes to Wyrdstone are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-22
+
 ### Added
 - **The Great Voyage**: A campaign of nine realms and 54 stages sails from the fjord, with a painted map for each realm, up to three stars per stage, star chests and short dialogues with the people of the saga. It opens from the village map, the action bar or the Modes drawer.
 - **First Fury Tip**: The first time Divine Fury is full, a bubble points at the Fury button. It shows once, closes on any tap and never blocks a move.
@@ -12,12 +14,34 @@ All notable changes to Wyrdstone are documented in this file.
 - **Painted Title, Stars and Board Frame**: New title artwork for wide and tall screens, painted stars, and a thin frame around the board.
 - **Objective-Aware Hint**: The hint now suggests the move that helps the current objectives most. Yggdrasil Trials keep the plain legal-move hint.
 - **Balance Report and Screen Captures**: `cargo run --release -p wyrdstone_core --example balance_report` plays every level with simulated players and prints win rates per patron, with and without Divine Fury. The optional `dev-capture` feature renders every screen to PNG files without opening a window.
+
+### Changed
+- **Real Boss Fights**: Boss Raids, the Gauntlet and voyage bosses use a larger Divine Fury gauge and hit points tuned from simulated games, so a fight lasts until its last moves.
+- **Growing Expedition**: Expedition rune targets keep rising by two per wave instead of stopping at 36, up to four runes per move.
+- **Closing the Game**: On Windows and Android, closing or leaving the game during a victory animation records the win. Closing during a Gauntlet or a medalled Weekly run keeps what a retreat would have paid, without breaking the win streak.
+- **Fairer Village Levels**: 17 of the 18 village levels were retuned from simulated games: each building gets harder step by step, and timed levels leave at least 5 seconds per move. Divine Fury fills more slowly on village levels so that it is a highlight instead of an every-third-move habit.
+- **Balanced Patrons**: Freya's Fury clears at most 5 runes of the most frequent colour, those in the way of your objectives first, and Odin's grants 1 extra move instead of 2. Before that, Freya won almost every level.
+- **Readable Screens**: Body text is at least 14 px, accent buttons reach 4.5:1 contrast, touch targets are at least 48 px, drawers and side panels no longer cut their content, and the result screen has one clear main button and says how close a lost board was.
+- **Economy**: Playing now pays more than waiting. Active harvests are ready every 15 minutes instead of 2, and the Offline Harvest Vault pays one cycle per hour away instead of every 30 minutes, from 1 hour of absence; its caps in hours are unchanged.
+
+### Fixed
+- **Weekly Challenge**: Reaching Bronze no longer ends the run: it goes on until Gold, and a strong finish can reach Legend. A medal is paid and saved the moment its score is reached, and restarting or leaving a medalled run keeps it.
+- **Progress Across Modes**: A Trial no longer fixes the random seed of the boards played after it, Expedition waves and Weekly runs count for bounties and decrees, leaving the Gauntlet pays like a defeat, and Last Stand works in an Expedition.
+- **Bounties and Clock**: Completed bounties left unclaimed are paid at the next day change and announced once no window hides the message. A save opened while the clock was far ahead no longer freezes daily and weekly content. Streaks, bounty progress and the weekly record survive a clock that is briefly behind.
+- **Save Parsing**: Updated `serde_json` to 1.0.157, which closes three published advisories (RUSTSEC-2026-0649, 0650 and 0659).
+- **Clear Messages**: Board messages wrap inside a phone screen, a lost Gauntlet lists what it paid, and a board that cannot be restarted says why.
+- **Small Landscape Phones**: Boss facts, stars, objectives and the scroll hint stay inside their panels on 640x360 and 667x375 screens, and the victory screen no longer cuts its last row of buttons.
+- **Web App Icon**: The web manifest declares real 192 px and 512 px icons.
+
+## [0.1.0] - 2026-11-27
+
+### Added
 - **Mobile Fullscreen Portrait/Landscape, Drawers & PhoneLandscape Layout**: Added selectable Web fullscreen orientation locking (Portrait / Landscape via Fullscreen API and screen orientation lock with automatic resize/orientation syncing), a dedicated `PhoneLandscape` layout with slim Match-3 side rails and non-overlapping Fjord map pins, scrollable Match-3 mobile drawers (Objectives, Runes/Tools, Pause), compact mobile HUD/inspector/modals across Title, City, Match-3, and Result screens, and a standalone PWA web manifest (`web/manifest.webmanifest`).
 - **Web (WASM32 / WebGL2) & GitHub Pages**: Added full `wasm32-unknown-unknown` browser support (`web/index.html`, responsive PC and smartphone canvas with safe-area padding and touch-scroll lock, browser `localStorage` primary/backup saves via `SaveData`, `js_sys::Date` wall-clock regen, WebAudio gesture unlock, `.github/workflows/pages.yml`, and CI `check-web` job).
 - **True Endgame Loop (Cyclic Skald Pass, Endless Decrees, Yggdrasil Wonder & Nine Realms Ascension)**: Added infinite **Cyclic Skald's Path** resets (+15% reward scaling per cycle up to +150% with preserved overflow XP), infinite **Endless Jarl's Decrees** after Saga quests (bonus tool every 5th decree), the **10-stage Yggdrasil World-Tree Wonder** monument on the Fjord map (+harvest & Boss damage bonuses), and **Nine Realms Ascension** (Midgard -> Jotunheim -> Nidavellir -> Vanaheim -> Asgard with distinct realm atmospheres, scaled enemies/rewards, and preserved permanent unlocks).
 - **Building Mastery 5-Star, Repeatable Collections, Valkyrie's Aid & Quick-Claim Bar**: Extended building progression to 5-Star Mastery with passive perks, made Realm Collections repeatedly chargeable for Glory and resources, added **Valkyrie's Aid** defeat recovery tiers, and added a one-tap **Quick-Claim** Fjord reward strip.
 - **Adaptive PC + Android UX/UI & Input Polish**: Added responsive viewport layouts (`Portrait`, `Compact`, and `DesktopWide` dual side-rail Match-3 layout dedicating ~94% of vertical height to the board), Android `SafeAreaInsets` + `HapticEvent` hooks, 5-tab portrait Fjord bottom navigation bar, desktop in-place hover tooltips (`Tab`, `Q`, `E`, `G`, `F1`, `F`), animated Fjord harvest fly-to-HUD orbs, live two-booster fusion blast footprint and Super-Combo previews during swipe drag, and a Skald's Path XP progress bar on the Victory screen.
-- **Retention Loop & Guided 90s FTUE**: Added 4-tier **Valhalla Flame** win streaks, 1x/run **Last Stand** defeat revive (preserving live board and streak), **Offline Harvest Vault** (8h-14h scaled by Great Hall tier, >=1 h absence), **Daily Bounties** (3 UTC contracts), free 10-tier **Skald's Path** reward track, guided fast first-board FTUE coaching, and progressive **PlayMode** milestone unlocks.
+- **Retention Loop & Guided 90s FTUE**: Added 4-tier **Valhalla Flame** win streaks, 1x/run **Last Stand** defeat revive (preserving live board and streak), **Offline Harvest Vault** (8h-14h scaled by Great Hall tier, >=30 min absence), **Daily Bounties** (3 UTC contracts), free 10-tier **Skald's Path** reward track, guided fast first-board FTUE coaching, and progressive **PlayMode** milestone unlocks.
 - **Endgame Depth (Patron Devotion, Weekly Challenge & Legend Ranks)**: Added a 5-tier **Patron Devotion Altar** per deity (+Fury speed, +score, Tier 3 starting Fury, Tier 5 Boss damage), deterministic **Weekly Seeded Challenges** with Bronze/Silver/Gold/Legend medals, and **Legend Ranks** beyond High King (+2% spoils per 250 Glory, capped at +40%).
 - **Yggdrasil Trials & Ragnarok Gauntlet**: Added **6 zero-RNG Yggdrasil Trials** (`assets/data/trials.ron`) with tight move budgets, Par Seals, free entry, and instant 1-click Retry; added the 4-Boss **Ragnarok Gauntlet** rush facing Fenrir, Jormungandr, Surtr, and Hel consecutively with shared moves (+8 per stage) and carried-over Divine Fury and Ragnarok Overdrive.
 - **Dual-Slot Amulets, Divine Synergies & War Draughts**: Reaching Great Hall Tier 2 unlocks a 2nd Amulet Band slot (`equipped_amulet_secondary`); pairing matching Patrons or two Tier-3 Amulets activates 5 **Divine Synergies**; the Runic Forge brews 3 single-raid **War Draughts** (Mead of Poetry, Valkyrie Elixir, Surtr's Brew).
@@ -42,23 +66,11 @@ All notable changes to Wyrdstone are documented in this file.
 - **Externalized RON Data**: Moved Skalds' Feats (`achievements.ron`), Clan Rank thresholds (`balance.ron`), and per-building passive harvest yields (`buildings.ron`) out of Rust code.
 
 ### Changed
-- **Real Boss Fights**: Voyage bosses have their own Divine Fury gauge and hit points tuned from simulated games, so a fight lasts until its last moves.
-- **Growing Expedition**: Each Expedition wave asks for more than the one before it.
-- **Closing the Game**: Closing during a Gauntlet or a medalled Weekly run keeps what a retreat would have paid, without breaking the win streak.
-- **Fairer Village Levels**: All 18 village levels were retuned from simulated games: the first level can be won without Divine Fury, each building gets harder step by step, and timed levels leave at least 5 seconds per move. Divine Fury fills more slowly on village levels so that it is a highlight instead of an every-third-move habit.
-- **Balanced Patrons**: Freya's Fury clears at most 5 runes of the most frequent colour, those in the way of your objectives first, and Odin's grants 1 extra move instead of 2. Before that, Freya won almost every level.
-- **Readable Screens**: Body text is at least 14 px, accent buttons reach 4.5:1 contrast, touch targets are at least 48 px, drawers and side panels no longer cut their content, and the result screen has one clear main button and says how close a lost board was.
-- **Economy**: Playing now pays more than waiting. Active harvests are ready every 15 minutes instead of 2, and the Offline Harvest Vault pays one cycle per hour away instead of every 30 minutes, from 1 hour of absence; its caps in hours are unchanged.
 - **Mobile Play Area, UX & Contrast Polish**: Maximized Match-3 board size in both Portrait (`4px` side margins, compact mobile frame/HUD clearances) and PhoneLandscape fullscreen (board-first dynamic side rails from `122-210px`, scrollable right rail, compact top-bar mode below `760px` width, wide-phone `< 500px` tall landscape classification, Portrait Fjord aspect preservation without image stretching, orientation-aware Android safe areas in `PreUpdate`, `visualViewport` + `:fullscreen` web sync, full 44px Title utility hit targets, 1-tap City drawer switching above the scrim, and WCAG AA contrast on Title Fullscreen/Windowed buttons).
 - **Dependabot & Dependencies**: Grouped weekly Dependabot updates by ecosystem (Cargo and GitHub Actions) with ignore rules for pinned `bevy`/`bevy_winit` (`=0.15.2`) and `rand >= 0.9.0`; updated `ron` to `0.12`, `directories` to `6.0`, and GitHub Actions workflow pins (`actions/checkout` v7, `actions/upload-artifact` v7, `actions/download-artifact` v8, `softprops/action-gh-release` v3).
 - **Single Turn Engine**: Match-3 turn resolution (swaps, tools, Divine Fury, cascades, relic drops, end-of-turn hooks, victory boosters) now runs through one step machine in `wyrdstone_core`; the animation layer only plays its steps. A differential fuzz against the previous behaviour proves the move changed no rule. Clear order is now deterministic.
 
 ### Fixed
-- **Weekly Challenge**: Reaching Bronze no longer ends the run, so Silver, Gold and Legend are within reach. A medal is paid and saved the moment its score is reached, and restarting or leaving a medalled run keeps it.
-- **Progress Across Modes**: A Trial no longer fixes the random seed of the boards played after it, Expedition waves and Weekly runs count for bounties and decrees, leaving the Gauntlet pays like a defeat, and Last Stand works in an Expedition.
-- **Bounties and Clock**: Completed bounties left unclaimed are paid at the next day change and announced once no window hides the message. A save opened while the clock was far ahead no longer freezes daily and weekly content. Streaks, bounty progress and the weekly record survive a clock that is briefly behind.
-- **Save Parsing**: Updated `serde_json` to 1.0.157, which closes three published advisories (RUSTSEC-2026-0649, 0650 and 0659).
-- **Clear Messages**: Board messages wrap inside a phone screen, a lost Gauntlet lists what it paid, and a board that cannot be restarted says why.
 - **Web Fullscreen, Contrast & Mobile Layout Alignment**: Cleaned up pending fullscreen tap listeners on entry/exit and auto-localized Web loader/error copy (EN/FR), fixed Title teal `Windowed` button WCAG AA contrast on spawn and unhover, routed PhoneLandscape flying orbs into side rails, centered victory banners on `board_center_y`, preserved Gauntlet stage geometry across transitions, eliminated 16:9 Fjord backdrop stretch in Portrait, and wrapped narrow PhoneLandscape top bars cleanly.
 - **Fjord Map Buildings**: Buildings fill their sprite box again and stay anchored to their terrain spot on every window size; rebuilt buildings show their tier stars and the chapter dialogue opens after the rise animation.
 - **Board Clearance**: More space is reserved under the Match-3 board so the tool bar no longer overlaps it.
