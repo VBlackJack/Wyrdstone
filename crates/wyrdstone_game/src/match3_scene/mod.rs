@@ -17,6 +17,7 @@
 //! Match-3 2D board rendering, stepped animations, particles, HUD, and mouse + Android touch input.
 
 mod anim;
+mod board_finger;
 mod fury_tip;
 mod hud;
 #[cfg(test)]
@@ -29,13 +30,15 @@ pub use anim::{
     tick_board_animation,
 };
 
+use board_finger::{follow_finger, touch_in_play, BoardFinger, FingerStep};
+
 use crate::audio::{
     cycle_bgm_volume, cycle_sfx_volume, play_sfx, toggle_mute, BgmTrack, SfxKind, SoundBank,
 };
 use crate::fjord_art::FjordTextures;
 use crate::platform::{HapticEvent, HapticKind, HudLayoutMode, SafeAreaInsets};
 use crate::runes_art::RuneTextures;
-use crate::scroll::{PressArm, UiScrollMemory};
+use crate::scroll::{point_inside_node, PressArm, UiScrollMemory};
 use crate::state::{ActiveModal, AppState, GameContext, WeeklyReceipt};
 use crate::theme::*;
 use crate::vfx_art::{VfxTextures, BOARD_FRAME_SLICE_PX};
@@ -46,9 +49,9 @@ use bevy::window::PrimaryWindow;
 use bevy::window::{MonitorSelection, WindowMode};
 use std::collections::{HashMap, HashSet};
 use wyrdstone_core::{
-    format_patron_desc, weekly_medal_name_key, weekly_medal_reward, ActiveTool, Booster, CellPos,
-    ClearPreview, DailyBountyKind, I18nCatalog, LevelOutcome, LevelSession, ResourceBundle, Turn,
-    TurnStep,
+    format_patron_desc, weekly_medal_name_key, weekly_medal_reward, ActiveTool, Booster, Cell,
+    CellPos, ClearPreview, DailyBountyKind, I18nCatalog, LevelOutcome, LevelSession,
+    ResourceBundle, Turn, TurnStep,
 };
 
 pub(super) const PARTICLES_PER_CLEARED_TILE: usize = 9;
@@ -476,7 +479,7 @@ pub struct Match3InputState {
     pub drag_origin_cell: Option<CellPos>,
     pub drag_origin_screen: Option<Vec2>,
     pub drag_highlight_cell: Option<CellPos>,
-    pub active_touch_id: Option<u64>,
+    pub board_finger: Option<BoardFinger>,
     pub tile_size: f32,
     pub cell_step: f32,
     pub board_origin: Vec2,
@@ -2343,11 +2346,135 @@ fn answer_in_tooltip(
     }
 }
 
+/// Every HUD node a finger can land on, where the last layout put it.
+type HudNodeQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static ComputedNode,
+        &'static GlobalTransform,
+        &'static ViewVisibility,
+    ),
+    Or<(With<Button>, With<Match3HudBar>)>,
+>;
+
 type HudBlockerQueries<'w, 's> = (
     Query<'w, 's, &'static Interaction, (Changed<Interaction>, With<Button>)>,
     Query<'w, 's, &'static Interaction, (With<Match3HudBar>, Without<Button>)>,
     TooltipTextQuery<'w, 's>,
+    HudNodeQuery<'w, 's>,
 );
+
+/// Bevy's `Interaction` follows a single cursor, so it cannot tell where a second finger is.
+fn over_hud(point: Vec2, hud_nodes: &HudNodeQuery) -> bool {
+    hud_nodes.iter().any(|(node, transform, visibility)| {
+        visibility.get()
+            && node.size().cmpgt(Vec2::ZERO).all()
+            && point_inside_node(point, node, transform)
+    })
+}
+
+/// True for a rune that can be picked up to be moved.
+fn holds_movable_rune(cell: &Cell) -> bool {
+    !cell.blocked && cell.has_movable_piece()
+}
+
+/// What happened this frame to the finger that plays the board.
+fn board_finger_step(
+    touches: &Touches,
+    ctx: &GameContext,
+    layout: &Match3InputState,
+    (camera, cam_transform): (&Camera, &GlobalTransform),
+    hud_nodes: &HudNodeQuery,
+) -> Option<FingerStep> {
+    let session = ctx.active_session.as_ref()?;
+    let (cols, rows) = (session.board.cols(), session.board.rows());
+    follow_finger(
+        layout.board_finger,
+        touches,
+        |point| over_hud(point, hud_nodes),
+        |point| {
+            camera
+                .viewport_to_world_2d(cam_transform, point)
+                .ok()
+                .and_then(|wp| world_to_cell(wp, cols, rows, layout))
+        },
+        // A tool can strike a chained or frozen cell, so it may aim at any of them.
+        |cell| ctx.armed_tool.is_some() || session.board.get(cell).is_some_and(holds_movable_rune),
+    )
+}
+
+/// Records the step of the finger that plays, and returns where it pressed, where it is now and
+/// whether it lifted.
+#[allow(clippy::too_many_arguments)]
+fn apply_finger_step(
+    step: Option<FingerStep>,
+    commands: &mut Commands,
+    textures: &RuneTextures,
+    ctx: &GameContext,
+    input_state: &mut Match3InputState,
+    drag_highlights: &Query<Entity, With<DragTargetHighlight>>,
+    selection_markers: &Query<Entity, With<SelectionMarker>>,
+    tooltips: &mut Query<(&mut Text, &mut Node), With<Match3TooltipText>>,
+) -> (Option<Vec2>, Option<Vec2>, bool) {
+    match step {
+        Some(FingerStep::Landed {
+            finger,
+            replaces_held,
+        }) => {
+            let replaced = input_state.board_finger.replace(finger);
+            end_drag(commands, ctx, input_state, drag_highlights, tooltips);
+            // A rune held by another finger is never the first half of a swap.
+            let held_cell = replaced.filter(|_| replaces_held).and_then(|f| f.cell);
+            if held_cell.is_some() && input_state.selected == held_cell {
+                input_state.selected = None;
+                update_selection_marker(commands, textures, input_state, selection_markers);
+            }
+            (Some(finger.landed_at), None, false)
+        }
+        Some(FingerStep::Held {
+            finger,
+            at,
+            unheard,
+        }) => {
+            input_state.board_finger = Some(finger);
+            if unheard {
+                end_drag(commands, ctx, input_state, drag_highlights, tooltips);
+            }
+            (None, Some(at), false)
+        }
+        Some(FingerStep::Lifted) => {
+            input_state.board_finger = None;
+            (None, None, true)
+        }
+        None => (None, None, false),
+    }
+}
+
+/// Forgets the drag in progress and what it was previewing.
+fn end_drag(
+    commands: &mut Commands,
+    ctx: &GameContext,
+    input_state: &mut Match3InputState,
+    drag_highlights: &Query<Entity, With<DragTargetHighlight>>,
+    tooltips: &mut Query<(&mut Text, &mut Node), With<Match3TooltipText>>,
+) {
+    input_state.drag_origin_cell = None;
+    input_state.drag_origin_screen = None;
+    // Without a preview the tooltip is not the drag's to clear.
+    if input_state.drag_highlight_cell.take().is_none() {
+        return;
+    }
+    for e in drag_highlights {
+        commands.entity(e).try_despawn();
+    }
+    if ctx.armed_tool.is_none() && !input_state.confirm_loki_shuffle {
+        for (mut t, mut node) in tooltips {
+            t.0.clear();
+            node.display = Display::None;
+        }
+    }
+}
 
 /// Handles both desktop mouse (click + drag) and Android touch (tap + swipe) when the board is idle.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -2366,7 +2493,7 @@ pub fn handle_board_pointer_input(
     drag_highlights: Query<Entity, With<DragTargetHighlight>>,
     selection_markers: Query<Entity, With<SelectionMarker>>,
     kbd_markers: Query<Entity, With<KeyboardCursorMarker>>,
-    (ui_buttons, hud_bars, mut tooltip_q): HudBlockerQueries,
+    (ui_buttons, hud_bars, mut tooltip_q, hud_nodes): HudBlockerQueries,
 ) {
     if matches!(
         input_state.phase,
@@ -2380,6 +2507,11 @@ pub fn handle_board_pointer_input(
         }
         return;
     }
+    // A HUD button or HUD bar pressed this frame owns the mouse click. Fingers are told apart by
+    // where they land, so one resting on the HUD does not silence the others.
+    let hud_pressed = ui_buttons.iter().any(|i| *i == Interaction::Pressed)
+        || hud_bars.iter().any(|i| *i == Interaction::Pressed);
+    let touching = touch_in_play(&touches);
     if !input_state.is_idle()
         || ctx.active_modal == ActiveModal::Help
         || input_state.active_drawer != Match3Drawer::None
@@ -2402,8 +2534,7 @@ pub fn handle_board_pointer_input(
                 input_state.phase,
                 BoardAnimPhase::Falling { .. } | BoardAnimPhase::SwapRevert { .. }
             )
-            && !ui_buttons.iter().any(|i| *i == Interaction::Pressed)
-            && !hud_bars.iter().any(|i| *i == Interaction::Pressed)
+            && (!hud_pressed || touching)
         {
             if let (Ok(window), Ok((camera, cam_transform)), Some(session)) = (
                 windows.get_single(),
@@ -2416,21 +2547,25 @@ pub fn handle_board_pointer_input(
                     .balance
                     .swipe_threshold_px
                     .max(input_state.cell_step * 0.36);
-                let mut buf_press: Option<Vec2> = None;
-                let mut buf_curr: Option<Vec2> = None;
-                let mut buf_rel = false;
-                if let Some(touch) = touches.iter_just_pressed().next() {
-                    input_state.active_touch_id = Some(touch.id());
-                    buf_press = Some(touch.position());
-                } else if let Some(tid) = input_state.active_touch_id {
-                    if let Some(touch) = touches.get_pressed(tid) {
-                        buf_curr = Some(touch.position());
-                    } else {
-                        input_state.active_touch_id = None;
-                        buf_rel = true;
-                    }
-                }
-                if buf_press.is_none() && input_state.active_touch_id.is_none() {
+                let step = board_finger_step(
+                    &touches,
+                    &ctx,
+                    &input_state,
+                    (camera, cam_transform),
+                    &hud_nodes,
+                );
+                let is_touch_event = step.is_some();
+                let (mut buf_press, mut buf_curr, mut buf_rel) = apply_finger_step(
+                    step,
+                    &mut commands,
+                    &textures,
+                    &ctx,
+                    &mut input_state,
+                    &drag_highlights,
+                    &selection_markers,
+                    &mut tooltip_q,
+                );
+                if !is_touch_event && !hud_pressed {
                     if mouse.just_pressed(MouseButton::Left) {
                         buf_press = window.cursor_position();
                     } else if mouse.pressed(MouseButton::Left) {
@@ -2483,10 +2618,8 @@ pub fn handle_board_pointer_input(
         }
         return;
     }
-    // A HUD button or HUD bar pressed this frame owns the click: never let it fall through to the board.
-    if ui_buttons.iter().any(|i| *i == Interaction::Pressed)
-        || hud_bars.iter().any(|i| *i == Interaction::Pressed)
-    {
+    // With no finger in play the press is the mouse's: never let it fall through to the board.
+    if hud_pressed && !touching {
         return;
     }
     let Ok(window) = windows.get_single() else {
@@ -2583,26 +2716,26 @@ pub fn handle_board_pointer_input(
         .balance
         .swipe_threshold_px
         .max(input_state.cell_step * 0.36);
-    let mut pressed_screen: Option<Vec2> = None;
-    let mut current_screen: Option<Vec2> = None;
-    let mut released = false;
-    let mut is_touch_event = false;
+    let step = board_finger_step(
+        &touches,
+        &ctx,
+        &input_state,
+        (camera, cam_transform),
+        &hud_nodes,
+    );
+    let is_touch_event = step.is_some();
+    let (mut pressed_screen, mut current_screen, mut released) = apply_finger_step(
+        step,
+        &mut commands,
+        &textures,
+        &ctx,
+        &mut input_state,
+        &drag_highlights,
+        &selection_markers,
+        &mut tooltip_q,
+    );
 
-    if let Some(touch) = touches.iter_just_pressed().next() {
-        input_state.active_touch_id = Some(touch.id());
-        pressed_screen = Some(touch.position());
-        is_touch_event = true;
-    } else if let Some(tid) = input_state.active_touch_id {
-        is_touch_event = true;
-        if let Some(touch) = touches.get_pressed(tid) {
-            current_screen = Some(touch.position());
-        } else {
-            input_state.active_touch_id = None;
-            released = true;
-        }
-    }
-
-    if pressed_screen.is_none() && input_state.active_touch_id.is_none() && !is_touch_event {
+    if !is_touch_event && !hud_pressed {
         if mouse.just_pressed(MouseButton::Left) {
             pressed_screen = window.cursor_position();
         } else if mouse.pressed(MouseButton::Left) {
@@ -2781,7 +2914,7 @@ pub fn handle_board_pointer_input(
                 }
 
                 let cell_state = ctx.active_session.as_ref().and_then(|s| s.board.get(cell));
-                let playable = cell_state.is_some_and(|c| !c.blocked && c.has_movable_piece());
+                let playable = cell_state.is_some_and(holds_movable_rune);
                 if playable {
                     input_state.selected = Some(cell);
                     input_state.drag_origin_cell = Some(cell);

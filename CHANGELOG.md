@@ -4,6 +4,11 @@ All notable changes to Wyrdstone are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Unwanted Rune Moves**: On the board, a swipe is measured only from the finger that started it, so a second finger landing, moving or lifting no longer moves a rune held by the first.
+- **Ignored Rune Moves**: A finger resting on the bars and buttons around the board, or landing beside the runes, no longer blocks or drops a move made with another finger.
+- **Voyage Swipes**: On the voyage map, two fingers that touch the screen without swiping no longer change the realm, and a second finger landing during a swipe no longer cancels it or turns the page the wrong way.
+
 ## [0.2.2] - 2026-12-22
 
 ### Fixed

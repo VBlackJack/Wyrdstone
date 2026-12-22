@@ -542,7 +542,7 @@ fn scroll_extent(overflow: f32) -> f32 {
     }
 }
 
-fn point_inside_node(pos: Vec2, computed: &ComputedNode, gtf: &GlobalTransform) -> bool {
+pub(crate) fn point_inside_node(pos: Vec2, computed: &ComputedNode, gtf: &GlobalTransform) -> bool {
     let inv = computed.inverse_scale_factor();
     if !inv.is_finite() || inv <= 0.0 {
         return false;

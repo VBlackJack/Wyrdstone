@@ -60,6 +60,8 @@ const BOSS_DISC: (f32, f32, f32) = (0.5, 0.525, 0.68);
 const BOSS_ASPECT: f32 = 208.0 / 196.0;
 
 const SWIPE_MIN_PX: f32 = 70.0;
+/// How many times wider than tall a travel must be to count as a swipe.
+const SWIPE_FLATNESS: f32 = 1.5;
 const TOAST_SECS: f32 = 2.8;
 const PULSE_SPEED: f32 = 2.6;
 const PULSE_AMOUNT: f32 = 0.05;
@@ -273,8 +275,55 @@ pub struct VoyageScreen {
     toast: Option<(String, f32)>,
     /// Chest just opened, shown until dismissed.
     opened_chest: Option<String>,
+    /// Where the mouse was pressed.
     press_at: Option<Vec2>,
+    /// The fingers that landed on this screen and may still swipe.
+    swipers: Vec<u64>,
     press_arm: PressArm,
+}
+
+impl VoyageScreen {
+    /// Returns the swipe of a finger lifted this frame and updates who may still swipe.
+    fn follow_swipers(&mut self, touches: &Touches) -> Option<VoyageAction> {
+        // The smallest id wins: the release order comes from a hash and varies.
+        let swipe = touches
+            .iter_just_released()
+            .filter(|t| {
+                let id = t.id();
+                // A finger that landed and lifted within this frame is not listed yet.
+                self.swipers.contains(&id)
+                    || (touches.just_pressed(id) && touches.get_pressed(id).is_none())
+            })
+            .filter_map(|t| swipe_action(t.distance()).map(|action| (t.id(), action)))
+            .min_by_key(|&(id, _)| id)
+            .map(|(_, action)| action);
+        // One page per gesture: the other fingers of a swipe must lift and land again.
+        if swipe.is_some() {
+            self.swipers.clear();
+        }
+        // Drops lifted and cancelled fingers. An id that landed again is a new finger.
+        self.swipers
+            .retain(|&id| touches.get_pressed(id).is_some() && !touches.just_pressed(id));
+        self.swipers.extend(
+            touches
+                .iter_just_pressed()
+                .map(|t| t.id())
+                .filter(|&id| touches.get_pressed(id).is_some()),
+        );
+        swipe
+    }
+}
+
+/// The realm change asked for by a press that travelled `delta` before its release.
+fn swipe_action(delta: Vec2) -> Option<VoyageAction> {
+    if delta.x.abs() < SWIPE_MIN_PX || delta.x.abs() <= delta.y.abs() * SWIPE_FLATNESS {
+        return None;
+    }
+    Some(if delta.x < 0.0 {
+        VoyageAction::NextRealm
+    } else {
+        VoyageAction::PreviousRealm
+    })
 }
 
 #[derive(Component)]
@@ -531,39 +580,22 @@ pub fn handle_voyage(
         .find(|(e, _, _)| tapped.contains(e))
         .map(|(_, _, a)| a.clone());
 
-    let pointer = touches
-        .iter_just_released()
-        .next()
-        .map(|t| t.position())
-        .or_else(|| window.cursor_position());
-    let pressed = touches
-        .iter_just_pressed()
-        .next()
-        .map(|t| t.position())
-        .or_else(|| {
-            mouse
-                .just_pressed(MouseButton::Left)
-                .then(|| window.cursor_position())
-                .flatten()
-        });
-    if pressed.is_some() {
-        screen.press_at = pressed;
-    }
-    let released =
-        mouse.just_released(MouseButton::Left) || touches.iter_just_released().next().is_some();
-    if released {
-        let from = screen.press_at.take();
-        let overlay = overlay_open(&ctx, &screen);
-        if let (Some(from), Some(to), false) = (from, pointer, overlay) {
-            let delta = to - from;
-            if delta.x.abs() >= SWIPE_MIN_PX && delta.x.abs() > delta.y.abs() * 1.5 {
-                action = Some(if delta.x < 0.0 {
-                    VoyageAction::NextRealm
-                } else {
-                    VoyageAction::PreviousRealm
-                });
-            }
+    if mouse.just_pressed(MouseButton::Left) {
+        if let Some(at) = window.cursor_position() {
+            screen.press_at = Some(at);
         }
+    }
+    let mut swipe = None;
+    if mouse.just_released(MouseButton::Left) {
+        let from = screen.press_at.take();
+        swipe = from
+            .zip(window.cursor_position())
+            .and_then(|(from, to)| swipe_action(to - from));
+    }
+    // Fingers are followed on every frame, whether or not a swipe can change anything.
+    swipe = screen.follow_swipers(&touches).or(swipe);
+    if swipe.is_some() && !overlay_open(&ctx, &screen) {
+        action = swipe;
     }
 
     if action.is_none() {
