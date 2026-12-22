@@ -4,6 +4,10 @@ All notable changes to Wyrdstone are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Won Boards**: A win is saved as soon as its celebration starts, so closing the browser tab, a crash or a forced stop during the animation no longer loses it.
+- **Voyage Taps**: A message that appears or disappears on the voyage map no longer swallows the tap in progress.
+
 ## [0.2.0] - 2026-12-22
 
 ### Added
