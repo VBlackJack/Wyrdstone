@@ -694,9 +694,7 @@ impl GameContext {
     /// the resources and Glory paid, when there were any.
     pub fn forfeit_gauntlet(&mut self) -> Option<(ResourceBundle, u32)> {
         let run = self.active_gauntlet.take()?;
-        let glory =
-            self.city
-                .record_gauntlet_result(run.stages_cleared(), false, &run.total_rewards);
+        let glory = forfeit_payout(&mut self.city, &run);
         (glory > 0 || !run.total_rewards.is_zero()).then_some((run.total_rewards, glory))
     }
 
@@ -943,6 +941,14 @@ impl GameContext {
     }
 
     fn build_save_snapshot(&self) -> SaveData {
+        // A Gauntlet run is not saved. The file holds the city as a retreat would leave it, so
+        // closing the game keeps the pay of the cleared stages. The live run goes on, and the
+        // next save replaces this one, so nothing is paid twice.
+        let mut city = self.city.clone();
+        if let Some(run) = &self.active_gauntlet {
+            city.reset_win_streak();
+            forfeit_payout(&mut city, run);
+        }
         SaveData {
             schema_version: wyrdstone_core::save::SAVE_SCHEMA_VERSION,
             language: self.data.i18n.language(),
@@ -956,7 +962,7 @@ impl GameContext {
             reduced_motion: self.reduced_motion,
             tutorial_step: self.tutorial_step,
             active_expedition: self.active_expedition.clone(),
-            city: self.city.clone(),
+            city,
         }
     }
 
@@ -1633,6 +1639,11 @@ impl GameContext {
     }
 }
 
+/// Pays the cleared stages of a Gauntlet given up, as a defeat would. Returns the Glory paid.
+fn forfeit_payout(city: &mut CityState, run: &GauntletRun) -> u32 {
+    city.record_gauntlet_result(run.stages_cleared(), false, &run.total_rewards)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn load_backup_snapshot(save_path: Option<&std::path::Path>) -> Result<SaveData, &'static str> {
     let Some(backup_path) = resolve_backup_path(save_path) else {
@@ -2133,6 +2144,114 @@ mod defect_tests {
             second.moves_left,
             12 + wyrdstone_core::GAUNTLET_STAGE_BONUS_MOVES + blessing_moves
         );
+    }
+
+    /// Starts a Gauntlet that saves to `dir` and clears `stages` of its bosses.
+    fn gauntlet_saved_after(dir: &TempSaveDir, stages: u32) -> GameContext {
+        let mut ctx = GameContext::for_tests();
+        ctx.save_path = Some(dir.path.join("save.json"));
+        ctx.city.glory = wyrdstone_core::GAUNTLET_UNLOCK_GLORY;
+        ctx.city.stats.win_streak = 4;
+        ctx.start_gauntlet().expect("gauntlet starts");
+        for _ in 0..stages {
+            let rewards = ResourceBundle {
+                gold: 70,
+                ..Default::default()
+            };
+            let run = ctx.active_gauntlet.as_mut().expect("run");
+            assert!(run.advance_after_stage(12, 0, 0, 100, rewards));
+            ctx.advance_gauntlet_stage().expect("next boss");
+        }
+        ctx
+    }
+
+    fn read_save(dir: &TempSaveDir) -> SaveData {
+        let json = std::fs::read_to_string(dir.path.join("save.json")).expect("saved");
+        SaveData::from_json(&json).expect("readable")
+    }
+
+    fn assert_same_pay(saved: &CityState, live: &CityState) {
+        assert_eq!(saved.resources, live.resources);
+        assert_eq!(saved.glory, live.glory);
+        assert_eq!(format!("{:?}", saved.stats), format!("{:?}", live.stats));
+    }
+
+    #[test]
+    fn closing_during_a_gauntlet_keeps_the_pay_of_the_cleared_stages() {
+        let dir = TempSaveDir::new("gauntlet_close");
+        let ctx = gauntlet_saved_after(&dir, 3);
+        let (resources, glory) = (ctx.city.resources, ctx.city.glory);
+
+        // The game closes here: only the file is left.
+        let mut reloaded = GameContext::for_tests();
+        reloaded
+            .apply_imported_save(read_save(&dir))
+            .expect("loads");
+
+        assert!(reloaded.active_gauntlet.is_none());
+        assert_eq!(reloaded.city.resources.gold, resources.gold + 210);
+        assert_eq!(
+            reloaded.city.glory,
+            glory + 3 * wyrdstone_core::GAUNTLET_STAGE_PARTIAL_GLORY
+        );
+        assert_eq!(reloaded.city.stats.best_gauntlet_stage, 3);
+    }
+
+    #[test]
+    fn a_gauntlet_saved_then_ended_is_paid_once() {
+        for ending in ["retreat", "clear"] {
+            let dir = TempSaveDir::new(ending);
+            let mut ctx = gauntlet_saved_after(&dir, 3);
+            let gold = ctx.city.resources.gold;
+            if ending == "retreat" {
+                ctx.abandon_active_session().expect("paid");
+            } else {
+                let run = ctx.active_gauntlet.take().expect("run");
+                ctx.city.record_gauntlet_result(4, true, &run.total_rewards);
+                ctx.persist();
+            }
+            let saved = read_save(&dir);
+            assert_eq!(saved.city.resources.gold, gold + 210, "{ending}");
+            assert_same_pay(&saved.city, &ctx.city);
+        }
+    }
+
+    #[test]
+    fn suspending_and_resuming_leaves_the_live_gauntlet_alone() {
+        let dir = TempSaveDir::new("gauntlet_suspend");
+        let ctx = gauntlet_saved_after(&dir, 2);
+        let city = ctx.city.clone();
+        let mut app = bevy::app::App::new();
+        app.add_event::<bevy::window::AppLifecycle>()
+            .insert_resource(ctx)
+            .add_systems(bevy::app::Update, crate::audio::handle_app_lifecycle);
+        app.world_mut()
+            .send_event(bevy::window::AppLifecycle::WillSuspend);
+        app.update();
+        app.world_mut()
+            .send_event(bevy::window::AppLifecycle::WillResume);
+        app.update();
+
+        let ctx = app.world().resource::<GameContext>();
+        let run = ctx.active_gauntlet.as_ref().expect("run goes on");
+        assert_eq!((run.stage_index, run.total_rewards.gold), (2, 140));
+        assert!(ctx.active_session.is_some());
+        assert_same_pay(&ctx.city, &city);
+        assert_eq!(
+            read_save(&dir).city.resources.gold,
+            city.resources.gold + 140
+        );
+    }
+
+    #[test]
+    fn closing_before_the_first_stage_is_won_saves_what_a_retreat_would() {
+        let dir = TempSaveDir::new("gauntlet_empty");
+        let mut ctx = gauntlet_saved_after(&dir, 0);
+        let (resources, glory) = (ctx.city.resources, ctx.city.glory);
+        let saved = read_save(&dir);
+        assert_eq!((saved.city.resources, saved.city.glory), (resources, glory));
+        assert_eq!(ctx.abandon_active_session(), None);
+        assert_same_pay(&saved.city, &ctx.city);
     }
 
     fn weekly_at_bronze(ctx: &mut GameContext) {
