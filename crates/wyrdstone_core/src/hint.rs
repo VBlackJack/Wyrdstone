@@ -20,6 +20,7 @@
 use crate::balance::{add_pct_u32, BalanceConfig};
 use crate::board::{Board, Booster, CellPos, MatchStepOutcome, RuneType};
 use crate::level::{LevelSession, Objective};
+use crate::retention::{weekly_medal_for_score, WEEKLY_GOLD_MEDAL, WEEKLY_MEDAL_THRESHOLDS};
 
 /// Depth of the only clear the preview resolves.
 const PREVIEW_COMBO_DEPTH: u32 = 1;
@@ -75,6 +76,11 @@ impl Needs {
                 Objective::ReachScore { .. } => needs.score = needs.score.saturating_add(left),
                 Objective::CollectRune { rune, .. } => needs.runes.push((rune, left)),
             }
+        }
+        // The weekly objective stops at Bronze; the run plays on for the next medal.
+        if session.is_weekly_challenge() {
+            let medal = weekly_medal_for_score(session.score).min(WEEKLY_GOLD_MEDAL - 1);
+            needs.score = WEEKLY_MEDAL_THRESHOLDS[usize::from(medal)].saturating_sub(session.score);
         }
         needs
     }
@@ -295,4 +301,29 @@ fn near_ice(board: &Board, pos: CellPos) -> bool {
     .into_iter()
     .flatten()
     .any(|p| board.get(p).is_some_and(|cell| cell.ice_layers > 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::level::LevelDef;
+    use rand::rngs::StdRng;
+    use rand::SeedableRng;
+
+    #[test]
+    fn weekly_score_need_follows_the_next_medal() {
+        let mut session = LevelSession::start_full(
+            LevelDef::weekly_challenge(1),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            None,
+            &mut StdRng::seed_from_u64(1),
+        );
+        let [bronze, silver, gold, _] = WEEKLY_MEDAL_THRESHOLDS;
+        for (score, next) in [(0, bronze), (bronze + 10, silver), (silver, gold)] {
+            session.score = score;
+            assert_eq!(Needs::of(&session).score, next - score);
+        }
+    }
 }
