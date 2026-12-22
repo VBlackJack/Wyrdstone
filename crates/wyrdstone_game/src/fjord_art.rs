@@ -69,7 +69,7 @@ const MAP_ART: [MapArtSource; 6] = [
     },
     MapArtSource {
         id: "longship_dock",
-        width_pct: 14.0,
+        width_pct: 13.4,
         ruin: sprite_bytes!("ruin_longship_dock"),
         humble: Some(sprite_bytes!("map_bldg_longship_dock_1")),
         base: sprite_bytes!("map_bldg_longship_dock"),
@@ -112,8 +112,6 @@ const WONDER_TREES: [(&[u8], f32); 3] = [
     (sprite_bytes!("wonder_yggdrasil_2"), 9.0),
     (sprite_bytes!("wonder_yggdrasil_3"), 12.5),
 ];
-/// Gate of the coming campaign, decoded only when something asks for it.
-const BIFROST_GATE_PNG: &[u8] = sprite_bytes!("bifrost_gate");
 /// Reserved map pin of the campaign: base x, base y and width, in map percentages.
 #[allow(dead_code, reason = "reserved for the campaign pin, not spawned yet")]
 pub const CAMPAIGN_PIN_PCT: (f32, f32, f32) = (66.0, 42.5, 13.0);
@@ -578,19 +576,13 @@ fn wonder_tree_index(stage: u8, max_stage: u8) -> usize {
     (usize::from(stage) * 3 / usize::from(max_stage.max(1))).min(2)
 }
 
-/// Decodes the Bifrost gate of the coming campaign on demand.
-#[allow(dead_code, reason = "reserved for the campaign pin, not spawned yet")]
-pub fn load_bifrost_gate(images: &mut Assets<Image>) -> Handle<Image> {
-    images.add(decode_image(BIFROST_GATE_PNG))
-}
-
 #[cfg(test)]
 mod art_tests {
     use super::*;
 
     #[test]
     fn every_bundled_map_picture_decodes() {
-        let mut pictures = vec![FJORD_MAP_JPG, MATCH3_BG_JPG, BIFROST_GATE_PNG];
+        let mut pictures = vec![FJORD_MAP_JPG, MATCH3_BG_JPG];
         pictures.extend(WONDER_TREES.map(|(bytes, _)| bytes));
         for source in &MAP_ART {
             pictures.extend([Some(source.ruin), Some(source.base)].into_iter().flatten());

@@ -19,7 +19,7 @@
 use super::{
     BuildingBuildAnim, BuildingBuildRing, CityAction, CityRightDrawerPanel, CityTooltipTarget,
     FjordBeaconGlow, FjordEmber, FjordMapBackdrop, FjordMapContainer, FjordSmokePuff,
-    QuestBeaconPin,
+    QuestBeaconPin, EMBER_RISE_PCT, FJORD_MAP_ASPECT, SMOKE_RISE_PCT,
 };
 use crate::fjord_art::{FjordTextures, MapSprite};
 use crate::state::{ActiveModal, GameContext};
@@ -35,7 +35,15 @@ const WONDER_MAP_X_PCT: f32 = 33.2;
 const WONDER_MAP_Y_PCT: f32 = 40.0;
 
 /// Plates pushed sideways, in map percentages, where a neighbour's art reaches under a base.
-const PLATE_NUDGE_PCT: [(&str, f32); 2] = [("longship_dock", -4.0), ("watchtower", 3.5)];
+const PLATE_NUDGE_PCT: [(&str, f32); 2] = [("longship_dock", -4.4), ("watchtower", 3.5)];
+/// Extra plate push on phones only, clear of the action column and of each other.
+const PHONE_NUDGE_PCT: [(&str, f32); 3] = [
+    ("watchtower", -5.0),
+    ("meadery", -1.4),
+    ("longship_dock", -0.8),
+];
+/// Space a pin keeps from the edges of the map.
+const PIN_EDGE_PX: f32 = 4.0;
 /// Smallest width of a pin's touch area.
 const MIN_PIN_TOUCH_PX: f32 = 48.0;
 /// How much wider than its building a name plate may be.
@@ -43,6 +51,11 @@ const PLATE_EXTRA_PX: f32 = 24.0;
 /// Maps shorter than this (phone landscape) use the small plate metrics.
 const COMPACT_MAP_HEIGHT_PX: f32 = 500.0;
 const PLATE_PAD_X_PX: f32 = 4.0;
+/// Phone plate widths of the two pins with little room: Yggdrasil, between the forge and
+/// the great hall, and the watchtower, between the dock and the action column.
+const PHONE_WONDER_PLATE_MAX_PX: f32 = 76.0;
+const PHONE_WATCHTOWER_PLATE_MAX_PX: f32 = 56.0;
+const PHONE_MEADERY_PLATE_MAX_PX: f32 = 90.0;
 const PLATE_BORDER_PX: f32 = 1.0;
 const PLATE_FONT_MAX_PX: f32 = 13.0;
 const PLATE_FONT_MAX_COMPACT_PX: f32 = 11.0;
@@ -62,6 +75,8 @@ const BUBBLE_ICON_PX: f32 = 24.0;
 /// How far the bubble rises above the top of its building.
 const BUBBLE_RISE_PX: f32 = 24.0;
 const BUBBLE_BOB_PX: f32 = 4.0;
+/// Bottom of the top bar that lies over a short map.
+const TOP_BAR_CLEAR_PX: f32 = 46.0;
 const BUBBLE_BOB_SPEED: f32 = 3.0;
 
 const RUIN_GLOW_ALPHA: f32 = 0.55;
@@ -82,11 +97,50 @@ pub struct MapBuildingPin {
     pub aspect: f32,
     /// Sideways offset of the name plate from the sprite centre.
     pub plate_nudge_pct: f32,
+    /// Extra sideways push on a phone, where the action column lies over the map.
+    pub phone_nudge_pct: f32,
+    /// Widest the name plate may be on a phone, where a narrow gap calls for the short name.
+    pub phone_plate_max_px: f32,
+}
+
+impl MapBuildingPin {
+    fn plate_max_px(&self, box_w: f32, compact: bool) -> f32 {
+        if compact {
+            box_w.min(self.phone_plate_max_px)
+        } else {
+            box_w
+        }
+    }
+
+    /// Sideways offset of the name plate from the centre of its building, in pixels.
+    fn plate_shift_px(&self, map_w: f32, map_h: f32) -> f32 {
+        let phone = if map_h < COMPACT_MAP_HEIGHT_PX {
+            self.phone_nudge_pct
+        } else {
+            0.0
+        };
+        (self.plate_nudge_pct + phone) / 100.0 * map_w
+    }
 }
 
 /// Marker on the sprite box of a pin; it is resized with the map.
 #[derive(Component)]
 pub struct MapBuildingStage;
+
+/// Marks the pin button itself, which is only as wide as its sprite so that neighbouring
+/// touch areas stay apart. The plate layer above keeps the wider box.
+#[derive(Component)]
+pub(super) struct PinFootprint;
+
+impl PinLayout {
+    /// Left edge and width of the pin button.
+    fn footprint(&self) -> (f32, f32) {
+        (
+            self.left + (self.box_w - self.sprite_w) * 0.5,
+            self.sprite_w,
+        )
+    }
+}
 
 #[derive(Component)]
 pub(super) struct PinPlate {
@@ -105,6 +159,7 @@ pub(super) struct PinLabel {
 #[derive(Component)]
 pub struct HarvestBubble {
     phase: f32,
+    pin: MapBuildingPin,
 }
 
 /// Soft pulse behind a ruin that can be restored now.
@@ -121,17 +176,31 @@ pub(crate) struct PinLayout {
     pub box_w: f32,
     pub sprite_w: f32,
     pub sprite_h: f32,
+    /// Top of the harvest bubble, relative to the sprite.
+    pub bubble_top: f32,
 }
 
 pub(crate) fn compute_pin_layout(pin: &MapBuildingPin, map_w: f32, map_h: f32) -> PinLayout {
-    let sprite_w = (pin.width_pct / 100.0 * map_w).max(MIN_PIN_TOUCH_PX);
+    // Sprites follow the shorter side, so they never outgrow a map flatter than 16:9.
+    let scale_w = map_w.min(map_h * FJORD_MAP_ASPECT);
+    let sprite_w = (pin.width_pct / 100.0 * scale_w).max(MIN_PIN_TOUCH_PX);
     let sprite_h = sprite_w * pin.aspect;
     let box_w = sprite_w + PLATE_EXTRA_PX;
     let anchor_x = pin.map_x_pct / 100.0 * map_w;
     let anchor_y = pin.map_y_pct / 100.0 * map_h;
+    let max_left = (map_w - box_w - PIN_EDGE_PX).max(PIN_EDGE_PX);
+    let top = (anchor_y - sprite_h).max(PIN_EDGE_PX);
+    // On a short map the top bar lies over the sky; bubbles stay below it.
+    let bubble_top = if map_h < COMPACT_MAP_HEIGHT_PX {
+        let circle_inset = (BUBBLE_HIT_PX - BUBBLE_PX) * 0.5;
+        (TOP_BAR_CLEAR_PX - circle_inset + BUBBLE_BOB_PX - top).max(-BUBBLE_RISE_PX)
+    } else {
+        -BUBBLE_RISE_PX
+    };
     PinLayout {
-        left: (anchor_x - box_w * 0.5).clamp(0.0, (map_w - box_w).max(0.0)),
-        top: (anchor_y - sprite_h).max(0.0),
+        bubble_top,
+        left: (anchor_x - box_w * 0.5).clamp(PIN_EDGE_PX, max_left),
+        top,
         box_w,
         sprite_w,
         sprite_h,
@@ -143,6 +212,21 @@ fn plate_nudge_pct(building_id: &str) -> f32 {
         .iter()
         .find(|(id, _)| *id == building_id)
         .map_or(0.0, |(_, nudge)| *nudge)
+}
+
+fn phone_nudge_pct(building_id: &str) -> f32 {
+    PHONE_NUDGE_PCT
+        .iter()
+        .find(|(id, _)| *id == building_id)
+        .map_or(0.0, |(_, nudge)| *nudge)
+}
+
+fn phone_plate_max_px(building_id: &str) -> f32 {
+    match building_id {
+        "watchtower" => PHONE_WATCHTOWER_PLATE_MAX_PX,
+        "meadery" => PHONE_MEADERY_PLATE_MAX_PX,
+        _ => f32::INFINITY,
+    }
 }
 
 /// Locale key of the short name a plate falls back to.
@@ -209,7 +293,8 @@ impl PinLabel {
             self.full.chars().count(),
             self.short.chars().count(),
             self.pips,
-            layout.box_w,
+            self.pin
+                .plate_max_px(layout.box_w, map_h < COMPACT_MAP_HEIGHT_PX),
             map_h < COMPACT_MAP_HEIGHT_PX,
         );
         (if use_short { &self.short } else { &self.full }, font)
@@ -223,6 +308,7 @@ type PinQuery<'w, 's> = Query<
         &'static MapBuildingPin,
         &'static mut Node,
         &'static Children,
+        Has<PinFootprint>,
     ),
     (
         Without<FjordMapContainer>,
@@ -258,6 +344,20 @@ type PlateQuery<'w, 's> = Query<
     ),
 >;
 
+type BubbleQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static HarvestBubble, &'static mut Node),
+    (
+        Without<MapBuildingPin>,
+        Without<FjordMapContainer>,
+        Without<FjordMapBackdrop>,
+        Without<CityRightDrawerPanel>,
+        Without<MapBuildingStage>,
+        Without<PinPlate>,
+    ),
+>;
+
 /// Every map node that follows the map size.
 #[derive(SystemParam)]
 pub struct PinNodes<'w, 's> {
@@ -265,15 +365,21 @@ pub struct PinNodes<'w, 's> {
     stages: StageQuery<'w, 's>,
     plates: PlateQuery<'w, 's>,
     labels: Query<'w, 's, (&'static PinLabel, &'static mut Text, &'static mut TextFont)>,
+    bubbles: BubbleQuery<'w, 's>,
 }
 
 impl PinNodes<'_, '_> {
     pub(super) fn relayout(&mut self, map_w: f32, map_h: f32) {
-        for (pin, mut node, children) in &mut self.pins {
+        for (pin, mut node, children, is_button) in &mut self.pins {
             let layout = compute_pin_layout(pin, map_w, map_h);
-            node.left = Val::Px(layout.left);
+            let (left, width) = if is_button {
+                layout.footprint()
+            } else {
+                (layout.left, layout.box_w)
+            };
+            node.left = Val::Px(left);
             node.top = Val::Px(layout.top);
-            node.width = Val::Px(layout.box_w);
+            node.width = Val::Px(width);
             let mut stages = self.stages.iter_many_mut(children);
             while let Some(mut stage) = stages.fetch_next() {
                 stage.width = Val::Px(layout.sprite_w);
@@ -282,7 +388,10 @@ impl PinNodes<'_, '_> {
         }
         for (plate, mut node) in &mut self.plates {
             node.max_width = Val::Px(compute_pin_layout(&plate.pin, map_w, map_h).box_w);
-            node.left = Val::Px(plate.pin.plate_nudge_pct / 100.0 * map_w);
+            node.left = Val::Px(plate.pin.plate_shift_px(map_w, map_h));
+        }
+        for (bubble, mut node) in &mut self.bubbles {
+            node.top = Val::Px(compute_pin_layout(&bubble.pin, map_w, map_h).bubble_top);
         }
         for (label, mut text, mut font) in &mut self.labels {
             let (name, size) = label.fitted(map_w, map_h);
@@ -382,7 +491,7 @@ fn spawn_overlay(map: &mut ChildBuilder, view: &MapView, overlay: PinOverlay) {
             ))
             .with_children(|stage| {
                 if let Some(building) = harvest {
-                    spawn_harvest_bubble(stage, view, building);
+                    spawn_harvest_bubble(stage, view, anchor, building);
                 }
             });
             spawn_plate(cap, view, anchor, layout, action, tooltip, style);
@@ -408,6 +517,15 @@ fn pin_node(layout: PinLayout) -> Node {
         flex_direction: FlexDirection::Column,
         align_items: AlignItems::Center,
         ..default()
+    }
+}
+
+fn button_node(layout: PinLayout) -> Node {
+    let (left, width) = layout.footprint();
+    Node {
+        left: Val::Px(left),
+        width: Val::Px(width),
+        ..pin_node(layout)
     }
 }
 
@@ -469,8 +587,8 @@ fn spawn_plate(
         CityTooltipTarget(tooltip),
         PinPlate { pin: anchor },
         Node {
-            left: Val::Px(anchor.plate_nudge_pct / 100.0 * view.map_w),
-            max_width: Val::Px(layout.box_w),
+            left: Val::Px(anchor.plate_shift_px(view.map_w, view.map_h)),
+            max_width: Val::Px(anchor.plate_max_px(layout.box_w, compact)),
             align_items: AlignItems::Center,
             column_gap: Val::Px(PLATE_GAP_PX),
             padding: UiRect::axes(Val::Px(PLATE_PAD_X_PX), Val::Px(1.0)),
@@ -542,7 +660,12 @@ fn harvest_icon(vfx: &VfxTextures, yields: ResourceBundle) -> Handle<Image> {
     .map_or_else(|| vfx.icon_gold.clone(), |(_, icon)| icon.clone())
 }
 
-fn spawn_harvest_bubble(stage: &mut ChildBuilder, view: &MapView, b: &BuildingDef) {
+fn spawn_harvest_bubble(
+    stage: &mut ChildBuilder,
+    view: &MapView,
+    anchor: MapBuildingPin,
+    b: &BuildingDef,
+) {
     stage
         .spawn((
             Button,
@@ -550,10 +673,11 @@ fn spawn_harvest_bubble(stage: &mut ChildBuilder, view: &MapView, b: &BuildingDe
             CityTooltipTarget(view.ctx.data.i18n.t("city.harvest.ready").to_string()),
             HarvestBubble {
                 phase: b.map_x_pct * 0.2,
+                pin: anchor,
             },
             Node {
                 position_type: PositionType::Absolute,
-                top: Val::Px(-BUBBLE_RISE_PX),
+                top: Val::Px(compute_pin_layout(&anchor, view.map_w, view.map_h).bubble_top),
                 left: Val::Percent(50.0),
                 margin: UiRect::left(Val::Px(-BUBBLE_HIT_PX * 0.5)),
                 width: Val::Px(BUBBLE_HIT_PX),
@@ -594,58 +718,117 @@ fn spawn_harvest_bubble(stage: &mut ChildBuilder, view: &MapView, b: &BuildingDe
         });
 }
 
+const EMBERS_PER_BUILDING: usize = 3;
+const PUFFS_PER_CHIMNEY: usize = 3;
+const EMBER_PX: f32 = 4.0;
+const PUFF_PX: f32 = 16.0;
+const BEACON_W_PCT: f32 = 44.0;
+const BEACON_H_PCT: f32 = 20.0;
+
+/// Where the fires and chimneys are painted on a sprite, in percent of its width and height.
+#[derive(Default)]
+struct Hearth {
+    chimneys: &'static [(f32, f32)],
+    fires: &'static [(f32, f32)],
+    beacon: Option<(f32, f32)>,
+}
+
+fn hearth(building_id: &str, tier: u32) -> Hearth {
+    let smoke = |chimneys| Hearth {
+        chimneys,
+        ..Hearth::default()
+    };
+    let flames = |fires| Hearth {
+        fires,
+        ..Hearth::default()
+    };
+    let tower = |fires: &'static [(f32, f32)]| Hearth {
+        fires,
+        beacon: fires.first().copied(),
+        ..Hearth::default()
+    };
+    match (building_id, tier) {
+        ("forge", 1) => Hearth {
+            chimneys: &[(63.0, 9.0)],
+            fires: &[(77.0, 71.0)],
+            beacon: None,
+        },
+        ("forge", 2) => Hearth {
+            chimneys: &[(64.0, 8.5)],
+            fires: &[(75.0, 70.0)],
+            beacon: None,
+        },
+        ("forge", _) => Hearth {
+            chimneys: &[(65.0, 7.5)],
+            fires: &[(78.0, 70.0)],
+            beacon: None,
+        },
+        ("meadery", 1) => smoke(&[(62.5, 19.0)]),
+        ("meadery", 2) => smoke(&[(44.0, 18.0), (65.0, 14.0)]),
+        ("meadery", _) => smoke(&[(40.0, 18.0), (58.0, 14.0)]),
+        ("great_hall", 1) => flames(&[(11.0, 72.0)]),
+        ("great_hall", 2) => flames(&[(6.0, 79.0), (29.0, 92.0)]),
+        ("great_hall", _) => flames(&[(8.0, 84.0), (31.0, 91.0)]),
+        ("watchtower", 1) => tower(&[(40.0, 35.0)]),
+        ("watchtower", 2) => tower(&[(47.0, 31.0)]),
+        ("watchtower", _) => tower(&[(45.0, 26.0)]),
+        _ => Hearth::default(),
+    }
+}
+
+/// A dot of `size` pixels centred on a point of the sprite.
+fn dot_node(x_pct: f32, y_pct: f32, size: f32) -> Node {
+    Node {
+        position_type: PositionType::Absolute,
+        left: Val::Percent(x_pct),
+        top: Val::Percent(y_pct),
+        margin: UiRect {
+            left: Val::Px(-size * 0.5),
+            top: Val::Px(-size * 0.5),
+            ..default()
+        },
+        width: Val::Px(size),
+        height: Val::Px(size),
+        ..default()
+    }
+}
+
 /// Ambient sparks, chimney smoke and beacon fire of a rebuilt building.
-fn spawn_building_life(image: &mut ChildBuilder, vfx: &VfxTextures, b: &BuildingDef) {
-    for k in 0..3usize {
-        let base_x = 24.0 + k as f32 * 24.0;
-        let start_y = 66.0 - (k as f32 * 16.0);
+fn spawn_building_life(image: &mut ChildBuilder, vfx: &VfxTextures, b: &BuildingDef, tier: u32) {
+    let hearth = hearth(&b.id, tier);
+    for (k, &(x, y)) in (0..EMBERS_PER_BUILDING).zip(hearth.fires.iter().cycle()) {
+        let start_y = y - k as f32 * EMBER_RISE_PCT / EMBERS_PER_BUILDING as f32;
         image.spawn((
             FjordEmber {
-                base_x_pct: base_x,
+                source_y_pct: y,
+                base_x_pct: x,
                 base_y_pct: start_y,
                 y_pct: start_y,
                 phase: k as f32 * 2.1 + b.map_x_pct * 0.1,
             },
             ImageNode::new(vfx.soft_orb.clone()).with_color(Color::srgba(1.0, 0.78, 0.28, 0.85)),
-            Node {
-                position_type: PositionType::Absolute,
-                left: Val::Percent(base_x),
-                top: Val::Percent(start_y),
-                width: Val::Px(5.0),
-                height: Val::Px(5.0),
-                ..default()
-            },
+            dot_node(x, start_y, EMBER_PX),
             PickingBehavior::IGNORE,
         ));
     }
-    if matches!(
-        b.id.as_str(),
-        "forge" | "meadery" | wyrdstone_core::HUB_BUILDING_ID
-    ) {
-        for s in 0..3usize {
-            let sx = 46.0 + (s as f32 - 1.0) * 6.0;
-            let sy = 14.0 - s as f32 * 10.0;
+    for (chimney, &(x, y)) in hearth.chimneys.iter().enumerate() {
+        for s in 0..PUFFS_PER_CHIMNEY {
+            let start_y = y - s as f32 * SMOKE_RISE_PCT / PUFFS_PER_CHIMNEY as f32;
             image.spawn((
                 FjordSmokePuff {
-                    base_y_pct: sy,
-                    y_pct: sy,
-                    phase: s as f32 * 2.1 + b.map_x_pct * 0.08,
+                    source_y_pct: y,
+                    base_y_pct: start_y,
+                    y_pct: start_y,
+                    phase: (chimney + s) as f32 * 2.1 + b.map_x_pct * 0.08,
                 },
                 ImageNode::new(vfx.soft_orb.clone())
                     .with_color(Color::srgba(0.84, 0.88, 0.94, 0.24)),
-                Node {
-                    position_type: PositionType::Absolute,
-                    left: Val::Percent(sx),
-                    top: Val::Percent(sy),
-                    width: Val::Px(16.0),
-                    height: Val::Px(16.0),
-                    ..default()
-                },
+                dot_node(x, start_y, PUFF_PX),
                 PickingBehavior::IGNORE,
             ));
         }
     }
-    if b.id == "watchtower" {
+    if let Some((x, y)) = hearth.beacon {
         image.spawn((
             FjordBeaconGlow {
                 phase: b.map_y_pct * 0.1,
@@ -653,10 +836,10 @@ fn spawn_building_life(image: &mut ChildBuilder, vfx: &VfxTextures, b: &Building
             ImageNode::new(vfx.soft_orb.clone()).with_color(Color::srgba(1.0, 0.66, 0.20, 0.58)),
             Node {
                 position_type: PositionType::Absolute,
-                left: Val::Percent(30.0),
-                top: Val::Percent(12.0),
-                width: Val::Percent(40.0),
-                height: Val::Percent(20.0),
+                left: Val::Percent(x - BEACON_W_PCT * 0.5),
+                top: Val::Percent(y - BEACON_H_PCT * 0.5),
+                width: Val::Percent(BEACON_W_PCT),
+                height: Val::Percent(BEACON_H_PCT),
                 ..default()
             },
             PickingBehavior::IGNORE,
@@ -772,6 +955,8 @@ fn spawn_building_pin<'a>(
         width_pct: sprite.width_pct,
         aspect: sprite.aspect,
         plate_nudge_pct: plate_nudge_pct(&b.id),
+        phone_nudge_pct: phone_nudge_pct(&b.id),
+        phone_plate_max_px: phone_plate_max_px(&b.id),
     };
     let layout = compute_pin_layout(&anchor, view.map_w, view.map_h);
     let unlocked = ctx.city.is_building_unlocked(b);
@@ -797,7 +982,8 @@ fn spawn_building_pin<'a>(
         Button,
         action.clone(),
         CityTooltipTarget(tooltip.clone()),
-        pin_node(layout),
+        PinFootprint,
+        button_node(layout),
         BackgroundColor(Color::NONE),
     ))
     .with_children(|pin| {
@@ -834,7 +1020,7 @@ fn spawn_building_pin<'a>(
                 }
                 spawn_sprite(stage, sprite, tint, just_built, |image| {
                     if tier > 0 {
-                        spawn_building_life(image, view.vfx, b);
+                        spawn_building_life(image, view.vfx, b, tier);
                     }
                 });
             });
@@ -888,6 +1074,8 @@ fn spawn_wonder_pin(map: &mut ChildBuilder, view: &MapView) -> PinOverlay<'stati
         width_pct: sprite.width_pct,
         aspect: sprite.aspect,
         plate_nudge_pct: 0.0,
+        phone_nudge_pct: 0.0,
+        phone_plate_max_px: PHONE_WONDER_PLATE_MAX_PX,
     };
     let layout = compute_pin_layout(&anchor, view.map_w, view.map_h);
     let progress = [
@@ -911,7 +1099,8 @@ fn spawn_wonder_pin(map: &mut ChildBuilder, view: &MapView) -> PinOverlay<'stati
         Button,
         action.clone(),
         CityTooltipTarget(tip.clone()),
-        pin_node(layout),
+        PinFootprint,
+        button_node(layout),
         BackgroundColor(Color::NONE),
     ))
     .with_children(|pin| {
@@ -952,21 +1141,28 @@ fn spawn_wonder_pin(map: &mut ChildBuilder, view: &MapView) -> PinOverlay<'stati
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::city_ui::compute_fjord_canvas_size;
+    use crate::city_ui::{
+        compute_fjord_canvas_size, compute_portrait_map_top_px, landscape_quest_card_span,
+        PORTRAIT_TOP_BAR_ESTIMATE_PX,
+    };
     use crate::fjord_art::init_fjord_textures;
+    use crate::platform::SafeAreaInsets;
     use bevy::ecs::system::RunSystemOnce;
+    use wyrdstone_core::EndlessDecreeKind;
     use wyrdstone_core::{GameDataBundle, Language};
 
     /// Window sizes the map is designed for, plus the smallest ones it must survive.
-    const REVIEWED: [(f32, f32, bool); 4] = [
+    const REVIEWED: [(f32, f32, bool); 7] = [
+        (640.0, 360.0, false),
+        (1280.0, 720.0, false),
+        (1366.0, 768.0, false),
         (1360.0, 860.0, false),
         (1920.0, 1080.0, false),
         (412.0, 892.0, true),
         (844.0, 390.0, false),
     ];
-    const ALSO_ANCHORED: [(f32, f32, bool); 5] = [
+    const ALSO_ANCHORED: [(f32, f32, bool); 4] = [
         (3440.0, 1440.0, false),
-        (640.0, 360.0, false),
         (915.0, 412.0, false),
         (360.0, 640.0, true),
         (700.0, 900.0, true),
@@ -1059,12 +1255,12 @@ mod tests {
             full.chars().count(),
             short.chars().count(),
             pips,
-            layout.box_w,
+            anchor.plate_max_px(layout.box_w, compact),
             compact,
         );
         let chars = if use_short { short } else { full }.chars().count();
         let plate_w = (chars as f32 * font * GLYPH_ADVANCE_EM + plate_chrome_px(pips, compact))
-            .min(layout.box_w);
+            .min(anchor.plate_max_px(layout.box_w, compact));
         let center = layout.left + layout.box_w * 0.5;
         let base = layout.top + layout.sprite_h;
         Placed {
@@ -1076,14 +1272,14 @@ mod tests {
                 h: layout.sprite_h,
             },
             plate: Rect4 {
-                x: center + anchor.plate_nudge_pct / 100.0 * map.0 - plate_w * 0.5,
+                x: center + anchor.plate_shift_px(map.0, map.1) - plate_w * 0.5,
                 y: base,
                 w: plate_w,
                 h: font * PLATE_LINE + PLATE_PAD_Y,
             },
             bubble: (pips > 0).then_some(Rect4 {
                 x: center - BUBBLE_PX * 0.5,
-                y: layout.top - BUBBLE_RISE_PX + (BUBBLE_HIT_PX - BUBBLE_PX) * 0.5,
+                y: layout.top + layout.bubble_top + (BUBBLE_HIT_PX - BUBBLE_PX) * 0.5,
                 w: BUBBLE_PX,
                 h: BUBBLE_PX,
             }),
@@ -1105,6 +1301,8 @@ mod tests {
                     width_pct: sprite.width_pct,
                     aspect: sprite.aspect,
                     plate_nudge_pct: plate_nudge_pct(&b.id),
+                    phone_nudge_pct: phone_nudge_pct(&b.id),
+                    phone_plate_max_px: phone_plate_max_px(&b.id),
                 };
                 let full = data.i18n.t(&b.name_key);
                 let short = data.i18n.t(short_name_key(&b.id));
@@ -1119,6 +1317,8 @@ mod tests {
             width_pct: sprite.width_pct,
             aspect: sprite.aspect,
             plate_nudge_pct: 0.0,
+            phone_nudge_pct: 0.0,
+            phone_plate_max_px: PHONE_WONDER_PLATE_MAX_PX,
         };
         let progress = [
             ("stage", stage.to_string()),
@@ -1225,5 +1425,502 @@ mod tests {
             }
         }
         assert!(clashes.is_empty(), "{clashes:#?}");
+    }
+
+    const MIN_LANDSCAPE_MAP_WIDTH_PX: f32 = 1336.0;
+    const MIN_LANDSCAPE_MAP_HEIGHT_PX: f32 = 500.0;
+    const TOP_TIER: u32 = 3;
+
+    /// Footprint of a pin: its sprite box and its name plate as drawn, longest of EN and FR.
+    struct Footprint {
+        name: String,
+        rects: [Rect4; 2],
+    }
+
+    fn footprints(world: &World, tier: u32, map: (f32, f32)) -> Vec<Footprint> {
+        village(world, Language::En, tier, map)
+            .into_iter()
+            .zip(village(world, Language::Fr, tier, map))
+            .map(|(en, fr)| {
+                let x = en.plate.x.min(fr.plate.x);
+                let plate = Rect4 {
+                    x,
+                    y: en.plate.y,
+                    w: (en.plate.x + en.plate.w).max(fr.plate.x + fr.plate.w) - x,
+                    h: en.plate.h.max(fr.plate.h),
+                };
+                Footprint {
+                    name: en.name,
+                    rects: [en.sprite, plate],
+                }
+            })
+            .collect()
+    }
+
+    /// Collects every pair of pins that touches, so a failure names them all.
+    fn overlapping_pairs(pins: &[Footprint]) -> Vec<String> {
+        let mut pairs = Vec::new();
+        for (i, a) in pins.iter().enumerate() {
+            for b in &pins[i + 1..] {
+                if a.rects
+                    .iter()
+                    .any(|r| b.rects.iter().any(|other| r.overlaps(other)))
+                {
+                    pairs.push(format!("{} / {}", a.name, b.name));
+                }
+            }
+        }
+        pairs
+    }
+
+    fn assert_anchored(pins: &[Footprint], map: (f32, f32), at: &str) {
+        let data = GameDataBundle::load_bundled(Language::En).expect("bundled data must parse");
+        for (pin, b) in pins.iter().zip(&data.buildings) {
+            let sprite = &pin.rects[0];
+            let center = sprite.x + sprite.w * 0.5;
+            let base = sprite.y + sprite.h;
+            assert!(
+                (center - b.map_x_pct / 100.0 * map.0).abs() <= 1.0,
+                "{} drifted horizontally on {at}",
+                b.id
+            );
+            assert!(
+                (base - b.map_y_pct / 100.0 * map.1).abs() <= 1.0,
+                "{} drifted vertically on {at}",
+                b.id
+            );
+        }
+    }
+
+    fn assert_inside(pins: &[Footprint], map: (f32, f32), min_top: f32, at: &str) {
+        for pin in pins {
+            for area in &pin.rects {
+                assert!(
+                    area.x >= PIN_EDGE_PX && area.x + area.w <= map.0,
+                    "{} leaves {at} horizontally",
+                    pin.name
+                );
+                assert!(
+                    area.y >= min_top && area.y + area.h <= map.1,
+                    "{} leaves {at} vertically (top={}, bottom={})",
+                    pin.name,
+                    area.y,
+                    area.y + area.h
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn portrait_pins_never_overlap() {
+        let world = art_world();
+        for &(win_w, win_h) in &[
+            (360.0_f32, 560.0_f32),
+            (360.0, 640.0),
+            (390.0, 844.0),
+            (412.0, 915.0),
+            (700.0, 900.0),
+        ] {
+            let map = compute_fjord_canvas_size(win_w, win_h, true);
+            assert!(
+                ((map.0 / map.1) - FJORD_MAP_ASPECT).abs() < 0.02,
+                "portrait canvas at {win_w}x{win_h} must keep 16:9 ratio, got {map:?}"
+            );
+            let at = format!("portrait {win_w}x{win_h}");
+            let placed = footprints(&world, TOP_TIER, map);
+            assert_anchored(&placed, map, &at);
+            assert_inside(&placed, map, PIN_EDGE_PX, &at);
+            let pairs = overlapping_pairs(&placed);
+            assert!(pairs.is_empty(), "{at}: {pairs:?}");
+        }
+    }
+
+    #[test]
+    fn landscape_tier3_pins_stay_within_map_and_separated() {
+        let world = art_world();
+        let map = (MIN_LANDSCAPE_MAP_WIDTH_PX, MIN_LANDSCAPE_MAP_HEIGHT_PX);
+        let placed = footprints(&world, TOP_TIER, map);
+        assert_inside(&placed, map, PIN_EDGE_PX, "landscape");
+        let pairs = overlapping_pairs(&placed);
+        assert!(pairs.is_empty(), "{pairs:?}");
+    }
+
+    #[test]
+    fn landscape_buildings_keep_identical_relative_positions_across_resolutions() {
+        for &(win_w, win_h, exp_w, exp_h) in &[
+            (1280.0_f32, 720.0_f32, 1280.0_f32, 720.0_f32),
+            (1920.0, 1080.0, 1920.0, 1080.0),
+            (2560.0, 1440.0, 2560.0, 1440.0),
+            (3440.0, 1440.0, 2560.0, 1440.0),
+        ] {
+            let (cw, ch) = compute_fjord_canvas_size(win_w, win_h, false);
+            assert!((cw - exp_w).abs() < 0.5, "{cw} != {exp_w}");
+            assert!((ch - exp_h).abs() < 0.5, "{ch} != {exp_h}");
+        }
+
+        let world = art_world();
+        let base = compute_fjord_canvas_size(1920.0, 1080.0, false);
+        let hd = compute_fjord_canvas_size(1280.0, 720.0, false);
+        let uw = compute_fjord_canvas_size(3440.0, 1440.0, false);
+        let at_size = |map| footprints(&world, TOP_TIER, map);
+        let (on_base, on_hd, on_uw) = (at_size(base), at_size(hd), at_size(uw));
+        for ((b, h), u) in on_base.iter().zip(&on_hd).zip(&on_uw) {
+            let relative = |p: &Footprint, map: (f32, f32)| {
+                [
+                    (p.rects[0].x + p.rects[0].w * 0.5) / map.0,
+                    (p.rects[0].y + p.rects[0].h) / map.1,
+                    p.rects[0].w / map.0,
+                ]
+            };
+            let expected = relative(b, base);
+            for other in [relative(h, hd), relative(u, uw)] {
+                for (a, o) in expected.iter().zip(other) {
+                    assert!((a - o).abs() < 0.002, "{}: {a} != {o}", b.name);
+                }
+            }
+        }
+        assert_inside(&on_uw, uw, PIN_EDGE_PX, "ultrawide");
+        let pairs = overlapping_pairs(&on_uw);
+        assert!(pairs.is_empty(), "ultrawide: {pairs:?}");
+    }
+
+    #[test]
+    fn wonder_pin_never_overlaps_buildings_or_hud() {
+        let world = art_world();
+        let portrait = compute_fjord_canvas_size(390.0, 844.0, true);
+        for &(map, is_portrait) in &[
+            (
+                (MIN_LANDSCAPE_MAP_WIDTH_PX, MIN_LANDSCAPE_MAP_HEIGHT_PX),
+                false,
+            ),
+            ((1280.0, 720.0), false),
+            ((1920.0, 1080.0), false),
+            ((2560.0, 1440.0), false),
+            (portrait, true),
+        ] {
+            let at = format!("{map:?} (portrait={is_portrait})");
+            let placed = footprints(&world, TOP_TIER, map);
+            assert_inside(&placed, map, PIN_EDGE_PX, &at);
+            let wonder = placed.last().expect("the wonder pin");
+            if !is_portrait {
+                // Keep top of Wonder clear of the top HUD bar strip.
+                for rect in &wonder.rects {
+                    assert!(
+                        rect.y > 64.0,
+                        "wonder top={} at {at} intrudes into HUD bar",
+                        rect.y
+                    );
+                }
+            }
+            let pairs = overlapping_pairs(&placed);
+            assert!(pairs.is_empty(), "{at}: {pairs:?}");
+        }
+    }
+
+    #[test]
+    fn phone_landscape_pins_and_wonder_never_overlap_or_clip() {
+        let world = art_world();
+        for &(win_w, win_h) in &[
+            (640.0_f32, 360.0_f32),
+            (667.0, 375.0),
+            (844.0, 390.0),
+            (915.0, 412.0),
+        ] {
+            let map = compute_fjord_canvas_size(win_w, win_h, false);
+            let at = format!("PhoneLandscape {win_w}x{win_h}");
+            let placed = footprints(&world, TOP_TIER, map);
+            assert_inside(&placed, map, 48.0, &at);
+            let pairs = overlapping_pairs(&placed);
+            assert!(pairs.is_empty(), "{at}: {pairs:?}");
+        }
+    }
+
+    #[test]
+    fn fires_and_chimneys_sit_on_the_painted_sprite() {
+        let world = art_world();
+        let images = world.resource::<Assets<Image>>();
+        let art = world.resource::<FjordTextures>();
+        let data = GameDataBundle::load_bundled(Language::En).expect("bundled data must parse");
+        for b in &data.buildings {
+            for tier in 1..=TOP_TIER {
+                let sprite = art.map_art(&b.id).expect("art per building").sprite(tier);
+                let image = images.get(&sprite.image).expect("decoded sprite");
+                let hearth = hearth(&b.id, tier);
+                for &(x, y) in hearth.chimneys.iter().chain(hearth.fires) {
+                    let px = (x / 100.0 * image.width() as f32) as usize;
+                    let py = (y / 100.0 * image.height() as f32) as usize;
+                    let alpha = image.data[(py * image.width() as usize + px) * 4 + 3];
+                    assert!(alpha >= OPAQUE, "{} tier {tier} at ({x}, {y})", b.id);
+                }
+            }
+        }
+    }
+
+    /// The card's chrome, as `goal_card` lays it out: padding and border around the content.
+    const CARD_PAD: (f32, f32) = (10.0, 7.0);
+    const PHONE_CARD_PAD: (f32, f32) = (6.0, 3.0);
+    const PORTRAIT_CARD_PAD: (f32, f32) = (8.0, 4.0);
+    const CARD_BORDER_PX: f32 = 1.5;
+    const CARD_GAP_PX: f32 = 8.0;
+    const BUTTON_PAD_PX: f32 = 24.0;
+    /// Bar and counter under the text, with their margin.
+    const CARD_PROGRESS_PX: f32 = 2.0 + FONT_SMALL * 1.2;
+    const CHIP_PAD_PX: f32 = 14.0;
+
+    fn text_px(text: &str) -> f32 {
+        text.chars().count() as f32 * FONT_SMALL * GLYPH_ADVANCE_EM
+    }
+
+    /// Height of the tallest card the data can produce, in either language.
+    fn tallest_card_px(width: f32, mode: CardMode) -> f32 {
+        let (pad_x, pad_y) = match mode {
+            CardMode::Desktop => CARD_PAD,
+            CardMode::Phone => PHONE_CARD_PAD,
+            CardMode::Portrait => PORTRAIT_CARD_PAD,
+        };
+        let portrait = match mode {
+            CardMode::Desktop => 38.0 + CARD_GAP_PX,
+            CardMode::Phone | CardMode::Portrait => 0.0,
+        };
+        let line = FONT_SMALL * PLATE_LINE;
+        let lines = |text: &str, room: f32| (text_px(text) / room).ceil().max(1.0) * line;
+        let mut tallest = MIN_TOUCH_TARGET_PX;
+        for lang in [Language::En, Language::Fr] {
+            let data = GameDataBundle::load_bundled(lang).expect("bundled data must parse");
+            let i18n = &data.i18n;
+            let button = ["claim", "open", "go", "play"]
+                .iter()
+                .map(|key| text_px(i18n.t(&format!("city.goal.{key}"))) + BUTTON_PAD_PX)
+                .fold(MIN_TOUCH_TARGET_PX, f32::max);
+            let room = width - 2.0 * (pad_x + CARD_BORDER_PX) - button - CARD_GAP_PX;
+            let chip = text_px(&i18n.t_fmt(
+                "city.goal.quest_chip",
+                &[("cur", "99".to_string()), ("target", "99".to_string())],
+            )) + CHIP_PAD_PX;
+
+            // A goal with a speaker: a quest, or an endless decree.
+            let mut told: Vec<(String, String)> = data
+                .quests
+                .iter()
+                .map(|q| (i18n.t(&q.title_key).into(), i18n.t(&q.desc_key).into()))
+                .collect();
+            for index in 0..6 {
+                let kind = EndlessDecreeKind::from_index(index);
+                told.push((
+                    i18n.t_fmt("city.decree.banner", &[("num", "999".to_string())]),
+                    i18n.t_fmt(kind.desc_key(), &[("target", "9999".to_string())]),
+                ));
+            }
+            for (title, detail) in &told {
+                let room = room - portrait;
+                // A landscape phone keeps the detail and drops the title.
+                let head = match mode {
+                    CardMode::Phone => 0.0,
+                    _ => lines(title, room) + 1.0,
+                };
+                tallest = tallest.max(head + lines(detail, room) + 1.0 + CARD_PROGRESS_PX);
+            }
+
+            // A plain goal: a title, with the set-aside quest beside it on desktop.
+            let mut plain: Vec<String> = [
+                "tribute",
+                "bounties",
+                "feats",
+                "collections",
+                "daily",
+                "wonder",
+            ]
+            .iter()
+            .map(|key| i18n.t(&format!("city.goal.{key}")).to_string())
+            .collect();
+            for b in &data.buildings {
+                let name = i18n.t(&b.name_key).to_string();
+                plain.push(i18n.t_fmt("city.goal.upgrade", &[("building", name)]));
+            }
+            for boss in &data.bosses {
+                let name = i18n.t(&boss.name_key).to_string();
+                plain.push(i18n.t_fmt("city.goal.boss", &[("boss", name)]));
+            }
+            let title_room = match mode {
+                CardMode::Desktop => room - chip - 6.0,
+                _ => room,
+            };
+            for title in &plain {
+                tallest = tallest.max(lines(title, title_room) + 1.0 + CARD_PROGRESS_PX);
+            }
+        }
+        tallest + 2.0 * (pad_y + CARD_BORDER_PX)
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum CardMode {
+        Desktop,
+        Phone,
+        Portrait,
+    }
+
+    const PHONE_MAX_HEIGHT_PX: f32 = 500.0;
+    /// The phone action column at its fullest: width, height and margin to the edges.
+    const PHONE_ACTION_COLUMN_W_PX: f32 = 70.0;
+    const PHONE_ACTION_COLUMN_H_PX: f32 = 266.0;
+    const DOCK_BUTTONS: usize = 5;
+    const DOCK_GAP_PX: f32 = 4.0;
+    const DOCK_CHROME_PX: f32 = 6.0;
+    const PHONE_ACTION_COLUMN_MARGIN_PX: f32 = 4.0;
+
+    #[test]
+    fn quest_card_covers_no_pin() {
+        let world = art_world();
+        let images = world.resource::<Assets<Image>>();
+        let mut clashes = Vec::new();
+        let landscape = REVIEWED
+            .iter()
+            .filter(|size| !size.2)
+            .map(|size| (size.0, size.1))
+            .chain([(1600.0, 900.0), (780.0, 360.0)]);
+        for (win_w, win_h) in landscape {
+            let is_phone = win_h < PHONE_MAX_HEIGHT_PX;
+            let insets = [
+                SafeAreaInsets::default(),
+                SafeAreaInsets::for_android_viewport(win_w, win_h),
+            ];
+            // Only phones have insets.
+            for safe in insets.into_iter().take(if is_phone { 2 } else { 1 }) {
+                let map = compute_fjord_canvas_size(win_w, win_h, false);
+                let (left, width) = landscape_quest_card_span(win_w, win_h, is_phone);
+                let (mode, margin) = if is_phone {
+                    (CardMode::Phone, 6.0)
+                } else {
+                    (CardMode::Desktop, 14.0)
+                };
+                let reach = tallest_card_px(width, mode) + margin + safe.bottom;
+                // The map is centred in the window; the card hangs from the window's bottom.
+                let card = Rect4 {
+                    x: left - (win_w - map.0) * 0.5,
+                    y: win_h - reach - (win_h - map.1) * 0.5,
+                    w: width,
+                    h: reach,
+                };
+                for lang in [Language::En, Language::Fr] {
+                    for tier in 0..=TOP_TIER {
+                        for pin in village(&world, lang, tier, map) {
+                            if card.overlaps(&pin.plate)
+                                || pin.covered_by(images, &card)
+                                || pin.bubble.is_some_and(|b| card.overlaps(&b))
+                            {
+                                clashes.push(format!(
+                                    "{win_w}x{win_h} inset {} tier {tier}: {} (card {reach})",
+                                    safe.bottom, pin.name
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // In portrait the map scrolls sideways, so every plate can pass over the card.
+        for &(win_w, win_h) in &[
+            (360.0_f32, 780.0_f32),
+            (360.0, 800.0),
+            (390.0, 844.0),
+            (412.0, 915.0),
+        ] {
+            for safe in [
+                SafeAreaInsets::default(),
+                SafeAreaInsets::for_android_viewport(win_w, win_h),
+            ] {
+                let map = compute_fjord_canvas_size(win_w, win_h, true);
+                let map_top = compute_portrait_map_top_px(safe.top, PORTRAIT_TOP_BAR_ESTIMATE_PX);
+                let card_w = win_w - 12.0;
+                let card_top = win_h
+                    - PORTRAIT_BOTTOM_NAV_HEIGHT_PX
+                    - 10.0
+                    - safe.bottom
+                    - tallest_card_px(card_w, CardMode::Portrait);
+                for lang in [Language::En, Language::Fr] {
+                    for tier in 0..=TOP_TIER {
+                        for pin in village(&world, lang, tier, map) {
+                            let bottom = map_top + pin.plate.y + pin.plate.h;
+                            if bottom > card_top {
+                                clashes.push(format!(
+                                    "{win_w}x{win_h} inset {} tier {tier}: {} plate {bottom} under card {card_top}",
+                                    safe.bottom, pin.name
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        clashes.dedup();
+        assert!(clashes.is_empty(), "{clashes:#?}");
+    }
+
+    #[test]
+    fn phone_dock_stays_below_the_top_bar() {
+        // Two supply buttons, then Modes, Clan and Menu: the quest tap lives on the goal card.
+        let height = DOCK_BUTTONS as f32 * MIN_TOUCH_TARGET_PX
+            + (DOCK_BUTTONS - 1) as f32 * DOCK_GAP_PX
+            + DOCK_CHROME_PX;
+        assert!(height <= PHONE_ACTION_COLUMN_H_PX);
+        for &(win_w, win_h) in &[(640.0_f32, 360.0_f32), (780.0, 360.0)] {
+            for safe in [
+                SafeAreaInsets::default(),
+                SafeAreaInsets::for_android_viewport(win_w, win_h),
+            ] {
+                let top = win_h - PHONE_ACTION_COLUMN_MARGIN_PX - safe.bottom - height;
+                assert!(
+                    top >= TOP_BAR_CLEAR_PX + safe.top,
+                    "dock top {top} at {win_w}x{win_h}, inset {}",
+                    safe.bottom
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn phone_action_column_covers_no_name_plate() {
+        let world = art_world();
+        let mut clashes = Vec::new();
+        for &(win_w, win_h) in &[(640.0_f32, 360.0_f32), (844.0, 390.0), (915.0, 412.0)] {
+            let map = compute_fjord_canvas_size(win_w, win_h, false);
+            let right = win_w - PHONE_ACTION_COLUMN_MARGIN_PX - (win_w - map.0) * 0.5;
+            let bottom = win_h - PHONE_ACTION_COLUMN_MARGIN_PX - (win_h - map.1) * 0.5;
+            let column = Rect4 {
+                x: right - PHONE_ACTION_COLUMN_W_PX,
+                y: bottom - PHONE_ACTION_COLUMN_H_PX,
+                w: PHONE_ACTION_COLUMN_W_PX,
+                h: PHONE_ACTION_COLUMN_H_PX,
+            };
+            for lang in [Language::En, Language::Fr] {
+                for tier in 0..=TOP_TIER {
+                    for pin in village(&world, lang, tier, map) {
+                        if column.overlaps(&pin.plate) {
+                            clashes.push(format!("{win_w}x{win_h} tier {tier}: {}", pin.name));
+                        }
+                    }
+                }
+            }
+        }
+        clashes.dedup();
+        assert!(clashes.is_empty(), "{clashes:#?}");
+    }
+
+    #[test]
+    fn harvest_bubbles_stay_below_the_top_bar_on_phones() {
+        let world = art_world();
+        for &(win_w, win_h) in &[(640.0_f32, 360.0_f32), (844.0, 390.0), (915.0, 412.0)] {
+            let map = compute_fjord_canvas_size(win_w, win_h, false);
+            for pin in village(&world, Language::En, TOP_TIER, map) {
+                if let Some(bubble) = pin.bubble {
+                    assert!(
+                        bubble.y >= TOP_BAR_CLEAR_PX,
+                        "{} at {win_w}x{win_h}: {}",
+                        pin.name,
+                        bubble.y
+                    );
+                }
+            }
+        }
     }
 }

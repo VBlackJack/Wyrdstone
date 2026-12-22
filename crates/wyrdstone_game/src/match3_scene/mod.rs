@@ -236,7 +236,7 @@ pub struct BlastBeam {
     pub end_scale: f32,
 }
 
-/// Flickering warm light halo aligned to the wall torches in `match3_bg.png`.
+/// Flickering warm light halo aligned to the wall torches in `match3_bg.jpg`.
 #[derive(Component)]
 pub struct SanctuaryTorchGlow {
     pub norm_x: f32,

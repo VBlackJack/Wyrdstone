@@ -62,15 +62,29 @@ const MIN_CITY_TOP_BAR_HEIGHT_PX: f32 = 24.0;
 /// normalized building positions across every landscape resolution.
 const FJORD_MAP_ASPECT: f32 = 1280.0 / 720.0;
 const PORTRAIT_MAP_HUD_RESERVE_PX: f32 = 156.0;
+/// Window height that is not available to the lowest map pins in portrait, with Android
+/// insets: top bar 90 + 34 above the map, then plate 19, goal card 100, gap 10, bottom
+/// bar 60 and gesture bar 20.
+const PORTRAIT_CARD_CLEARANCE_PX: f32 = 333.0;
+/// Base of the lowest pins (shrine, meadery) as a share of the map height.
+const PORTRAIT_LOWEST_BASE: f32 = 0.88;
 const PORTRAIT_MAP_MIN_HEIGHT_PX: f32 = 420.0;
 const PORTRAIT_MAP_MAX_HEIGHT_PX: f32 = 560.0;
+/// Height of the two-row portrait top bar, used until the first layout measures it.
+const PORTRAIT_TOP_BAR_ESTIMATE_PX: f32 = 90.0;
 const MAP_PAN_DEADZONE_PX: f32 = 6.0;
 /// Width of the phone landscape action column, sized for the letterbox beside the map.
 const PHONE_DOCK_WIDTH_PX: f32 = 70.0;
 /// Height the desktop action dock keeps free below the drawer.
 const DESKTOP_DOCK_RESERVE_PX: f32 = 60.0;
-/// Widest quest card that stays clear of the shrine on a phone held sideways.
-const PHONE_QUEST_CARD_MAX_WIDTH_PX: f32 = 150.0;
+/// In landscape the quest card sits in the empty bay between the shrine and the meadery,
+/// whose painted edges are these percentages of the map width.
+const QUEST_CARD_LEFT_PCT: f32 = 31.0;
+const QUEST_CARD_RIGHT_PCT: f32 = 73.5;
+const QUEST_CARD_MAX_WIDTH_PX: f32 = 400.0;
+const QUEST_CARD_MIN_WIDTH_PX: f32 = 180.0;
+/// Room left on the right for the desktop action row.
+const DESKTOP_ACTION_ROW_RESERVE_PX: f32 = 545.0;
 const THOUSAND: u32 = 1_000;
 const COMPACT_FROM: u32 = 10_000;
 const MILLION: u32 = 1_000_000;
@@ -103,7 +117,10 @@ pub struct FjordMapBackdrop;
 /// In portrait mode the 16:9 map expands horizontally past `win_w` and pans via touch drag.
 pub(crate) fn compute_fjord_canvas_size(win_w: f32, win_h: f32, is_portrait: bool) -> (f32, f32) {
     if is_portrait {
+        // The lowest name plates have to end above the goal card.
+        let above_card = (win_h - PORTRAIT_CARD_CLEARANCE_PX) / PORTRAIT_LOWEST_BASE;
         let target_h = (win_h - PORTRAIT_MAP_HUD_RESERVE_PX)
+            .min(above_card)
             .clamp(PORTRAIT_MAP_MIN_HEIGHT_PX, PORTRAIT_MAP_MAX_HEIGHT_PX)
             .min(win_h.max(1.0));
         let w = (target_h * FJORD_MAP_ASPECT).max(win_w.max(1.0));
@@ -115,8 +132,21 @@ pub(crate) fn compute_fjord_canvas_size(win_w: f32, win_h: f32, is_portrait: boo
     (w, h)
 }
 
-fn compute_portrait_map_top_px(win_h: f32, canvas_h: f32) -> f32 {
-    ((win_h - canvas_h) * 0.5).max(0.0)
+/// Left edge (before the safe area) and width of the landscape quest card.
+fn landscape_quest_card_span(win_w: f32, win_h: f32, is_phone: bool) -> (f32, f32) {
+    let (canvas_w, _) = compute_fjord_canvas_size(win_w, win_h, false);
+    let left = (win_w - canvas_w) * 0.5 + canvas_w * QUEST_CARD_LEFT_PCT / 100.0;
+    let mut width = (canvas_w * (QUEST_CARD_RIGHT_PCT - QUEST_CARD_LEFT_PCT) / 100.0)
+        .min(QUEST_CARD_MAX_WIDTH_PX);
+    if !is_phone {
+        width = width.min(win_w - left - DESKTOP_ACTION_ROW_RESERVE_PX);
+    }
+    (left, width.max(QUEST_CARD_MIN_WIDTH_PX))
+}
+
+/// The portrait map starts right under the top bar.
+fn compute_portrait_map_top_px(safe_top: f32, bar_h: f32) -> f32 {
+    CITY_TOP_EDGE_PORTRAIT_PX + safe_top + bar_h
 }
 
 fn compute_portrait_pan_for_x_pct(canvas_w: f32, win_w: f32, focus_x_pct: f32) -> f32 {
@@ -161,9 +191,17 @@ pub struct FjordSnowflake {
     pub phase: f32,
 }
 
+/// How far a spark and a smoke puff rise, in percent of their building's height.
+pub(super) const EMBER_RISE_PCT: f32 = 26.0;
+pub(super) const SMOKE_RISE_PCT: f32 = 42.0;
+const EMBER_SPEED_PCT: f32 = 14.0;
+const EMBER_SWAY_PCT: f32 = 2.5;
+
 /// Rising warm ember spark glowing on rebuilt (`tier > 0`) Fjord buildings.
 #[derive(Component)]
 pub struct FjordEmber {
+    /// Height of the fire the spark rises from.
+    pub source_y_pct: f32,
     pub base_x_pct: f32,
     pub base_y_pct: f32,
     pub y_pct: f32,
@@ -181,6 +219,8 @@ pub struct FjordWaterShimmer {
 /// Soft chimney smoke puff drifting above rebuilt Forge, Meadery, and Great Hall roofs.
 #[derive(Component)]
 pub struct FjordSmokePuff {
+    /// Height of the chimney mouth.
+    pub source_y_pct: f32,
     pub base_y_pct: f32,
     pub y_pct: f32,
     pub phase: f32,
@@ -272,6 +312,8 @@ pub struct CityLayoutMode {
     pub last_map_size: Vec2,
     pub last_canvas_window_size: Vec2,
     pub last_top_bar_height: f32,
+    /// Last measured portrait top bar height; unlike the field above it survives rebuilds.
+    pub portrait_bar_height: f32,
     pub window_size: Vec2,
     pub pan_touch_id: Option<u64>,
     pub pan_last_x: f32,
@@ -433,6 +475,7 @@ pub fn setup_city_ui(
         last_map_size: Vec2::ZERO,
         last_canvas_window_size: Vec2::new(win_w, win_h),
         last_top_bar_height: 0.0,
+        portrait_bar_height: PORTRAIT_TOP_BAR_ESTIMATE_PX,
         window_size: Vec2::new(win_w, win_h),
         pan_touch_id: None,
         pan_last_x: 0.0,
@@ -452,6 +495,7 @@ pub fn setup_city_ui(
         win_w,
         win_h,
         *safe_area,
+        PORTRAIT_TOP_BAR_ESTIMATE_PX,
         CityDrawer::None,
         inspector_open,
         inspector_tab,
@@ -624,6 +668,7 @@ fn spawn_city_tree(
     win_w: f32,
     win_h: f32,
     safe: SafeAreaInsets,
+    portrait_bar_px: f32,
     active_drawer: CityDrawer,
     inspector_open: bool,
     inspector_tab: InspectorTab,
@@ -723,7 +768,7 @@ fn spawn_city_tree(
                 .portrait_map_pan_x
                 .unwrap_or_else(|| compute_portrait_pan_for_x_pct(canvas_w, win_w, selected_x_pct))
                 .clamp(0.0, max_pan_x);
-            let portrait_map_top = compute_portrait_map_top_px(win_h, canvas_h);
+            let portrait_map_top = compute_portrait_map_top_px(safe.top, portrait_bar_px);
 
             // 1. Exact 16:9 Interactive Fjord Map Canvas (pins stay terrain-locked across every resolution).
             viewport
@@ -1186,7 +1231,14 @@ fn spawn_city_tree(
 
             // 3. Next goal card
             if !(is_mobile && right_panel_open) {
-                goal_card::spawn_goal_card(viewport, ctx, fjord_art, hud_mode, safe);
+                goal_card::spawn_goal_card(
+                    viewport,
+                    ctx,
+                    fjord_art,
+                    hud_mode,
+                    safe,
+                    (win_w, win_h),
+                );
             }
 
             // 4. Unified Slide-Out Drawer (Modes / Clan / Burger Menu / Building Inspector)
@@ -1878,19 +1930,6 @@ fn spawn_action_dock(
             ZIndex(39),
         ))
         .with_children(|dock| {
-            // The landscape phone card has no room for the quest the main goal displaced.
-            if phone && goal_card::sidelined_quest(ctx).is_some() {
-                spawn_hub_button(
-                    dock,
-                    hud_mode,
-                    i18n.t("city.nav.quest"),
-                    CityAction::FocusActiveQuest,
-                    COLOR_PANEL_CARD,
-                    COLOR_TEXT_PRIMARY,
-                    true,
-                    None,
-                );
-            }
             spawn_supply_buttons(dock, ctx, ready_harvests, hud_mode);
             let mut drawer_button =
                 |drawer: CityDrawer, key: &str, badge: usize, ready_bg: Color, tip: &str| {
@@ -3114,8 +3153,8 @@ pub fn handle_city_buttons(
                                 (
                                     -pan_x,
                                     compute_portrait_map_top_px(
-                                        layout_mode.window_size.y,
-                                        canvas_h,
+                                        safe_area.top,
+                                        layout_mode.portrait_bar_height,
                                     ),
                                 )
                             } else {
@@ -4285,6 +4324,7 @@ pub fn handle_city_buttons(
             layout_mode.window_size.x,
             layout_mode.window_size.y,
             *safe_area,
+            layout_mode.portrait_bar_height,
             layout_mode.active_drawer,
             layout_mode.inspector_open,
             layout_mode.inspector_tab,
@@ -4908,13 +4948,14 @@ pub fn animate_city_ambience(
         }
 
         for (mut ember, parent, mut tf, mut img) in &mut ember_q {
-            ember.y_pct -= 22.0 * dt;
-            if ember.y_pct < 6.0 {
-                ember.y_pct = 86.0;
+            ember.y_pct -= EMBER_SPEED_PCT * dt;
+            let top = ember.source_y_pct - EMBER_RISE_PCT;
+            if ember.y_pct < top {
+                ember.y_pct = ember.source_y_pct;
             }
-            let sway = (t * 2.4 + ember.phase).sin() * 4.0;
-            let alpha = ((ember.y_pct - 6.0) / 80.0).clamp(0.1, 0.9);
-            let target_x = (ember.base_x_pct + sway).clamp(4.0, 94.0);
+            let sway = (t * 2.4 + ember.phase).sin() * EMBER_SWAY_PCT;
+            let alpha = ((ember.y_pct - top) / EMBER_RISE_PCT).clamp(0.1, 0.9);
+            let target_x = ember.base_x_pct + sway;
             let psize = parent_nodes
                 .get(parent.get())
                 .map(|n| n.size())
@@ -4926,10 +4967,10 @@ pub fn animate_city_ambience(
 
         for (mut smoke, parent, mut tf, mut img) in &mut smoke_q {
             smoke.y_pct -= 12.0 * dt;
-            if smoke.y_pct < -24.0 {
-                smoke.y_pct = 18.0;
+            if smoke.y_pct < smoke.source_y_pct - SMOKE_RISE_PCT {
+                smoke.y_pct = smoke.source_y_pct;
             }
-            let life = ((18.0 - smoke.y_pct) / 42.0).clamp(0.0, 1.0);
+            let life = ((smoke.source_y_pct - smoke.y_pct) / SMOKE_RISE_PCT).clamp(0.0, 1.0);
             let sway = (t * 1.4 + smoke.phase).sin() * (4.0 + life * 8.0);
             let size = 12.0 + life * 16.0;
             let psize = parent_nodes
@@ -5062,6 +5103,11 @@ pub fn sync_map_building_layout(
             {
                 layout_mode.last_top_bar_height = bar_h;
                 if layout_mode.is_portrait {
+                    layout_mode.portrait_bar_height = bar_h;
+                    let map_top = compute_portrait_map_top_px(safe_area.top, bar_h);
+                    for (_, mut map_node) in &mut map_q {
+                        map_node.top = Val::Px(map_top);
+                    }
                     let top_edge =
                         CITY_TOP_EDGE_PORTRAIT_PX + safe_area.top + bar_h + CITY_DRAWER_TOP_GAP_PX;
                     let bottom_edge = PORTRAIT_BOTTOM_NAV_HEIGHT_PX + 10.0 + safe_area.bottom;
@@ -5111,7 +5157,10 @@ pub fn sync_map_building_layout(
                         .clamp(0.0, max_pan);
                     scroll_mem.portrait_map_pan_x = Some(pan_x);
                     map_node.left = Val::Px(-pan_x);
-                    map_node.top = Val::Px(compute_portrait_map_top_px(win_h, canvas_h));
+                    map_node.top = Val::Px(compute_portrait_map_top_px(
+                        safe_area.top,
+                        layout_mode.portrait_bar_height,
+                    ));
                 }
             }
         }

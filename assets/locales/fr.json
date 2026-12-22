@@ -863,7 +863,7 @@
   "city.goal.daily": "Le Défi du Jour est ouvert",
   "city.goal.boss": "Boss à portée : {boss}",
   "city.goal.wonder": "Faire grandir Yggdrasil",
-  "city.goal.quest_line": "Quête : {quest} ({cur}/{target})",
+  "city.goal.quest_chip": "Quête {cur}/{target}",
   "result.ready.more": "+{count} autres",
   "result.ready.all": "{count} récompenses prêtes"
 }
