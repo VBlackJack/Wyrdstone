@@ -33,7 +33,7 @@ use crate::audio::{
 use crate::fjord_art::FjordTextures;
 use crate::platform::{HapticEvent, HapticKind, HudLayoutMode, SafeAreaInsets};
 use crate::runes_art::RuneTextures;
-use crate::scroll::UiScrollMemory;
+use crate::scroll::{PressArm, UiScrollMemory};
 use crate::state::{ActiveModal, AppState, GameContext, WeeklyReceipt};
 use crate::theme::*;
 use crate::vfx_art::{VfxTextures, BOARD_FRAME_SLICE_PX};
@@ -489,7 +489,15 @@ pub struct Match3InputState {
     pub measured_bottom_hud_px: f32,
     pub dirty_static_board: bool,
     pub dirty_board: bool,
+    /// Redraw the HUD now: player action, victory, defeat or window change.
     pub dirty_hud: bool,
+    /// Redraw the HUD once no HUD button is pressed: a redraw replaces the buttons, which would
+    /// lose the tap.
+    pub stale_hud: bool,
+    /// HUD buttons pressed and waiting for their release.
+    pub press_arm: PressArm,
+    /// Tooltip answer given while a redraw was waiting, to be written again after it.
+    pub tip_after_redraw: Option<String>,
     /// Cascade-step HUD refresh: texts are rewritten in place when the HUD shape is unchanged,
     /// otherwise the HUD is rebuilt. A raised `dirty_hud` always wins.
     pub dirty_hud_soft: bool,
@@ -1649,11 +1657,7 @@ pub fn handle_match3_hud_buttons(
     selection_markers: Query<Entity, With<SelectionMarker>>,
     kbd_markers: Query<Entity, With<KeyboardCursorMarker>>,
     mut tooltip_q: Query<(&mut Text, &mut Node), With<Match3TooltipText>>,
-    (touches, mut press_arm, mut prev_hover_tip): (
-        Res<Touches>,
-        Local<crate::scroll::PressArm>,
-        Local<Option<String>>,
-    ),
+    (touches, mut prev_hover_tip): (Res<Touches>, Local<Option<String>>),
     (buttons, all_buttons): (
         Query<(Entity, &Interaction, &Match3UiAction), Changed<Interaction>>,
         Query<(&Interaction, &Match3UiAction)>,
@@ -1672,6 +1676,16 @@ pub fn handle_match3_hud_buttons(
         }
         return;
     }
+    if let Some(txt) = input_state.tip_after_redraw.take() {
+        show_tooltip(&mut tooltip_q, &txt);
+    }
+    // Read before the keyboard branches, which return early: a release seen in the same frame
+    // must not be lost, or the press would stay armed for ever.
+    let tapped = input_state.press_arm.completed_taps(
+        buttons.iter().map(|(entity, i, _)| (entity, *i)),
+        &touches,
+        &scroll_mem,
+    );
     if keys.just_pressed(KeyCode::Escape) {
         if ctx.active_modal == ActiveModal::Help {
             ctx.active_modal = ActiveModal::None;
@@ -1973,10 +1987,7 @@ pub fn handle_match3_hud_buttons(
         if current_hover_tip != *prev_hover_tip {
             *prev_hover_tip = current_hover_tip.clone();
             if let Some(txt) = current_hover_tip {
-                for (mut t, mut node) in &mut tooltip_q {
-                    t.0 = txt.clone();
-                    node.display = Display::Flex;
-                }
+                show_tooltip(&mut tooltip_q, &txt);
             } else if input_state.drag_highlight_cell.is_none() {
                 for (mut t, mut node) in &mut tooltip_q {
                     t.0.clear();
@@ -1989,11 +2000,6 @@ pub fn handle_match3_hud_buttons(
     }
 
     // Actions fire on release so a touch that starts a scroll in Help never triggers a HUD button.
-    let tapped = press_arm.completed_taps(
-        buttons.iter().map(|(entity, i, _)| (entity, *i)),
-        &touches,
-        &scroll_mem,
-    );
     for (entity, _, action) in &buttons {
         if !tapped.contains(&entity) {
             continue;
@@ -2247,10 +2253,7 @@ pub fn handle_match3_hud_buttons(
                     if let Some(patron) = ctx.active_session.as_ref().map(|s| s.patron) {
                         let txt =
                             format_patron_desc(&ctx.data.i18n, patron, &ctx.data.balance.session);
-                        for (mut t, mut node) in &mut tooltip_q {
-                            t.0 = txt.clone();
-                            node.display = Display::Flex;
-                        }
+                        answer_in_tooltip(&mut tooltip_q, &mut input_state, txt);
                     }
                     haptics.send(HapticEvent(HapticKind::Error));
                 }
@@ -2265,10 +2268,7 @@ pub fn handle_match3_hud_buttons(
                 }
                 if ctx.city.tools.count(tool) == 0 {
                     let txt = ctx.data.i18n.t(tool_hint_key(tool)).to_string();
-                    for (mut t, mut node) in &mut tooltip_q {
-                        t.0 = txt.clone();
-                        node.display = Display::Flex;
-                    }
+                    answer_in_tooltip(&mut tooltip_q, &mut input_state, txt);
                     play_sfx(&mut commands, &sound_bank, SfxKind::Invalid);
                     haptics.send(HapticEvent(HapticKind::Error));
                     continue;
@@ -2321,6 +2321,25 @@ pub fn handle_match3_hud_buttons(
 
 type TooltipTextQuery<'w, 's> =
     Query<'w, 's, (&'static mut Text, &'static mut Node), With<Match3TooltipText>>;
+
+fn show_tooltip(tooltips: &mut Query<(&mut Text, &mut Node), With<Match3TooltipText>>, txt: &str) {
+    for (mut text, mut node) in tooltips {
+        text.0 = txt.to_string();
+        node.display = Display::Flex;
+    }
+}
+
+/// Answers a tap in the tooltip. A waiting redraw would erase it, so it is kept for after.
+fn answer_in_tooltip(
+    tooltips: &mut Query<(&mut Text, &mut Node), With<Match3TooltipText>>,
+    input_state: &mut Match3InputState,
+    txt: String,
+) {
+    show_tooltip(tooltips, &txt);
+    if input_state.stale_hud {
+        input_state.tip_after_redraw = Some(txt);
+    }
+}
 
 type HudBlockerQueries<'w, 's> = (
     Query<'w, 's, &'static Interaction, (Changed<Interaction>, With<Button>)>,
@@ -2997,7 +3016,7 @@ pub fn sync_match3_visuals(
         None => *was_idle = Some(idle_now),
         Some(prev) if prev != idle_now => {
             *was_idle = Some(idle_now);
-            input_state.dirty_hud = true;
+            input_state.stale_hud = true;
         }
         _ => {}
     }
@@ -3056,10 +3075,19 @@ pub fn sync_match3_visuals(
             Some(shape) if hud::can_update_in_place(input_state.hud_shape.as_ref(), &shape) => {
                 hud_texts.refresh(&ctx, input_state.hud_mode);
             }
-            _ => input_state.dirty_hud = true,
+            _ => input_state.stale_hud = true,
         }
     }
     input_state.dirty_hud_soft = false;
+
+    if input_state.stale_hud && !input_state.dirty_hud {
+        if input_state.press_arm.is_armed() {
+            // Moves, score and objectives stay current; colours and banners wait.
+            hud_texts.refresh(&ctx, input_state.hud_mode);
+        } else {
+            input_state.dirty_hud = true;
+        }
+    }
 
     if input_state.dirty_hud {
         input_state.hud_shape = ctx
@@ -3093,6 +3121,9 @@ pub fn sync_match3_visuals(
             matches!(input_state.phase, BoardAnimPhase::VictoryCelebration { .. }),
         );
         input_state.dirty_hud = false;
+        input_state.stale_hud = false;
+        // The buttons are replaced, so no press can be released on the old ones.
+        input_state.press_arm = PressArm::default();
     }
 
     if matches!(
@@ -3369,5 +3400,661 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+/// A finger resting on a HUD button while the scene wants to redraw the HUD.
+#[cfg(test)]
+mod press_tests {
+    use super::*;
+    use bevy::ecs::system::RunSystemOnce;
+    use bevy::reflect::ReflectMut;
+    use bevy::window::WindowResized;
+    use wyrdstone_core::{RuneType, WEEKLY_MEDAL_THRESHOLDS};
+
+    const PHONE: Vec2 = Vec2::new(400.0, 800.0);
+    const DESKTOP: Vec2 = Vec2::new(1280.0, 720.0);
+    /// Time step of an animation frame, and the most frames a turn may take.
+    const TICK_SECS: f32 = 0.05;
+    const MAX_TURN_FRAMES: usize = 400;
+
+    type Pick = fn(&Match3UiAction) -> bool;
+
+    const PAUSE: Pick = |a| matches!(a, Match3UiAction::ToggleHelp);
+    const FURY: Pick = |a| matches!(a, Match3UiAction::TriggerFury);
+
+    fn context() -> GameContext {
+        let mut ctx = GameContext::for_tests();
+        let hub = ctx.data.buildings[0].id.clone();
+        ctx.city.building_tiers.insert(hub, 1);
+        ctx.city.energy = 99;
+        ctx.city.glory = 1_000_000;
+        ctx
+    }
+
+    fn level_context() -> GameContext {
+        let mut ctx = context();
+        let id = ctx.data.levels[0].id.clone();
+        ctx.start_level(&id).expect("level starts");
+        ctx
+    }
+
+    /// The match-3 scene on a window of the given size, with its systems in the game's order,
+    /// without the board pointer input and the toast animation.
+    fn scene(ctx: GameContext, win: Vec2) -> App {
+        let mut app = App::new();
+        app.init_resource::<Assets<Image>>()
+            .init_resource::<Assets<Font>>()
+            .init_resource::<Assets<AudioSource>>()
+            .init_resource::<Time>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<Touches>()
+            .init_resource::<UiScrollMemory>()
+            .init_resource::<RealmBackdrops>()
+            .init_resource::<NextState<AppState>>()
+            .init_resource::<SafeAreaInsets>()
+            .insert_resource(ctx)
+            .add_event::<HapticEvent>()
+            .add_event::<WindowResized>()
+            .add_systems(
+                Update,
+                (
+                    handle_match3_hud_buttons,
+                    tick_board_animation,
+                    secure_weekly_medal,
+                    sync_match3_visuals,
+                    update_fury_tip,
+                    animate_particles,
+                )
+                    .chain(),
+            );
+        app.world_mut().spawn((
+            Window {
+                resolution: (win.x, win.y).into(),
+                ..default()
+            },
+            PrimaryWindow,
+        ));
+        let world = app.world_mut();
+        world
+            .run_system_once(crate::audio::init_sound_bank)
+            .expect("sounds build");
+        world
+            .run_system_once(crate::fjord_art::init_fjord_textures)
+            .expect("paintings decode");
+        world
+            .run_system_once(crate::vfx_art::init_vfx_textures)
+            .expect("effects build");
+        world
+            .run_system_once(crate::runes_art::init_rune_textures)
+            .expect("runes build");
+        world
+            .run_system_once(setup_match3_scene)
+            .expect("the scene is set up");
+        // The first frame redraws once, because the sound bank is new.
+        frame(&mut app, 0.0);
+        app
+    }
+
+    fn frame(app: &mut App, secs: f32) {
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs_f32(secs));
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .clear();
+    }
+
+    fn ctx(app: &App) -> &GameContext {
+        app.world().resource::<GameContext>()
+    }
+
+    fn state(app: &mut App) -> Mut<'_, Match3InputState> {
+        app.world_mut().resource_mut::<Match3InputState>()
+    }
+
+    fn session(app: &mut App, change: impl FnOnce(&mut LevelSession)) {
+        let mut ctx = app.world_mut().resource_mut::<GameContext>();
+        change(ctx.active_session.as_mut().expect("a board"));
+    }
+
+    fn button(app: &mut App, pick: Pick) -> Entity {
+        let world = app.world_mut();
+        world
+            .query::<(Entity, &Match3UiAction)>()
+            .iter(world)
+            .find(|(_, action)| pick(action))
+            .map(|(entity, _)| entity)
+            .expect("the button is drawn")
+    }
+
+    fn hud_root(app: &mut App) -> Entity {
+        let world = app.world_mut();
+        world
+            .query_filtered::<Entity, With<Match3HudRoot>>()
+            .single(world)
+    }
+
+    /// The close button of the Pause window, told apart by its label.
+    fn close_button(app: &mut App) -> Entity {
+        let label = ctx(app).data.i18n.t("city.panel.amulets.close").to_string();
+        let world = app.world_mut();
+        world
+            .query::<(&Text, &Parent)>()
+            .iter(world)
+            .find(|(text, _)| text.0 == label)
+            .map(|(_, parent)| parent.get())
+            .expect("the Pause window has a close button")
+    }
+
+    fn hold(app: &mut App, pick: Pick) -> Entity {
+        let button = button(app, pick);
+        hold_entity(app, button)
+    }
+
+    fn hold_entity(app: &mut App, button: Entity) -> Entity {
+        app.world_mut()
+            .entity_mut(button)
+            .insert(Interaction::Pressed);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        frame(app, 0.0);
+        assert_held(app, button);
+        button
+    }
+
+    /// Lets go of the mouse: `Hovered` on the button, `None` outside it.
+    fn let_go(app: &mut App, button: Entity, on: Interaction) {
+        app.world_mut().entity_mut(button).insert(on);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+        frame(app, 0.0);
+    }
+
+    #[track_caller]
+    fn assert_held(app: &App, button: Entity) {
+        assert!(
+            app.world().get_entity(button).is_ok(),
+            "redrawn under the finger"
+        );
+    }
+
+    #[track_caller]
+    fn assert_redrawn(app: &App, old: Entity) {
+        assert!(app.world().get_entity(old).is_err(), "never redrawn");
+    }
+
+    /// Starts or ends an animation which never advances, as the frames here carry no time.
+    fn set_busy(app: &mut App, busy: bool) {
+        state(app).phase = if busy {
+            BoardAnimPhase::Swapping {
+                a: CellPos::new(0, 0),
+                b: CellPos::new(1, 0),
+                elapsed: 0.0,
+                duration: 100.0,
+            }
+        } else {
+            BoardAnimPhase::Idle
+        };
+        frame(app, 0.0);
+    }
+
+    /// A later change of the board state still reaches the HUD.
+    #[track_caller]
+    fn assert_redraws_again(app: &mut App) {
+        let root = hud_root(app);
+        let busy = !state(app).is_idle();
+        set_busy(app, !busy);
+        assert_redrawn(app, root);
+    }
+
+    fn drawn_text(app: &mut App, line: &str) -> bool {
+        let world = app.world_mut();
+        world
+            .query::<&Text>()
+            .iter(world)
+            .any(|text| text.0 == line)
+    }
+
+    fn tooltip_shows(app: &mut App, line: &str) -> bool {
+        let world = app.world_mut();
+        world
+            .query_filtered::<(&Text, &Node), With<Match3TooltipText>>()
+            .iter(world)
+            .any(|(text, node)| text.0 == line && node.display != Display::None)
+    }
+
+    #[test]
+    fn a_button_held_while_the_board_changes_state_still_fires() {
+        let mut app = scene(level_context(), DESKTOP);
+
+        // Pause, the board going from still to busy.
+        let pause = hold(&mut app, PAUSE);
+        set_busy(&mut app, true);
+        assert_held(&app, pause);
+        let_go(&mut app, pause, Interaction::Hovered);
+        assert_eq!(ctx(&app).active_modal, ActiveModal::Help);
+        assert_redrawn(&app, pause);
+
+        // The close button of the Pause window, the board settling.
+        let close = close_button(&mut app);
+        let close = hold_entity(&mut app, close);
+        set_busy(&mut app, false);
+        assert_held(&app, close);
+        let_go(&mut app, close, Interaction::Hovered);
+        assert_eq!(ctx(&app).active_modal, ActiveModal::None);
+        assert_redrawn(&app, close);
+
+        // Released outside: nothing happens, and the HUD still catches up.
+        let pause = hold(&mut app, PAUSE);
+        set_busy(&mut app, true);
+        assert_held(&app, pause);
+        let_go(&mut app, pause, Interaction::None);
+        assert_eq!(ctx(&app).active_modal, ActiveModal::None);
+        assert_redrawn(&app, pause);
+    }
+
+    #[test]
+    fn a_drawer_button_held_on_a_phone_still_fires() {
+        let mut ctx_in = level_context();
+        ctx_in.city.tools.mjolnir = 2;
+        let mut app = scene(ctx_in, PHONE);
+
+        let drawer: Pick = |a| matches!(a, Match3UiAction::ToggleDrawer(Match3Drawer::Tools));
+        let tools = hold(&mut app, drawer);
+        set_busy(&mut app, true);
+        assert_held(&app, tools);
+        let_go(&mut app, tools, Interaction::Hovered);
+        assert_eq!(state(&mut app).active_drawer, Match3Drawer::Tools);
+        assert_redrawn(&app, tools);
+
+        // A button inside the open drawer, the board settling.
+        let mjolnir: Pick = |a| matches!(a, Match3UiAction::SelectTool(ActiveTool::Mjolnir));
+        let tool = hold(&mut app, mjolnir);
+        set_busy(&mut app, false);
+        assert_held(&app, tool);
+        let_go(&mut app, tool, Interaction::Hovered);
+        assert_eq!(ctx(&app).armed_tool, Some(ActiveTool::Mjolnir));
+        assert_redrawn(&app, tool);
+    }
+
+    #[test]
+    fn a_key_in_the_frame_of_the_release_does_not_hold_back_the_hud() {
+        let mut app = scene(level_context(), DESKTOP);
+        let pause = hold(&mut app, PAUSE);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyH);
+        let_go(&mut app, pause, Interaction::Hovered);
+        assert_redraws_again(&mut app);
+    }
+
+    #[test]
+    fn a_resize_under_a_finger_redraws_at_once_and_later_changes_still_do() {
+        let mut app = scene(level_context(), DESKTOP);
+        let pause = hold(&mut app, PAUSE);
+        let window = {
+            let world = app.world_mut();
+            let mut windows = world.query_filtered::<Entity, With<PrimaryWindow>>();
+            windows.single(world)
+        };
+        app.world_mut()
+            .get_mut::<Window>(window)
+            .expect("the window")
+            .resolution
+            .set(PHONE.x, PHONE.y);
+        app.world_mut().send_event(WindowResized {
+            window,
+            width: PHONE.x,
+            height: PHONE.y,
+        });
+        // The resize is read at the end of one frame and drawn in the next.
+        frame(&mut app, 0.0);
+        frame(&mut app, 0.0);
+        assert_redrawn(&app, pause);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+        frame(&mut app, 0.0);
+        assert_redraws_again(&mut app);
+    }
+
+    #[test]
+    fn a_weekly_medal_and_the_end_of_a_hit_flash_wait_for_the_release() {
+        let mut ctx_in = context();
+        ctx_in.start_weekly_challenge().expect("weekly starts");
+        let mut app = scene(ctx_in, DESKTOP);
+
+        let pause = hold(&mut app, PAUSE);
+        session(&mut app, |s| s.score = WEEKLY_MEDAL_THRESHOLDS[0]);
+        frame(&mut app, 0.0);
+        assert!(ctx(&app).city.weekly_challenge.claimed_medal > 0);
+        assert_held(&app, pause);
+        let_go(&mut app, pause, Interaction::None);
+        assert_redrawn(&app, pause);
+
+        let pause = hold(&mut app, PAUSE);
+        state(&mut app).boss_hit_flash_secs = TICK_SECS;
+        frame(&mut app, 1.0);
+        assert_eq!(state(&mut app).boss_hit_flash_secs, 0.0);
+        assert_held(&app, pause);
+        let_go(&mut app, pause, Interaction::Hovered);
+        assert_eq!(ctx(&app).active_modal, ActiveModal::Help);
+        assert_redrawn(&app, pause);
+    }
+
+    /// Plays one swap under a finger held on Pause. `before_end` alters the board while the
+    /// runes of the turn are still falling.
+    fn play_a_turn_under_a_finger(app: &mut App, before_end: fn(&mut LevelSession)) {
+        let pause = hold(app, PAUSE);
+        let (a, b) = ctx(app)
+            .active_session
+            .as_ref()
+            .and_then(|s| s.board.find_hint_move())
+            .expect("a move");
+        state(app).phase = BoardAnimPhase::Swapping {
+            a,
+            b,
+            elapsed: 0.0,
+            duration: TICK_SECS,
+        };
+        for _ in 0..MAX_TURN_FRAMES {
+            if matches!(state(app).phase, BoardAnimPhase::Falling { .. }) {
+                session(app, before_end);
+            }
+            frame(app, TICK_SECS);
+            assert_held(app, pause);
+            if state(app).is_idle() {
+                break;
+            }
+        }
+        assert!(state(app).is_idle(), "the turn did not end");
+        let_go(app, pause, Interaction::Hovered);
+        assert_eq!(ctx(app).active_modal, ActiveModal::Help);
+        assert_redrawn(app, pause);
+    }
+
+    #[test]
+    fn a_boss_riposte_waits_for_the_release() {
+        let mut ctx_in = context();
+        let boss = ctx_in.data.bosses[0].id.clone();
+        ctx_in.start_boss_raid(&boss).expect("raid starts");
+        let session = ctx_in.active_session.as_mut().expect("a board");
+        session.boss.as_mut().expect("a boss").turns_until_riposte = 1;
+        let mut app = scene(ctx_in, DESKTOP);
+        play_a_turn_under_a_finger(&mut app, |s| {
+            // A booster fired this turn would stagger the boss instead.
+            s.boss.as_mut().expect("a boss").turn_stagger_triggered = false;
+        });
+        let boss = ctx(&app)
+            .active_session
+            .as_ref()
+            .and_then(|s| s.boss.clone());
+        assert!(!boss.expect("a boss").last_riposte_cells.is_empty());
+    }
+
+    #[test]
+    fn spreading_frost_waits_for_the_release() {
+        let mut app = scene(level_context(), DESKTOP);
+        play_a_turn_under_a_finger(&mut app, |s| {
+            s.level.frost_spread = true;
+            s.turn_ice_broken = 0;
+            s.overdrive_turns_left = 0;
+            let cell = s.board.get_mut(CellPos::new(3, 3)).expect("a cell");
+            cell.blocked = false;
+            cell.ice_layers = 1;
+        });
+        let session = ctx(&app).active_session.as_ref().expect("a board");
+        assert!(session.last_frost_spread.is_some(), "nothing froze");
+    }
+
+    /// Lays a board without a match or a move, so that the end of the turn shuffles it.
+    fn lock_the_board(session: &mut LevelSession) {
+        const RUNES: [RuneType; 4] = [
+            RuneType::ALL[0],
+            RuneType::ALL[1],
+            RuneType::ALL[2],
+            RuneType::ALL[3],
+        ];
+        for row in 0..session.board.rows() {
+            for col in 0..session.board.cols() {
+                let cell = session
+                    .board
+                    .get_mut(CellPos::new(col, row))
+                    .expect("a cell");
+                if !cell.blocked {
+                    *cell = wyrdstone_core::Cell::playable(RUNES[col % 2 + 2 * (row % 2)]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_shuffle_waits_for_the_release() {
+        let mut app = scene(level_context(), DESKTOP);
+        play_a_turn_under_a_finger(&mut app, lock_the_board);
+        let session = ctx(&app).active_session.as_ref().expect("a board");
+        assert!(session.last_shuffled, "nothing was shuffled");
+    }
+
+    #[test]
+    fn a_button_held_as_the_board_ends_is_disarmed_at_once() {
+        type Ending = (fn(&mut LevelSession), fn(&BoardAnimPhase) -> bool);
+        let won: Ending = (
+            |s| s.objectives.iter_mut().for_each(|o| o.done = o.target),
+            |phase| matches!(phase, BoardAnimPhase::VictoryCelebration { .. }),
+        );
+        let lost: Ending = (
+            |s| {
+                s.moves_left = 0;
+                for objective in &mut s.objectives {
+                    objective.done = 0;
+                    objective.target = u32::MAX;
+                }
+            },
+            |phase| matches!(phase, BoardAnimPhase::DefeatBeat { .. }),
+        );
+        for (before_end, ended) in [won, lost] {
+            let mut app = scene(level_context(), DESKTOP);
+            let pause = hold(&mut app, PAUSE);
+            let (a, b) = ctx(&app)
+                .active_session
+                .as_ref()
+                .and_then(|s| s.board.find_hint_move())
+                .expect("a move");
+            state(&mut app).phase = BoardAnimPhase::Swapping {
+                a,
+                b,
+                elapsed: 0.0,
+                duration: TICK_SECS,
+            };
+            for _ in 0..MAX_TURN_FRAMES {
+                if matches!(state(&mut app).phase, BoardAnimPhase::Falling { .. }) {
+                    session(&mut app, before_end);
+                }
+                frame(&mut app, TICK_SECS);
+                if ended(&state(&mut app).phase) {
+                    break;
+                }
+                assert_held(&app, pause);
+            }
+            assert!(ended(&state(&mut app).phase), "the board did not end");
+            assert_redrawn(&app, pause);
+            assert!(!state(&mut app).press_arm.is_armed(), "still armed");
+
+            app.world_mut()
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .release(MouseButton::Left);
+            frame(&mut app, 0.0);
+            assert_eq!(ctx(&app).active_modal, ActiveModal::None);
+        }
+    }
+
+    fn marked_text<T: Component>(app: &mut App) -> (Entity, String) {
+        let world = app.world_mut();
+        let (entity, text) = world
+            .query_filtered::<(Entity, &Text), With<T>>()
+            .iter(world)
+            .next()
+            .expect("the text is drawn");
+        (entity, text.0.clone())
+    }
+
+    #[test]
+    fn moves_and_objectives_stay_current_under_a_finger() {
+        let mut app = scene(level_context(), DESKTOP);
+        let pause = hold(&mut app, PAUSE);
+        let moves = marked_text::<Match3MovesText>(&mut app);
+        let objective = marked_text::<Match3ObjectiveText>(&mut app);
+
+        // The low moves warning and a completed objective both change the shape of the HUD.
+        session(&mut app, |s| {
+            s.moves_left = LOW_MOVES_THRESHOLD;
+            let first = &mut s.objectives[0];
+            first.done = first.target;
+        });
+        state(&mut app).dirty_hud_soft = true;
+        frame(&mut app, 0.0);
+        assert_held(&app, pause);
+        let now_moves = marked_text::<Match3MovesText>(&mut app);
+        let now_objective = marked_text::<Match3ObjectiveText>(&mut app);
+        assert_eq!((now_moves.0, now_objective.0), (moves.0, objective.0));
+        assert_ne!(now_moves.1, moves.1, "stale moves");
+        assert_ne!(now_objective.1, objective.1, "stale objective");
+
+        // Later frames keep following while the redraw waits.
+        session(&mut app, |s| s.moves_left -= 1);
+        frame(&mut app, 0.0);
+        assert_ne!(marked_text::<Match3MovesText>(&mut app).1, now_moves.1);
+
+        let_go(&mut app, pause, Interaction::None);
+        assert_redrawn(&app, pause);
+    }
+
+    #[test]
+    fn a_finger_on_the_board_does_not_delay_the_hud() {
+        let mut app = scene(level_context(), DESKTOP);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        frame(&mut app, 0.0);
+        let root = hud_root(&mut app);
+        session(&mut app, |s| s.moves_left = LOW_MOVES_THRESHOLD);
+        state(&mut app).dirty_hud_soft = true;
+        frame(&mut app, 0.0);
+        assert_redrawn(&app, root);
+    }
+
+    #[test]
+    fn a_combo_of_one_is_never_written_under_a_finger() {
+        let mut app = scene(level_context(), DESKTOP);
+        session(&mut app, |s| s.last_combo = 3);
+        state(&mut app).dirty_hud = true;
+        frame(&mut app, 0.0);
+        let banner = marked_text::<Match3ComboText>(&mut app);
+        let pause = hold(&mut app, PAUSE);
+        session(&mut app, |s| s.last_combo = 1);
+        state(&mut app).dirty_hud_soft = true;
+        frame(&mut app, 0.0);
+        assert_held(&app, pause);
+        let single = ctx(&app)
+            .data
+            .i18n
+            .t_fmt("match3.hud.combo", &[("combo", "1".to_string())]);
+        assert!(!drawn_text(&mut app, &single), "{single}");
+        assert_eq!(marked_text::<Match3ComboText>(&mut app), banner);
+    }
+
+    /// Gives the Fury button the size that the absent UI layout would.
+    fn lay_out_fury_button(app: &mut App) {
+        let button = button(app, FURY);
+        let mut node = app
+            .world_mut()
+            .get_mut::<ComputedNode>(button)
+            .expect("a node");
+        let ReflectMut::Struct(fields) = node.reflect_mut() else {
+            panic!("ComputedNode is a struct");
+        };
+        fields
+            .field_mut("size")
+            .expect("a size")
+            .apply(&Vec2::new(200.0, 60.0));
+    }
+
+    fn bubbles(app: &mut App) -> usize {
+        let world = app.world_mut();
+        world
+            .query_filtered::<(), With<fury_tip::FuryTip>>()
+            .iter(world)
+            .count()
+    }
+
+    #[test]
+    fn the_fury_tip_is_not_spent_on_a_redraw_which_waits() {
+        let mut app = scene(level_context(), DESKTOP);
+        let pause = hold(&mut app, PAUSE);
+        lay_out_fury_button(&mut app);
+        session(&mut app, |s| s.fury = s.fury_max);
+        state(&mut app).dirty_hud_soft = true;
+        frame(&mut app, 0.0);
+        assert_held(&app, pause);
+        assert!(!ctx(&app).city.seen_fury_tip, "spent while waiting");
+
+        let_go(&mut app, pause, Interaction::None);
+        assert_redrawn(&app, pause);
+        lay_out_fury_button(&mut app);
+        frame(&mut app, 0.0);
+        assert!(ctx(&app).city.seen_fury_tip);
+        assert_eq!(bubbles(&mut app), 1);
+    }
+
+    /// Taps `pick` while a redraw waits, and checks that `answer` can still be read after it.
+    fn assert_answer_survives_the_redraw(app: &mut App, pick: Pick, answer: &str) {
+        let held = hold(app, pick);
+        set_busy(app, true);
+        set_busy(app, false);
+        assert_held(app, held);
+        let_go(app, held, Interaction::Hovered);
+        assert_redrawn(app, held);
+        // The mouse still rests on the new button.
+        let now = button(app, pick);
+        app.world_mut().entity_mut(now).insert(Interaction::Hovered);
+        frame(app, 0.0);
+        assert!(
+            tooltip_shows(app, answer),
+            "the answer was erased: {answer}"
+        );
+    }
+
+    #[test]
+    fn the_answer_to_uncharged_fury_is_still_read_after_the_redraw() {
+        let mut app = scene(level_context(), DESKTOP);
+        let answer = {
+            let ctx = ctx(&app);
+            let patron = ctx.active_session.as_ref().expect("a board").patron;
+            format_patron_desc(&ctx.data.i18n, patron, &ctx.data.balance.session)
+        };
+        assert_answer_survives_the_redraw(&mut app, FURY, &answer);
+    }
+
+    #[test]
+    fn the_answer_to_an_empty_tool_is_still_read_after_the_redraw() {
+        let mut ctx_in = level_context();
+        ctx_in.city.tools.mjolnir = 0;
+        let mut app = scene(ctx_in, DESKTOP);
+        let answer = ctx(&app)
+            .data
+            .i18n
+            .t(tool_hint_key(ActiveTool::Mjolnir))
+            .to_string();
+        let mjolnir: Pick = |a| matches!(a, Match3UiAction::SelectTool(ActiveTool::Mjolnir));
+        assert_answer_survives_the_redraw(&mut app, mjolnir, &answer);
     }
 }

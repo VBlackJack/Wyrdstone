@@ -168,6 +168,10 @@ impl PressArm {
     /// `Pressed` fires it only if no touch scroll happened and every just-released touch
     /// stayed within [`TAP_SLOP_PX`]. A new press disarms any earlier armed entity. A mouse
     /// release outside the button (`None` without a touch release) cancels the action.
+    ///
+    /// A touch that starts and ends within one frame is already released when its press is
+    /// seen, and nothing reports the release later: such a press fires at once, or is
+    /// dropped if the finger dragged. It is never armed.
     pub fn completed_taps(
         &mut self,
         changes: impl IntoIterator<Item = (Entity, Interaction)>,
@@ -178,9 +182,16 @@ impl PressArm {
         let mut new_presses = Vec::new();
         let touch_released = touches.iter_just_released().next().is_some();
         let tap_ok = !scroll.is_touch_scrolling() && released_within_slop(touches);
+        let quick = is_quick_tap(touches);
+        let mut pressed = false;
         for (entity, interaction) in changes {
             if interaction == Interaction::Pressed {
-                new_presses.push(entity);
+                pressed = true;
+                if !quick {
+                    new_presses.push(entity);
+                } else if tap_ok {
+                    fired.push(entity);
+                }
             } else if let Some(idx) = self.armed.iter().position(|e| *e == entity) {
                 self.armed.swap_remove(idx);
                 let released_on_target =
@@ -190,11 +201,21 @@ impl PressArm {
                 }
             }
         }
-        if !new_presses.is_empty() {
+        // Any press replaces the armed list, emptying it on a quick tap: nothing fires twice.
+        if pressed {
             self.armed = new_presses;
         }
         fired
     }
+}
+
+/// True when every touch that started this frame also ended in it and no finger is down.
+fn is_quick_tap(touches: &Touches) -> bool {
+    touches.iter().next().is_none()
+        && touches.iter_just_pressed().next().is_some()
+        && touches
+            .iter_just_pressed()
+            .all(|t| touches.just_released(t.id()))
 }
 
 /// True when every touch released this frame stayed within [`TAP_SLOP_PX`] of where it started.
@@ -607,5 +628,79 @@ mod tests {
         assert_eq!(mem.touch_panel, Some(ScrollPanelKind::Modal));
         mem.set_offset(ScrollPanelKind::Modal, 42.0);
         assert_eq!(mem.modal_offset_y, 42.0);
+    }
+
+    /// Queues one touch event without advancing the frame.
+    fn send_touch(app: &mut App, phase: TouchPhase, id: u64, y: f32) {
+        app.world_mut().send_event(TouchInput {
+            phase,
+            position: Vec2::new(10.0, y),
+            window: Entity::PLACEHOLDER,
+            force: None,
+            id,
+        });
+    }
+
+    fn taps(app: &App, arm: &mut PressArm, change: Interaction) -> Vec<Entity> {
+        arm.completed_taps(
+            [(entity(), change)],
+            app.world().resource::<Touches>(),
+            &UiScrollMemory::default(),
+        )
+    }
+
+    #[test]
+    fn a_touch_within_one_frame_fires_exactly_once() {
+        let mut app = test_app();
+        let mut arm = PressArm::default();
+        send_touch(&mut app, TouchPhase::Started, 1, 10.0);
+        send_touch(&mut app, TouchPhase::Ended, 1, 11.0);
+        app.update();
+        let mut fired = taps(&app, &mut arm, Interaction::Pressed);
+        app.update();
+        fired.extend(taps(&app, &mut arm, Interaction::None));
+        assert_eq!(fired, vec![entity()]);
+    }
+
+    #[test]
+    fn a_flick_within_one_frame_never_fires() {
+        for next in [Interaction::None, Interaction::Hovered] {
+            let mut app = test_app();
+            let mut arm = PressArm::default();
+            let far = 10.0 + TAP_SLOP_PX * 4.0;
+            send_touch(&mut app, TouchPhase::Started, 1, 10.0);
+            send_touch(&mut app, TouchPhase::Moved, 1, far);
+            send_touch(&mut app, TouchPhase::Ended, 1, far);
+            app.update();
+            let mut fired = taps(&app, &mut arm, Interaction::Pressed);
+            app.update();
+            fired.extend(taps(&app, &mut arm, next));
+            assert!(fired.is_empty(), "{next:?}");
+        }
+    }
+
+    #[test]
+    fn a_touch_cancelled_within_one_frame_never_fires() {
+        let mut app = test_app();
+        let mut arm = PressArm::default();
+        send_touch(&mut app, TouchPhase::Started, 1, 10.0);
+        send_touch(&mut app, TouchPhase::Canceled, 1, 10.0);
+        app.update();
+        let mut fired = taps(&app, &mut arm, Interaction::Pressed);
+        app.update();
+        fired.extend(taps(&app, &mut arm, Interaction::None));
+        assert!(fired.is_empty());
+    }
+
+    #[test]
+    fn a_second_finger_tapping_while_one_is_held_does_not_fire_at_once() {
+        let mut app = test_app();
+        let mut arm = PressArm::default();
+        send_touch(&mut app, TouchPhase::Started, 1, 10.0);
+        app.update();
+        send_touch(&mut app, TouchPhase::Started, 2, 50.0);
+        send_touch(&mut app, TouchPhase::Ended, 2, 50.0);
+        app.update();
+        assert!(taps(&app, &mut arm, Interaction::Pressed).is_empty());
     }
 }

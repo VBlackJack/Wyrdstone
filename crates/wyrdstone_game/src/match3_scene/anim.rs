@@ -1089,7 +1089,7 @@ pub fn secure_weekly_medal(
     };
     ctx.set_changed();
     input_state.undo_snapshot = None;
-    input_state.dirty_hud = true;
+    input_state.stale_hud = true;
     let name = ctx.data.i18n.t(weekly_medal_name_key(medal)).to_string();
     spawn_board_toast(
         &mut commands,
@@ -1133,7 +1133,7 @@ pub fn tick_board_animation(
             if let Some(session) = ctx.active_session.as_mut() {
                 session.clear_boss_hit_marker();
             }
-            input_state.dirty_hud = true;
+            input_state.stale_hud = true;
         }
     }
 
@@ -1992,7 +1992,7 @@ pub fn tick_board_animation(
                             }
                             input_state.shake_secs = SHAKE_DURATION_SECS;
                             input_state.dirty_board = true;
-                            input_state.dirty_hud = true;
+                            input_state.stale_hud = true;
                         }
                         if let Some(fp) = frost_pos {
                             let w = cell_to_world(fp, &input_state);
@@ -2005,11 +2005,11 @@ pub fn tick_board_animation(
                                 0.38,
                             );
                             input_state.dirty_board = true;
-                            input_state.dirty_hud = true;
+                            input_state.stale_hud = true;
                         }
                         if did_shuffle {
                             input_state.dirty_board = true;
-                            input_state.dirty_hud = true;
+                            input_state.stale_hud = true;
                         }
                         match end.outcome {
                             LevelOutcome::Victory => {

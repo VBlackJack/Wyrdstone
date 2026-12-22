@@ -48,6 +48,8 @@ const PHONE_RAIL_PADDING_PX: f32 = 5.0;
 /// Between the scrolling column of a phone rail and its scrollbar.
 const PHONE_RAIL_TRACK_GAP_PX: f32 = 3.0;
 const PHONE_RAIL_SCROLL_PAD_PX: f32 = 2.0;
+/// Shortest cascade chain which the combo banner reports.
+const COMBO_BANNER_MIN: u32 = 2;
 
 fn moves_label(i18n: &I18nCatalog, session: &LevelSession) -> String {
     if session.is_blitz {
@@ -297,7 +299,7 @@ pub(super) fn hud_shape(
         HudBanner::FrostSpread
     } else if session.last_shuffled {
         HudBanner::Shuffled
-    } else if session.last_combo >= 2 {
+    } else if session.last_combo >= COMBO_BANNER_MIN {
         HudBanner::Combo
     } else {
         HudBanner::None
@@ -396,6 +398,10 @@ impl HudTextQueries<'_, '_> {
                     None => continue,
                 }
             } else if combo.is_some() {
+                // The drawn banner may be out of date while a redraw waits.
+                if session.last_combo < COMBO_BANNER_MIN {
+                    continue;
+                }
                 combo_label(i18n, session)
             } else if fury.is_some() {
                 fury_label(i18n, session, is_compact)
@@ -1079,7 +1085,7 @@ fn spawn_status_banner(parent: &mut ChildBuilder, i18n: &I18nCatalog, session: &
             },
             TextColor(COLOR_ACCENT_GOLD),
         ));
-    } else if session.last_combo >= 2 {
+    } else if session.last_combo >= COMBO_BANNER_MIN {
         parent.spawn((
             Match3ComboText,
             Text::new(combo_label(i18n, session)),
