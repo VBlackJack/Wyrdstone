@@ -50,6 +50,8 @@ const DESKTOP: Viewport = Viewport("desktop", 1360.0, 860.0);
 const WIDE: Viewport = Viewport("wide", 2560.0, 1080.0);
 const PORTRAIT: Viewport = Viewport("portrait", 390.0, 844.0);
 const PHONE: Viewport = Viewport("phone", 844.0, 390.0);
+const HD: Viewport = Viewport("hd", 1920.0, 1080.0);
+const TALL: Viewport = Viewport("tall", 412.0, 892.0);
 
 /// Adjusts the freshly installed profile right before a shot.
 type Prepare = fn(&mut GameContext);
@@ -176,7 +178,24 @@ fn all_shots() -> Vec<Shot> {
         none,
         &[],
     );
-    add("city_fresh", &every, Profile::Fresh, hub, none, &[]);
+    let village = [DESKTOP, HD, PORTRAIT, TALL, PHONE];
+    add("city_fresh", &village, Profile::Fresh, hub, none, &[]);
+    add(
+        "city_humble",
+        &village,
+        Profile::Late,
+        hub,
+        |c| grow_village(c, 1, 0),
+        &[],
+    );
+    add(
+        "city_grown",
+        &[DESKTOP, PHONE],
+        Profile::Late,
+        hub,
+        |c| grow_village(c, 2, 5),
+        &[],
+    );
     add(
         "city_mid",
         &[DESKTOP, WIDE, PORTRAIT, PHONE],
@@ -187,10 +206,10 @@ fn all_shots() -> Vec<Shot> {
     );
     add(
         "city_late",
-        &[DESKTOP, WIDE, PORTRAIT, PHONE],
+        &[DESKTOP, HD, WIDE, PORTRAIT, TALL, PHONE],
         Profile::Late,
         hub,
-        none,
+        |c| grow_village(c, 3, 10),
         &[],
     );
     add(
@@ -299,6 +318,14 @@ fn all_shots() -> Vec<Shot> {
         &[],
     );
     shots
+}
+
+/// Sets every building to `tier` and the wonder to `wonder_stage`.
+fn grow_village(ctx: &mut GameContext, tier: u32, wonder_stage: u8) {
+    for building in &ctx.data.buildings {
+        ctx.city.building_tiers.insert(building.id.clone(), tier);
+    }
+    ctx.city.wonder_stage = wonder_stage;
 }
 
 fn start_level(ctx: &mut GameContext, level_id: &str) {

@@ -1145,15 +1145,19 @@ impl LevelSession {
         self.level.building_id == WEEKLY_CHALLENGE_BUILDING_ID
     }
 
+    /// True while a running Weekly Challenge has at least a Bronze medal to keep.
+    pub fn can_bank_weekly_run(&self) -> bool {
+        self.is_weekly_challenge()
+            && self.outcome == LevelOutcome::InProgress
+            && weekly_medal_for_score(self.score) > 0
+    }
+
     /// Ends a Weekly Challenge run early, keeping the medal already earned.
     ///
     /// Returns `false` (session untouched) below Bronze or outside a running weekly board.
     /// Unplayed moves are forfeited so that quitting never pays a move bonus.
     pub fn bank_weekly_run(&mut self) -> bool {
-        if !self.is_weekly_challenge()
-            || self.outcome != LevelOutcome::InProgress
-            || weekly_medal_for_score(self.score) == 0
-        {
+        if !self.can_bank_weekly_run() {
             return false;
         }
         self.moves_left = 0;
@@ -1226,6 +1230,15 @@ impl LevelSession {
         if let Some(boss) = self.boss.as_mut() {
             boss.stagger_enabled = true;
         }
+    }
+
+    /// Resizes the Divine Fury gauge, keeping the share already charged. Call it after the flat
+    /// starting bonuses, which are expressed for the default gauge.
+    pub fn set_fury_cost(&mut self, cost: u32) {
+        let cost = cost.max(1);
+        let scaled = u64::from(self.fury) * u64::from(cost) / u64::from(self.fury_max.max(1));
+        self.fury = scaled.min(u64::from(cost)) as u32;
+        self.fury_max = cost;
     }
 
     /// Adds charge toward Ragnarok Overdrive, igniting Overdrive when reaching `overdrive_max`.
@@ -1369,6 +1382,12 @@ impl LevelSession {
                     .saturating_add(tuning.blessing_idunn_extra_moves);
             }
         }
+    }
+
+    /// The swap that helps the unfinished objectives most, or the board's own hint when no
+    /// swap does. Reads the session only: no random draw, no state change.
+    pub fn best_hint_move(&self, balance: &BalanceConfig) -> Option<(CellPos, CellPos)> {
+        crate::hint::best_move(self, balance)
     }
 
     /// Returns true when the Divine Fury gauge is fully charged and ready to unleash.

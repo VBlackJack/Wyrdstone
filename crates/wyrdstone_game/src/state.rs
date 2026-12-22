@@ -27,9 +27,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use wyrdstone_core::save::{LoadOutcome, ReadOnlyResolution};
 use wyrdstone_core::save::{DEFAULT_BGM_VOLUME, DEFAULT_SFX_VOLUME};
 use wyrdstone_core::{
-    last_stand_cost, ActiveTool, BalanceConfig, CityState, DailyBlessing, ExpeditionRun,
-    GameDataBundle, GauntletRun, Language, LevelOutcome, LevelSession, OfflineVaultSummary,
-    ResourceBundle, SaveData, HUB_BUILDING_ID, OFFLINE_VAULT_MIN_ABSENCE_SECS,
+    last_stand_cost, ActiveTool, BalanceConfig, CityState, DailyBlessing, DailyBountyKind,
+    EndlessDecreeKind, ExpeditionRun, GameDataBundle, GauntletRun, Language, LevelOutcome,
+    LevelSession, OfflineVaultSummary, ResourceBundle, SaveData, HUB_BUILDING_ID,
+    OFFLINE_VAULT_MIN_ABSENCE_SECS,
 };
 
 /// File name of the primary save inside the platform data directory.
@@ -469,9 +470,126 @@ impl GameContext {
 
     /// Settles what the previous board left behind before another one is launched.
     fn prepare_launch(&mut self) {
+        self.bank_active_weekly_run();
         self.forfeit_gauntlet();
         self.defeated_expedition = None;
         self.restore_entropy_rng();
+    }
+
+    /// Records the running Weekly Challenge when it already holds a medal, as a retreat would.
+    fn bank_active_weekly_run(&mut self) {
+        let Some(session) = self.active_session.as_mut() else {
+            return;
+        };
+        if !session.bank_weekly_run() {
+            return;
+        }
+        let level_id = session.level.id.clone();
+        let score = session.score;
+        let rewards = session.earned_rewards(&self.data.balance);
+        self.record_weekly_run(&level_id, score, &rewards);
+        self.record_board_progress(
+            wyrdstone_core::WEEKLY_CHALLENGE_BUILDING_ID,
+            false,
+            wyrdstone_core::SKALD_XP_DAILY_WIN,
+        );
+        self.persist();
+    }
+
+    /// Restarts the running board. Giving it up breaks the win streak, except on a Trial or a
+    /// Weekly run that is banked instead. A refused restart changes nothing.
+    pub fn restart_board(&mut self) -> Result<(), &'static str> {
+        let streak = self.city.stats.win_streak;
+        if self
+            .active_session
+            .as_ref()
+            .is_some_and(|s| !s.is_trial && !s.can_bank_weekly_run())
+        {
+            self.city.reset_win_streak();
+        }
+        let result = self.restart_active_level();
+        if result.is_err() {
+            self.city.stats.win_streak = streak;
+        }
+        result
+    }
+
+    /// Records a Weekly Challenge run under the week of its board, returning
+    /// `(medal, is_new_best, rewards)`.
+    pub fn record_weekly_run(
+        &mut self,
+        level_id: &str,
+        score: u32,
+        rewards: &ResourceBundle,
+    ) -> (u8, bool, ResourceBundle) {
+        let week = wyrdstone_core::weekly_week_from_level_id(level_id)
+            .unwrap_or_else(|| wyrdstone_core::weekly_challenge_week_index(today_day_index()));
+        let (medal, is_new_best, total, _) =
+            self.city.record_weekly_challenge_run(week, score, rewards);
+        (medal, is_new_best, total)
+    }
+
+    /// Credits what every won board feeds: relics, bounties, the Endless Decree and Skald XP.
+    pub fn record_board_progress(&mut self, building_id: &str, beats_boss: bool, skald_xp: u32) {
+        self.last_discovered_relic_key = self
+            .city
+            .discover_next_relic_for_building(building_id, &self.data.collections);
+        self.roll_daily_bounties(today_day_index());
+        self.city
+            .daily_bounties
+            .record_progress(DailyBountyKind::WinBoards, 1);
+        self.city
+            .record_endless_decree_progress(&self.data.quests, EndlessDecreeKind::WinRaids, 1);
+        if beats_boss {
+            self.city.record_endless_decree_progress(
+                &self.data.quests,
+                EndlessDecreeKind::DefeatBosses,
+                1,
+            );
+        }
+        self.city.skald_pass.add_xp(skald_xp);
+        self.last_skald_xp_gained = skald_xp;
+    }
+
+    /// Records a won Expedition wave and rolls the boons offered before the next one.
+    pub fn record_expedition_win(&mut self, rewards: &ResourceBundle, is_boss: bool) {
+        let wave = self.active_expedition.as_ref().map_or(1, |r| r.wave);
+        self.city
+            .record_expedition_wave(wave, rewards, &self.data.balance);
+        for kind in [
+            EndlessDecreeKind::CompleteExpeditionWaves,
+            EndlessDecreeKind::WinRaids,
+        ] {
+            self.city
+                .record_endless_decree_progress(&self.data.quests, kind, 1);
+        }
+        if is_boss {
+            self.city.glory = self.city.glory.saturating_add(25);
+            self.city.record_endless_decree_progress(
+                &self.data.quests,
+                EndlessDecreeKind::DefeatBosses,
+                1,
+            );
+        }
+        self.city.skald_pass.add_xp(if is_boss {
+            wyrdstone_core::SKALD_XP_BOSS_WIN
+        } else {
+            wyrdstone_core::SKALD_XP_BOARD_WIN
+        });
+        self.roll_daily_bounties(today_day_index());
+        self.city
+            .daily_bounties
+            .record_progress(DailyBountyKind::WinBoards, 1);
+        if self
+            .active_expedition
+            .as_ref()
+            .is_some_and(|r| r.active_oath == Some(wyrdstone_core::ExpeditionOath::IronVow))
+        {
+            self.city.glory = self.city.glory.saturating_add(15);
+        }
+        if let Some(run) = self.active_expedition.as_mut() {
+            run.roll_boon_choices_v2(&self.data.balance.expedition, &mut self.rng);
+        }
     }
 
     /// Ends a running Gauntlet, paying the stages already cleared as a defeat would.
@@ -1048,13 +1166,14 @@ impl GameContext {
         if !self.city.try_spend_energy(&self.data.balance) {
             return Err("city.error.not_enough_energy");
         }
+        // Before the week can roll over: the run being left belongs to the stored week.
+        self.prepare_launch();
         let day_idx = today_day_index();
         // A clock set back keeps playing the latest week, so the run can still be recorded.
         let week_idx = wyrdstone_core::weekly_challenge_week_index(day_idx)
             .max(self.city.weekly_challenge.week_index);
         self.city.weekly_challenge.ensure_for_week(week_idx);
         let level_def = wyrdstone_core::LevelDef::weekly_challenge(week_idx);
-        self.prepare_launch();
         let amulet = self.city.active_amulet_effect(&self.data.amulets);
         let city_bonuses = self.city.compute_bonuses(&self.data.balance);
         let mut session = LevelSession::start_full(
@@ -1108,6 +1227,7 @@ impl GameContext {
         self.apply_realm_era_scaling(&mut session);
         let aid = self.city.valkyrie_aid_for_level(level_id);
         session.apply_valkyrie_aid(aid, &mut self.rng);
+        session.set_fury_cost(self.data.balance.puzzle_fury_cost);
         self.active_gauntlet = None;
         self.active_level_id = Some(level_id.to_string());
         self.active_session = Some(session);
@@ -1322,7 +1442,6 @@ impl GameContext {
         if !self.city.try_spend_energy(&self.data.balance) {
             return Err("city.error.not_enough_energy");
         }
-        self.prepare_launch();
         let run = GauntletRun::new(&self.data.bosses);
         let Some(boss_id) = run.current_boss_id() else {
             return Err("city.error.level_not_found");
@@ -1330,6 +1449,7 @@ impl GameContext {
         let Some(boss_def) = self.data.boss_by_id(boss_id).cloned() else {
             return Err("city.error.level_not_found");
         };
+        self.prepare_launch();
         let amulet = self.city.active_amulet_effect(&self.data.amulets);
         let city_bonuses = self.city.compute_bonuses(&self.data.balance);
         let mut session = LevelSession::start_gauntlet_stage(
@@ -1815,6 +1935,33 @@ mod defect_tests {
             .advance_after_stage(12, 0, 0, 100, rewards);
     }
 
+    fn fury_max(ctx: &GameContext) -> u32 {
+        ctx.active_session.as_ref().expect("session").fury_max
+    }
+
+    #[test]
+    fn only_village_levels_use_the_bigger_fury_gauge() {
+        let mut ctx = GameContext::for_tests();
+        let level_id = ctx.data.levels[0].id.clone();
+        ctx.start_level(&level_id).expect("level starts");
+        assert_eq!(fury_max(&ctx), ctx.data.balance.puzzle_fury_cost);
+
+        ctx.start_daily_trial().expect("daily starts");
+        assert_eq!(fury_max(&ctx), wyrdstone_core::FURY_CHARGE_MAX);
+        ctx.start_valhalla_blitz().expect("blitz starts");
+        assert_eq!(fury_max(&ctx), wyrdstone_core::FURY_CHARGE_MAX);
+        ctx.start_weekly_challenge().expect("weekly starts");
+        assert_eq!(fury_max(&ctx), wyrdstone_core::FURY_CHARGE_MAX);
+        ctx.city.glory = 1_000_000;
+        let boss_id = ctx.data.bosses[0].id.clone();
+        ctx.start_boss_raid(&boss_id).expect("boss starts");
+        assert_eq!(fury_max(&ctx), wyrdstone_core::FURY_CHARGE_MAX);
+        ctx.start_gauntlet().expect("gauntlet starts");
+        assert_eq!(fury_max(&ctx), wyrdstone_core::FURY_CHARGE_MAX);
+        ctx.start_expedition().expect("expedition starts");
+        assert_eq!(fury_max(&ctx), wyrdstone_core::FURY_CHARGE_MAX);
+    }
+
     #[test]
     fn retreating_from_the_gauntlet_pays_like_a_defeat() {
         let mut ctx = GameContext::for_tests();
@@ -1858,6 +2005,97 @@ mod defect_tests {
             second.moves_left,
             12 + wyrdstone_core::GAUNTLET_STAGE_BONUS_MOVES + blessing_moves
         );
+    }
+
+    fn weekly_at_bronze(ctx: &mut GameContext) {
+        ctx.start_weekly_challenge().expect("weekly starts");
+        ctx.active_session.as_mut().expect("session").score =
+            wyrdstone_core::WEEKLY_MEDAL_THRESHOLDS[0];
+    }
+
+    #[test]
+    fn restarting_a_medalled_weekly_run_banks_it_first() {
+        let mut ctx = GameContext::for_tests();
+        weekly_at_bronze(&mut ctx);
+        ctx.city.stats.win_streak = 2;
+
+        ctx.restart_board().expect("restart");
+
+        let weekly = &ctx.city.weekly_challenge;
+        assert_eq!(
+            weekly.best_score,
+            wyrdstone_core::WEEKLY_MEDAL_THRESHOLDS[0]
+        );
+        assert_eq!(weekly.claimed_medal, 1);
+        assert_eq!(ctx.city.stats.win_streak, 3);
+        assert_eq!(ctx.city.stats.total_victories, 1);
+        assert_eq!(ctx.active_session.as_ref().expect("new run").score, 0);
+    }
+
+    #[test]
+    fn another_launch_banks_a_medalled_weekly_run_without_a_move_bonus() {
+        let mut ctx = GameContext::for_tests();
+        weekly_at_bronze(&mut ctx);
+        let session = ctx.active_session.clone().expect("session");
+        let mut banked = session.clone();
+        assert!(banked.bank_weekly_run());
+        let (medal_reward, _, _) = wyrdstone_core::weekly_medal_reward(1);
+        let mut expected = ctx.city.resources;
+        expected.add(&banked.earned_rewards(&ctx.data.balance));
+        expected.add(&medal_reward);
+        let trial_id = ctx.data.trials[0].id.clone();
+
+        ctx.start_trial(&trial_id).expect("trial starts");
+
+        assert_eq!(ctx.city.resources, expected);
+        assert_eq!(ctx.city.weekly_challenge.claimed_medal, 1);
+    }
+
+    #[test]
+    fn a_refused_launch_leaves_the_weekly_run_alone() {
+        let mut ctx = GameContext::for_tests();
+        weekly_at_bronze(&mut ctx);
+        ctx.city.energy = 0;
+        ctx.city.stats.win_streak = 2;
+
+        assert!(ctx.restart_board().is_err());
+
+        assert_eq!(ctx.city.weekly_challenge.best_score, 0);
+        assert_eq!(ctx.city.stats.win_streak, 2);
+        assert_eq!(
+            ctx.active_session.as_ref().map(|s| s.outcome),
+            Some(LevelOutcome::InProgress)
+        );
+    }
+
+    #[test]
+    fn a_trial_left_midway_does_not_seed_the_next_boards() {
+        let mut ctx = GameContext::for_tests();
+        let trial_id = ctx.data.trials[0].id.clone();
+        let level_id = ctx.data.levels[0].id.clone();
+        let mut boards = Vec::new();
+        for _ in 0..2 {
+            ctx.start_trial(&trial_id).expect("trial starts");
+            ctx.start_level(&level_id).expect("level starts");
+            let session = ctx.active_session.as_ref().expect("session");
+            boards.push(format!("{:?}", session.board));
+        }
+        assert_ne!(boards[0], boards[1]);
+    }
+
+    #[test]
+    fn expedition_waves_count_for_the_win_boards_bounty() {
+        let mut ctx = GameContext::for_tests();
+        ctx.start_expedition().expect("expedition starts");
+        ctx.roll_daily_bounties(today_day_index());
+        let bounty = &mut ctx.city.daily_bounties.bounties[0];
+        bounty.kind = DailyBountyKind::WinBoards;
+        bounty.progress = 0;
+        bounty.claimed = false;
+
+        ctx.record_expedition_win(&ResourceBundle::default(), false);
+
+        assert_eq!(ctx.city.daily_bounties.bounties[0].progress, 1);
     }
 
     fn city_with_a_harvesting_building(ctx: &mut GameContext) {

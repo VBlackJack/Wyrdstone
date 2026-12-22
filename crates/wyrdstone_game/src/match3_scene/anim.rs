@@ -1035,10 +1035,7 @@ pub fn tick_board_animation(
             if input_state.idle_secs >= hint_delay {
                 if !input_state.hint_checked {
                     input_state.hint_checked = true;
-                    input_state.hint_pair = ctx
-                        .active_session
-                        .as_ref()
-                        .and_then(|s| s.board.find_best_hint_move());
+                    input_state.hint_pair = super::suggested_swap(&ctx);
                 }
                 if let Some((ha, hb)) = input_state.hint_pair {
                     if hint_rings.is_empty() {
@@ -2370,47 +2367,7 @@ pub(super) fn finalize_level_transition(
                     ctx.last_stars = if victory.hit_par { 3 } else { 2 };
                 }
             } else if building_id == wyrdstone_core::expedition::EXPEDITION_BUILDING_ID {
-                let wave = ctx.active_expedition.as_ref().map(|r| r.wave).unwrap_or(1);
-                ctx.city
-                    .record_expedition_wave(wave, &rewards, &ctx.data.balance);
-                ctx.city.record_endless_decree_progress(
-                    &ctx.data.quests,
-                    wyrdstone_core::EndlessDecreeKind::CompleteExpeditionWaves,
-                    1,
-                );
-                ctx.city.record_endless_decree_progress(
-                    &ctx.data.quests,
-                    wyrdstone_core::EndlessDecreeKind::WinRaids,
-                    1,
-                );
-                if boss_def.is_some() {
-                    ctx.city.glory = ctx.city.glory.saturating_add(25);
-                    ctx.city.record_endless_decree_progress(
-                        &ctx.data.quests,
-                        wyrdstone_core::EndlessDecreeKind::DefeatBosses,
-                        1,
-                    );
-                }
-                let exp_xp = if boss_def.is_some() {
-                    SKALD_XP_BOSS_WIN
-                } else {
-                    SKALD_XP_BOARD_WIN
-                };
-                ctx.city.skald_pass.add_xp(exp_xp);
-                ctx.roll_daily_bounties(crate::state::today_day_index());
-                ctx.city
-                    .daily_bounties
-                    .record_progress(DailyBountyKind::WinBoards, 1);
-                if ctx
-                    .active_expedition
-                    .as_ref()
-                    .is_some_and(|r| r.active_oath == Some(wyrdstone_core::ExpeditionOath::IronVow))
-                {
-                    ctx.city.glory = ctx.city.glory.saturating_add(15);
-                }
-                if let Some(run) = ctx.active_expedition.as_mut() {
-                    run.roll_boon_choices_v2(&ctx.data.balance.expedition, &mut ctx.rng);
-                }
+                ctx.record_expedition_win(&rewards, boss_def.is_some());
                 ctx.last_unlocked_modes = wyrdstone_core::newly_unlocked_modes(
                     before_modes_mask,
                     ctx.city.unlocked_modes_mask(),
@@ -2429,13 +2386,8 @@ pub(super) fn finalize_level_transition(
                 ctx.last_blitz_medal = Some(medal);
                 ctx.last_blitz_new_best = is_new_best;
             } else if building_id == wyrdstone_core::WEEKLY_CHALLENGE_BUILDING_ID {
-                let week_idx =
-                    wyrdstone_core::weekly_week_from_level_id(&level_id).unwrap_or_else(|| {
-                        wyrdstone_core::weekly_challenge_week_index(crate::state::today_day_index())
-                    });
-                let (medal, is_new_best, total_res, _) = ctx
-                    .city
-                    .record_weekly_challenge_run(week_idx, score, &rewards);
+                let (medal, is_new_best, total_res) =
+                    ctx.record_weekly_run(&level_id, score, &rewards);
                 ctx.last_weekly_medal = Some(medal);
                 ctx.last_weekly_new_best = is_new_best;
                 ctx.last_rewards = total_res;
@@ -2471,25 +2423,8 @@ pub(super) fn finalize_level_transition(
             ctx.last_discovered_relic_key = None;
             ctx.last_skald_xp_gained = 0;
             if !trial_replay {
-                ctx.last_discovered_relic_key = ctx
-                    .city
-                    .discover_next_relic_for_building(&building_id, &ctx.data.collections);
-                ctx.roll_daily_bounties(crate::state::today_day_index());
-                ctx.city
-                    .daily_bounties
-                    .record_progress(DailyBountyKind::WinBoards, 1);
-                ctx.city.record_endless_decree_progress(
-                    &ctx.data.quests,
-                    wyrdstone_core::EndlessDecreeKind::WinRaids,
-                    1,
-                );
-                if boss_def.is_some() || building_id == wyrdstone_core::GAUNTLET_BUILDING_ID {
-                    ctx.city.record_endless_decree_progress(
-                        &ctx.data.quests,
-                        wyrdstone_core::EndlessDecreeKind::DefeatBosses,
-                        1,
-                    );
-                }
+                let beats_boss =
+                    boss_def.is_some() || building_id == wyrdstone_core::GAUNTLET_BUILDING_ID;
                 let skald_xp = if building_id == wyrdstone_core::GAUNTLET_BUILDING_ID
                     || building_id == wyrdstone_core::BOSS_RAID_BUILDING_ID
                 {
@@ -2501,8 +2436,7 @@ pub(super) fn finalize_level_transition(
                 } else {
                     SKALD_XP_BOARD_WIN
                 };
-                ctx.city.skald_pass.add_xp(skald_xp);
-                ctx.last_skald_xp_gained = skald_xp;
+                ctx.record_board_progress(&building_id, beats_boss, skald_xp);
             }
             ctx.last_glory_reward = ctx.city.glory.saturating_sub(glory_before);
             ctx.last_unlocked_modes = wyrdstone_core::newly_unlocked_modes(

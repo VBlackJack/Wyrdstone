@@ -132,7 +132,8 @@ fn objective_label_for_session(
 
 fn fury_label(i18n: &I18nCatalog, session: &LevelSession, is_compact: bool) -> String {
     let fury_ready = session.can_trigger_fury();
-    let fury_pct = ((session.fury as f32 / session.fury_max.max(1) as f32) * 100.0).round() as u32;
+    // Rounded down so that the label never shows 100% before the gauge is full.
+    let fury_pct = session.fury.saturating_mul(100) / session.fury_max.max(1);
     let patron_name = i18n.t(session.patron.name_key()).to_string();
     if is_compact {
         if fury_ready {
@@ -530,10 +531,10 @@ fn spawn_moves_score_overdrive(
                 for s_idx in 0..3u8 {
                     let active = s_idx < stars_now;
                     srow.spawn((
-                        ImageNode::new(vfx.icon_star.clone()).with_color(if active {
-                            Color::WHITE
+                        ImageNode::new(if active {
+                            vfx.icon_star.clone()
                         } else {
-                            Color::srgba(0.28, 0.34, 0.44, 0.40)
+                            vfx.icon_star_empty.clone()
                         }),
                         Node {
                             width: Val::Px(13.0),

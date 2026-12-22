@@ -1464,14 +1464,22 @@ fn execute_patron_fury(
     }
 }
 
+/// Swap to suggest on the running board. Trials are puzzles, so they only get a legal swap and
+/// never the one that helps most.
+fn suggested_swap(ctx: &GameContext) -> Option<(CellPos, CellPos)> {
+    let session = ctx.active_session.as_ref()?;
+    if session.is_trial {
+        session.board.find_best_hint_move()
+    } else {
+        session.best_hint_move(&ctx.data.balance)
+    }
+}
+
 fn request_board_hint(ctx: &GameContext, input_state: &mut Match3InputState) -> bool {
     input_state.clear_hint();
     input_state.idle_secs = HINT_IDLE_SECS;
     input_state.hint_checked = true;
-    input_state.hint_pair = ctx
-        .active_session
-        .as_ref()
-        .and_then(|s| s.board.find_best_hint_move());
+    input_state.hint_pair = suggested_swap(ctx);
     input_state.hint_pair.is_some()
 }
 
@@ -2014,6 +2022,10 @@ pub fn handle_match3_hud_buttons(
                 input_state.dirty_hud = true;
             }
             Match3UiAction::RestartBoard => {
+                // A won board is not recorded yet during the celebration.
+                if matches!(input_state.phase, BoardAnimPhase::VictoryCelebration { .. }) {
+                    continue;
+                }
                 let is_trial_now = ctx.active_session.as_ref().is_some_and(|s| s.is_trial);
                 if !is_trial_now && !input_state.confirm_restart {
                     input_state.confirm_restart = true;
@@ -2022,12 +2034,8 @@ pub fn handle_match3_hud_buttons(
                     continue;
                 }
                 input_state.confirm_restart = false;
-                let prev_streak = ctx.city.stats.win_streak;
-                if !is_trial_now {
-                    ctx.city.reset_win_streak();
-                }
                 if ctx.active_level_id.is_some() {
-                    let res = ctx.restart_active_level();
+                    let res = ctx.restart_board();
                     if res.is_ok() {
                         *input_state = Match3InputState {
                             reduced_motion: ctx.reduced_motion,
@@ -2047,13 +2055,10 @@ pub fn handle_match3_hud_buttons(
                         scroll_mem.right_rail_offset_y = 0.0;
                         play_sfx(&mut commands, &sound_bank, SfxKind::Swap);
                     } else {
-                        ctx.city.stats.win_streak = prev_streak;
                         play_sfx(&mut commands, &sound_bank, SfxKind::Invalid);
                         haptics.send(HapticEvent(HapticKind::Error));
                         input_state.dirty_hud = true;
                     }
-                } else {
-                    ctx.city.stats.win_streak = prev_streak;
                 }
             }
             Match3UiAction::TriggerFury => {
