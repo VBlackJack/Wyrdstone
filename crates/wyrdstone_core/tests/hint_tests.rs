@@ -20,8 +20,8 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::time::Instant;
 use wyrdstone_core::{
-    Board, Cell, CellPos, GameDataBundle, Language, LevelSession, Objective, ObjectiveProgress,
-    RuneType,
+    Board, Cell, CellPos, GameDataBundle, Language, LevelOutcome, LevelSession, Objective,
+    ObjectiveProgress, RuneType,
 };
 
 const SIZE: usize = 6;
@@ -158,4 +158,50 @@ fn stays_fast_on_a_full_board() {
     println!("best_hint_move mean: {mean:?}");
     // Loose ceiling: the target is 2 ms, shared test machines are noisy.
     assert!(mean.as_millis() < 20, "{mean:?}");
+}
+
+/// Loose release-independent floor: a player with no bonus who always plays the hinted swap and
+/// never casts Divine Fury must still be able to win every village level.
+#[test]
+fn every_village_level_stays_winnable_without_divine_fury() {
+    const RUNS: u64 = 40;
+    let data = data();
+    let failures: Vec<String> = std::thread::scope(|scope| {
+        let handles: Vec<_> = data
+            .levels
+            .iter()
+            .map(|level| {
+                let balance = &data.balance;
+                scope.spawn(move || {
+                    let wins = (0..RUNS)
+                        .filter(|&seed| {
+                            let mut rng = StdRng::seed_from_u64(seed);
+                            let mut session = LevelSession::start(level.clone(), &mut rng);
+                            session.apply_session_tuning(&balance.session);
+                            session.set_fury_cost(balance.puzzle_fury_cost);
+                            while session.outcome == LevelOutcome::InProgress {
+                                let Some((a, b)) = session.best_hint_move(balance) else {
+                                    break;
+                                };
+                                session.play_swap(a, b, balance, &mut rng);
+                            }
+                            session.outcome == LevelOutcome::Victory
+                        })
+                        .count() as u64;
+                    let floor_pct = match (level.id.as_str(), level.id.rsplit('_').next()) {
+                        ("great_hall_1", _) => 75,
+                        (_, Some("1")) => 40,
+                        (_, Some("2")) => 25,
+                        _ => 10,
+                    };
+                    (wins * 100 < floor_pct * RUNS).then(|| format!("{}: {wins}/{RUNS}", level.id))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().expect("simulation thread must not panic"))
+            .collect()
+    });
+    assert!(failures.is_empty(), "{failures:?}");
 }

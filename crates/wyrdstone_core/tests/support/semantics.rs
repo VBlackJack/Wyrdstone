@@ -17,7 +17,7 @@
 //! The property each scenario documents. Seeds were searched until the property held, and the
 //! property is re-asserted on every run so a changed seed or changed rules cannot silently pass.
 
-use super::{bundled, Event, Run};
+use super::{bundled, Event, Run, RECORDED_FORGE_MOVES};
 use wyrdstone_core::{CellPos, LevelOutcome};
 
 fn fail<T>(message: &str) -> Result<T, String> {
@@ -28,7 +28,7 @@ fn fail<T>(message: &str) -> Result<T, String> {
 pub fn check(n: usize, run: &Run) -> Result<(), String> {
     let cleared = run.cleared();
     let ended = run.ended();
-    let forge_moves = bundled().level_by_id("forge_1").map_or(0, |l| l.max_moves);
+    let forge_moves = RECORDED_FORGE_MOVES;
     match n {
         1 => {
             if cleared.len() != 1 || cleared[0].combo != 1 {

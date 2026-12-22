@@ -71,10 +71,40 @@ impl World {
 /// Starts a bundled level, optionally rewriting its definition first.
 pub fn level_world(level_id: &str, seed: u64, tweak: impl FnOnce(&mut LevelDef)) -> World {
     let mut level = bundled().level_by_id(level_id).expect("level").clone();
+    pin_recorded_budget(&mut level);
     tweak(&mut level);
     let mut rng = StdRng::seed_from_u64(seed);
     let session = LevelSession::start(level, &mut rng);
     World::from_session(session, rng)
+}
+
+/// Move budget of `forge_1` when the expected digests were recorded.
+pub const RECORDED_FORGE_MOVES: u32 = 24;
+
+/// Holds move budgets and the `forge_1` rune target at the values the digests were recorded
+/// with, so that balance tuning does not change what these engine tests compare.
+fn pin_recorded_budget(level: &mut LevelDef) {
+    match level.id.as_str() {
+        "forge_1" => {
+            level.max_moves = RECORDED_FORGE_MOVES;
+            for objective in &mut level.objectives {
+                if let Objective::CollectRune { target, .. } = objective {
+                    *target = 16;
+                }
+            }
+        }
+        "great_hall_3" => level.max_moves = 26,
+        "shrine_3" => {
+            level.max_moves = 30;
+            level.time_limit_seconds = Some(130);
+            for objective in &mut level.objectives {
+                if let Objective::ReachScore { target } = objective {
+                    *target = 7000;
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Starts a bundled boss raid with the given patron.
