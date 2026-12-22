@@ -46,7 +46,10 @@ pub enum FingerStep {
         unheard: bool,
     },
     /// The finger that played is gone.
-    Lifted,
+    Lifted {
+        /// It was cancelled or is still down elsewhere: what it aimed at must not be struck.
+        aim_lost: bool,
+    },
 }
 
 /// True while any finger is down, or went down or up this frame.
@@ -117,5 +120,9 @@ pub fn follow_finger(
             });
         }
     }
-    current.map(|_| FingerStep::Lifted)
+    // Not "nothing was released": a tap within one frame is only seen gone a frame later.
+    current.map(|finger| FingerStep::Lifted {
+        aim_lost: !touches.just_released(finger.id)
+            && (touches.get_pressed(finger.id).is_some() || touches.just_canceled(finger.id)),
+    })
 }

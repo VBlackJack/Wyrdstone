@@ -2443,8 +2443,11 @@ fn apply_finger_step(
             }
             (None, Some(at), false)
         }
-        Some(FingerStep::Lifted) => {
+        Some(FingerStep::Lifted { aim_lost }) => {
             input_state.board_finger = None;
+            if aim_lost {
+                input_state.touch_tool_cell = None;
+            }
             (None, None, true)
         }
         None => (None, None, false),

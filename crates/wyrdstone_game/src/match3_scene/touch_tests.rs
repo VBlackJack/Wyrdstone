@@ -27,7 +27,7 @@ use bevy::render::camera::{camera_system, ManualTextureViews};
 use bevy::render::view::ViewVisibility;
 use bevy::ui::{ui_focus_system, UiStack};
 use bevy::window::{WindowCreated, WindowScaleFactorChanged};
-use TouchPhase::{Ended, Moved, Started};
+use TouchPhase::{Canceled, Ended, Moved, Started};
 
 const A: CellPos = CellPos { col: 2, row: 3 };
 const RIGHT_OF_A: CellPos = CellPos { col: 3, row: 3 };
@@ -760,6 +760,12 @@ fn one_finger_aims_a_tool_from_anywhere_and_fires_on_release() {
 
 /// Finger 0 swipes, lifts while the board does not listen, and lands again at `spot`.
 fn land_again_unheard(board: &mut Board, spot: Vec2) {
+    land_again_while_runes_move(board, spot);
+    board.settle();
+}
+
+/// The same, stopping before the runes do.
+fn land_again_while_runes_move(board: &mut Board, spot: Vec2) {
     let (start, end) = (board.at(A), board.at(RIGHT_OF_A));
     board.frame(&[(Started, 0, start)]);
     board.frame(&[(Moved, 0, end)]);
@@ -767,7 +773,6 @@ fn land_again_unheard(board: &mut Board, spot: Vec2) {
     board.frame(&[(Ended, 0, end)]);
     board.frame(&[(Started, 0, spot)]);
     board.arm_a_tool();
-    board.settle();
 }
 
 #[test]
@@ -793,6 +798,64 @@ fn a_finger_on_the_hud_before_the_runes_stop_never_fires_a_tool() {
         board.idle();
         assert!(!board.struck(), "{spot}");
     }
+}
+
+#[test]
+fn a_finger_that_moves_to_the_hud_unheard_keeps_the_tool_aimed_before() {
+    let mut board = Board::new();
+    let mut failures = Vec::new();
+    for spot in [ON_BAR, ON_BUTTON] {
+        board.reopen();
+        land_again_while_runes_move(&mut board, spot);
+        board.state().touch_tool_cell = Some(A);
+        board.settle();
+        board.idle();
+        expect(
+            &mut failures,
+            format!("{spot}, struck"),
+            board.struck(),
+            false,
+        );
+        let armed = board.ctx().armed_tool.is_some();
+        expect(&mut failures, format!("{spot}, armed"), armed, true);
+    }
+    assert_no_failures(&failures);
+}
+
+#[test]
+fn a_cancelled_touch_keeps_the_tool_for_the_next_tap() {
+    let mut board = Board::new();
+    board.arm_a_tool();
+    let on_a = board.at(A);
+    board.frame(&[(Started, 0, on_a)]);
+    board.frame(&[(Canceled, 0, on_a)]);
+    board.idle();
+    assert!(!board.struck());
+    assert!(board.ctx().armed_tool.is_some());
+    assert_eq!(board.state().touch_tool_cell, None);
+    board.frame(&[(Started, 0, on_a)]);
+    board.frame(&[(Ended, 0, on_a)]);
+    assert!(board.struck());
+}
+
+#[test]
+fn a_tool_fires_when_its_finger_lifts_and_lands_on_the_hud_in_one_frame() {
+    let mut board = Board::new();
+    board.arm_a_tool();
+    let on_a = board.at(A);
+    board.frame(&[(Started, 0, on_a)]);
+    board.frame(&[(Ended, 0, on_a), (Started, 0, ON_BAR)]);
+    assert!(board.struck());
+}
+
+#[test]
+fn a_tap_within_one_frame_fires_a_tool() {
+    let mut board = Board::new();
+    board.arm_a_tool();
+    let on_a = board.at(A);
+    board.frame(&[(Started, 0, on_a), (Ended, 0, on_a)]);
+    board.idle();
+    assert!(board.struck());
 }
 
 #[test]
