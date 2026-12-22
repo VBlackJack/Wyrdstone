@@ -317,3 +317,84 @@ fn rolling_the_clock_back_never_pays_a_day_twice() {
     assert!(city.is_login_tribute_available(103));
     assert!(city.is_daily_available(103));
 }
+
+/// Claim on day D, one look at a clock years behind, then the right clock again.
+#[test]
+fn a_clock_briefly_far_behind_costs_no_streak_and_no_progress() {
+    const D: u64 = 20_000;
+    const BEHIND: u64 = 18_000;
+    let data = data();
+    let mut city = CityState::new(&data.balance);
+    let rewards = wyrdstone_core::ResourceBundle::default();
+    for day in D - 4..=D {
+        city.try_claim_login_tribute_with(day, &data.balance)
+            .expect("tribute");
+        city.record_daily_victory(day, &rewards, &data.balance);
+    }
+    city.ensure_daily_bounties(D);
+    city.daily_bounties.bounties[0].progress = 1;
+    let board = city.daily_bounties.bounties.clone();
+    city.weekly_challenge.ensure_for_week(2_857);
+    city.record_weekly_challenge_run(2_857, WEEKLY_MEDAL_THRESHOLDS[0], &rewards);
+
+    city.settle_claim_days(BEHIND);
+    city.ensure_daily_bounties(BEHIND);
+    city.weekly_challenge.ensure_for_week(2_571);
+
+    let mut same_day = city.clone();
+    same_day.settle_claim_days(D);
+    same_day.ensure_daily_bounties(D);
+    assert_eq!(same_day.daily_bounties.bounties, board);
+    assert!(!same_day.is_login_tribute_available(D));
+    assert!(!same_day.is_daily_available(D));
+
+    city.settle_claim_days(D + 1);
+    city.ensure_daily_bounties(D + 1);
+    city.weekly_challenge.ensure_for_week(2_857);
+    assert_eq!(city.weekly_challenge.best_score, WEEKLY_MEDAL_THRESHOLDS[0]);
+    assert_eq!(city.weekly_challenge.claimed_medal, 1);
+    assert_eq!(city.next_login_tribute_day(D + 1), 6);
+    let (day, ..) = city
+        .try_claim_login_tribute_with(D + 1, &data.balance)
+        .expect("tribute");
+    assert_eq!(day, 6);
+    assert_eq!(city.record_daily_victory(D + 1, &rewards, &data.balance), 6);
+}
+
+#[test]
+fn a_second_clock_incident_still_keeps_the_bounty_progress() {
+    let data = data();
+    let mut city = CityState::new(&data.balance);
+    city.ensure_daily_bounties(20_000);
+    city.ensure_daily_bounties(18_000);
+    city.ensure_daily_bounties(20_001);
+    city.daily_bounties.bounties[0].progress = 1;
+    let board = city.daily_bounties.bounties.clone();
+
+    city.ensure_daily_bounties(18_000);
+    city.ensure_daily_bounties(20_001);
+
+    assert_eq!(city.daily_bounties.bounties, board);
+}
+
+#[test]
+fn the_board_set_aside_is_sanitized_like_the_current_one() {
+    let data = data();
+    let mut city = CityState::new(&data.balance);
+    city.ensure_daily_bounties(20_000);
+    city.daily_bounties.bounties[0].progress = 1;
+    city.ensure_daily_bounties(18_000);
+    let board = city.daily_bounties.set_aside.as_mut().expect("set aside");
+    board.bounties[0].target = 0;
+    board.bounties[0].progress = 9;
+    board.bounties.push(board.bounties[0].clone());
+
+    city.daily_bounties.sanitize();
+
+    let board = city.daily_bounties.set_aside.expect("set aside");
+    assert_eq!(board.bounties.len(), 3);
+    assert_eq!(
+        (board.bounties[0].target, board.bounties[0].progress),
+        (1, 1)
+    );
+}
