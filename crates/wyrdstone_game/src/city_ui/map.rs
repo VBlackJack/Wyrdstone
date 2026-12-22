@@ -455,7 +455,7 @@ pub(super) fn spawn_map_pins(map: &mut ChildBuilder, view: &MapView) {
         .collect();
     entries.push((WONDER_MAP_Y_PCT, None));
     entries.sort_by(|a, b| a.0.total_cmp(&b.0));
-    // The voyage gate floats out on the bay, behind every building.
+    // The voyage gate stands on the headland, behind every building.
     let gate = spawn_voyage_pin(map, view);
     let mut overlays: Vec<PinOverlay> = entries
         .into_iter()

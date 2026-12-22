@@ -764,7 +764,6 @@ pub struct BalanceConfig {
     /// Consolation paid when a solved trial is replayed without earning anything new.
     #[serde(default = "default_trial_replay_reward")]
     pub trial_replay_reward: ResourceBundle,
-    /// Fury needed to fill the gauge on village levels; other modes keep `FURY_CHARGE_MAX`.
     /// Share of its Boss Raid hit points a boss keeps in the Ragnarok Gauntlet, on top of the
     /// Gauntlet's own stage scale.
     #[serde(default = "default_gauntlet_boss_hp_pct")]
@@ -776,6 +775,7 @@ pub struct BalanceConfig {
     /// Divine Fury gauge of Boss Raids and the Ragnarok Gauntlet.
     #[serde(default = "default_boss_fury_cost")]
     pub boss_fury_cost: u32,
+    /// Fury needed to fill the gauge on village levels; other modes keep `FURY_CHARGE_MAX`.
     #[serde(default = "default_puzzle_fury_cost")]
     pub puzzle_fury_cost: u32,
     #[serde(default)]

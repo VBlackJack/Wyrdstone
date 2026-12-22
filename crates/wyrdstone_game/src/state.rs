@@ -29,7 +29,7 @@ use wyrdstone_core::save::{DEFAULT_BGM_VOLUME, DEFAULT_SFX_VOLUME};
 use wyrdstone_core::{
     last_stand_cost, ActiveTool, BalanceConfig, CityState, DailyBlessing, DailyBountyKind,
     EndlessDecreeKind, ExpeditionRun, GameDataBundle, GauntletRun, Language, LevelOutcome,
-    LevelSession, OfflineVaultSummary, ResourceBundle, SaveData, VoyageRealmDef, VoyageVictory,
+    LevelSession, OfflineVaultSummary, PlayMode, ResourceBundle, SaveData, VoyageRealmDef,
     HUB_BUILDING_ID,
 };
 
@@ -180,8 +180,6 @@ pub struct GameContext {
     pub voyage_realm: usize,
     /// Stage whose card is open on the voyage screen.
     pub voyage_card: Option<String>,
-    /// What the last voyage victory earned, for the result screen.
-    pub last_voyage: Option<VoyageVictory>,
     pub last_defeat_out_of_time: bool,
     pub open_inspector_on_city_enter: bool,
     pub open_inspector_upgrade_tab: bool,
@@ -431,7 +429,6 @@ impl GameContext {
             last_gauntlet_stages: None,
             voyage_realm: 0,
             voyage_card: None,
-            last_voyage: None,
             last_defeat_out_of_time: false,
             open_inspector_on_city_enter: false,
             open_inspector_upgrade_tab: false,
@@ -1058,7 +1055,6 @@ impl GameContext {
         self.last_trial_first_clear = false;
         self.last_gauntlet_stages = None;
         self.voyage_card = None;
-        self.last_voyage = None;
         self.last_defeat_out_of_time = false;
         self.open_inspector_on_city_enter = false;
         self.open_inspector_upgrade_tab = false;
@@ -1135,7 +1131,6 @@ impl GameContext {
         self.last_trial_first_clear = false;
         self.last_gauntlet_stages = None;
         self.voyage_card = None;
-        self.last_voyage = None;
         self.last_defeat_out_of_time = false;
         self.open_inspector_on_city_enter = false;
         self.open_inspector_upgrade_tab = false;
@@ -1365,12 +1360,17 @@ impl GameContext {
     }
 
     /// Shows the realm of the next stage to sail, or the last realm once all are cleared.
-    pub fn open_voyage(&mut self) {
+    /// Returns false, changing nothing, while the voyage is locked.
+    pub fn open_voyage(&mut self) -> bool {
+        if !self.city.is_mode_unlocked(PlayMode::Voyage) {
+            return false;
+        }
         let next = self.city.voyage_next_stage(&self.data.voyage);
         self.voyage_realm = next
             .and_then(|stage| self.voyage_realm_of(&stage.id))
             .unwrap_or_else(|| self.data.voyage.len().saturating_sub(1));
         self.voyage_card = None;
+        true
     }
 
     fn voyage_realm_of(&self, stage_id: &str) -> Option<usize> {
@@ -1439,7 +1439,6 @@ impl GameContext {
         });
         self.voyage_realm = self.voyage_realm_of(stage_id).unwrap_or(0);
         self.voyage_card = None;
-        self.last_voyage = None;
         self.active_gauntlet = None;
         self.active_level_id = Some(stage_id.to_string());
         self.active_session = Some(session);
@@ -1454,14 +1453,14 @@ impl GameContext {
 
     /// Records the victory of a voyage board and keeps what it granted for the result screen.
     pub fn record_voyage_win(&mut self, stage_id: &str, stars: u8, rewards: &ResourceBundle) {
-        self.last_voyage = self.city.record_voyage_victory(
+        let victory = self.city.record_voyage_victory(
             &self.data.voyage,
             stage_id,
             stars,
             rewards,
             &self.data.balance,
         );
-        if let Some(victory) = self.last_voyage {
+        if let Some(victory) = victory {
             self.last_rewards = victory.rewards;
         }
     }
@@ -2110,7 +2109,6 @@ impl GameContext {
             last_gauntlet_stages: None,
             voyage_realm: 0,
             voyage_card: None,
-            last_voyage: None,
             last_defeat_out_of_time: false,
             open_inspector_on_city_enter: false,
             open_inspector_upgrade_tab: false,
@@ -2247,6 +2245,14 @@ mod voyage_state_tests {
                 assert!(share(&ctx).abs_diff(reference) <= 1, "{stage}");
             }
         }
+    }
+
+    #[test]
+    fn a_locked_voyage_does_not_open() {
+        let mut ctx = GameContext::for_tests();
+        ctx.voyage_realm = 3;
+        assert!(!ctx.open_voyage());
+        assert_eq!(ctx.voyage_realm, 3);
     }
 
     #[test]
@@ -3035,7 +3041,6 @@ mod read_only_notice_tests {
             last_gauntlet_stages: None,
             voyage_realm: 0,
             voyage_card: None,
-            last_voyage: None,
             last_defeat_out_of_time: false,
             open_inspector_on_city_enter: false,
             open_inspector_upgrade_tab: false,
