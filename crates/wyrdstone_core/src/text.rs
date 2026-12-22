@@ -60,7 +60,13 @@ pub fn format_patron_desc(i18n: &I18nCatalog, patron: PatronGod, tuning: &Sessio
     let key = patron.desc_key();
     match patron {
         PatronGod::Thor => i18n.t_fmt(key, &[("cells", tuning.thor_fury_strike_cells.to_string())]),
-        PatronGod::Freya => i18n.t_fmt(key, &[("pct", tuning.freya_fury_resource_pct.to_string())]),
+        PatronGod::Freya => i18n.t_fmt(
+            key,
+            &[
+                ("count", tuning.freya_fury_max_runes.to_string()),
+                ("pct", tuning.freya_fury_resource_pct.to_string()),
+            ],
+        ),
         PatronGod::Loki => i18n.t_fmt(key, &[("count", tuning.loki_fury_boosters.to_string())]),
         PatronGod::Odin => i18n.t_fmt(key, &[("moves", tuning.odin_fury_extra_moves.to_string())]),
     }

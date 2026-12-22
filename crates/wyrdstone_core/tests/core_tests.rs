@@ -581,13 +581,13 @@ fn patron_fury_boss_raids_expedition_and_achievements_work() {
     assert!(session.boss.is_some());
     assert_eq!(session.boss.as_ref().unwrap().hp, fenrir.max_hp);
 
-    // Charge Odin's Fury and unleash it (+2 extra moves + Bomb).
+    // Charge Odin's Fury and unleash it (+1 extra move + Bomb).
     let moves_before = session.moves_left;
     session.fury = FURY_CHARGE_MAX;
     assert!(session.can_trigger_fury());
     let _ = session.trigger_patron_fury(&mut rng);
     assert_eq!(session.fury, 0);
-    assert_eq!(session.moves_left, moves_before + 2);
+    assert_eq!(session.moves_left, moves_before + 1);
 
     // Tick 3 turns to trigger Fenrir's chain riposte.
     assert!(session.tick_boss_riposte_if_needed(&mut rng).is_empty());
@@ -2949,7 +2949,8 @@ fn ragnarok_gauntlet_advances_all_four_bosses_and_persists_stats() {
             assert_eq!(session.fury, 75);
             assert_eq!(session.overdrive_turns_left, 2);
         }
-        let expected_hp = (boss_def.max_hp * wyrdstone_core::GAUNTLET_HP_SCALE_PCT) / 100;
+        let stage_hp = (boss_def.max_hp * wyrdstone_core::GAUNTLET_HP_SCALE_PCT) / 100;
+        let expected_hp = stage_hp * data.balance.gauntlet_boss_hp_pct / 100;
         assert_eq!(session.boss.as_ref().expect("boss").def.max_hp, expected_hp);
 
         let has_next = run.advance_after_stage(

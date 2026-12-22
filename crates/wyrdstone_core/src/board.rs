@@ -16,7 +16,7 @@
 
 //! Match-3 board simulation: runes, obstacles, relics, boosters, cascades, and all six active tools.
 
-use crate::balance::{BalanceConfig, BossTuning};
+use crate::balance::{BalanceConfig, BossTuning, SessionTuning};
 use crate::boss::BossRiposteKind;
 use crate::level::LevelDef;
 use crate::patron::PatronGod;
@@ -37,6 +37,9 @@ const MAX_SHUFFLE_ATTEMPTS: usize = 32;
 const MAX_REGENERATION_ATTEMPTS: usize = 128;
 /// Maximum gravity passes spent transferring pieces through Bifrost portals.
 const MAX_PORTAL_PASSES: usize = 32;
+
+/// Priority levels of the runes Freya's Fury can pick.
+const FREYA_RANKS: usize = 4;
 /// Blast radius (in cells) of the Surtr Ember tool.
 const SURTR_EMBER_RADIUS: i32 = 1;
 /// Combo depth of the first clear of a board-only chain.
@@ -1168,6 +1171,58 @@ impl Board {
         }
     }
 
+    /// Keeps at most `max` of `candidates`, best rank first. The rank that does not fit whole is
+    /// sampled at even intervals so the strike stays spread over the board.
+    fn pick_freya_targets(
+        &self,
+        candidates: HashSet<CellPos>,
+        max: usize,
+        relics_wanted: bool,
+    ) -> Vec<CellPos> {
+        let mut ranked: [Vec<CellPos>; FREYA_RANKS] = Default::default();
+        for pos in sorted_positions(candidates) {
+            ranked[self.freya_rank(pos, relics_wanted)].push(pos);
+        }
+        let mut picked = Vec::new();
+        for group in ranked.iter().rev() {
+            let room = max.saturating_sub(picked.len());
+            if group.len() <= room {
+                picked.extend_from_slice(group);
+            } else {
+                picked.extend((0..room).map(|i| group[i * group.len() / room]));
+            }
+        }
+        sorted_positions(picked)
+    }
+
+    /// How much clearing the rune at `pos` helps: it carries an obstacle, holds a relic up,
+    /// touches an obstacle, or none of these.
+    fn freya_rank(&self, pos: CellPos, relics_wanted: bool) -> usize {
+        let cell = self.cells[self.idx(pos)];
+        if cell.ice_layers > 0 || cell.chained || cell.curse_turns > 0 {
+            return 3;
+        }
+        if relics_wanted
+            && (0..pos.row).any(|r| self.cells[self.idx(CellPos::new(pos.col, r))].relic)
+        {
+            return 2;
+        }
+        let touches = [
+            pos.col.checked_sub(1).map(|c| CellPos::new(c, pos.row)),
+            Some(CellPos::new(pos.col + 1, pos.row)),
+            pos.row.checked_sub(1).map(|r| CellPos::new(pos.col, r)),
+            Some(CellPos::new(pos.col, pos.row + 1)),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|p| p.col < self.cols && p.row < self.rows)
+        .any(|p| {
+            let next = self.cells[self.idx(p)];
+            next.crate_layers > 0 || next.ice_layers > 0 || next.chained || next.fog
+        });
+        usize::from(touches)
+    }
+
     fn row_positions(&self, row: usize) -> Vec<CellPos> {
         (0..self.cols)
             .map(|col| CellPos::new(col, row))
@@ -1919,13 +1974,13 @@ impl Board {
 
     /// Executes a Patron God's Divine Fury power, returning `(optional_clear, spawned_booster_positions)`.
     ///
-    /// `thor_strike_cells` caps the cells struck by Thor and `loki_boosters` is the number of
-    /// boosters Loki attempts to spawn.
+    /// `tuning` caps the cells struck by Thor and Freya and sets how many boosters Loki attempts
+    /// to spawn. `relics_wanted` makes Freya favour the runes holding a relic up.
     pub fn apply_patron_fury_detailed<R: Rng>(
         &mut self,
         god: PatronGod,
-        thor_strike_cells: usize,
-        loki_boosters: u32,
+        tuning: &SessionTuning,
+        relics_wanted: bool,
         rng: &mut R,
     ) -> (Option<PreparedClear>, Vec<CellPos>) {
         match god {
@@ -1950,7 +2005,7 @@ impl Board {
                 priority.shuffle(rng);
                 fallback.shuffle(rng);
                 priority.extend(fallback);
-                priority.truncate(thor_strike_cells);
+                priority.truncate(tuning.thor_fury_strike_cells);
                 if priority.is_empty() {
                     (None, Vec::new())
                 } else {
@@ -1972,12 +2027,14 @@ impl Board {
                 };
                 let mut set = HashSet::new();
                 self.collect_all_of_rune(target, &mut set);
-                if set.is_empty() {
+                let cells =
+                    self.pick_freya_targets(set, tuning.freya_fury_max_runes, relics_wanted);
+                if cells.is_empty() {
                     (None, Vec::new())
                 } else {
                     (
                         Some(PreparedClear {
-                            cells: sorted_positions(set),
+                            cells,
                             spawned_boosters: Vec::new(),
                             converted_boosters: Vec::new(),
                             consumed_boosters: Vec::new(),
@@ -1989,7 +2046,7 @@ impl Board {
             }
             PatronGod::Loki => {
                 let mut spawned = Vec::new();
-                for _ in 0..loki_boosters {
+                for _ in 0..tuning.loki_fury_boosters {
                     if let Some(pos) = self.spawn_random_starting_booster(rng) {
                         spawned.push(pos);
                     }

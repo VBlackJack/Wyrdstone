@@ -755,7 +755,10 @@ impl LevelSession {
             let boss_idx = ((run.wave / 5).saturating_sub(1) as usize) % bosses.len();
             let mut boss = bosses[boss_idx].clone();
             let hp_pct = 60u64.saturating_add(u64::from(run.wave).saturating_mul(8));
-            boss.max_hp = ((u64::from(boss.max_hp) * hp_pct) / 100).max(1_200) as u32;
+            boss.max_hp = ((u64::from(boss.max_hp) * hp_pct / 100)
+                * u64::from(balance.expedition_boss_hp_pct)
+                / 100)
+                .max(1_200) as u32;
             let base_lvl = run.generate_wave_level_v2(&balance.expedition, rng);
             boss.max_moves = base_lvl.max_moves;
             let mut level = boss.to_level_def();
@@ -1199,8 +1202,10 @@ impl LevelSession {
         rng: &mut R,
     ) -> Self {
         let mut scaled_boss = boss_def.clone();
-        scaled_boss.max_hp =
-            ((u64::from(boss_def.max_hp) * u64::from(GAUNTLET_HP_SCALE_PCT)) / 100).max(100) as u32;
+        scaled_boss.max_hp = ((u64::from(boss_def.max_hp) * u64::from(GAUNTLET_HP_SCALE_PCT) / 100)
+            * u64::from(balance.gauntlet_boss_hp_pct)
+            / 100)
+            .max(100) as u32;
         scaled_boss.max_moves = run.moves_left;
         let mut level = scaled_boss.to_level_def();
         level.id = format!("gauntlet_{}_{}", run.stage_index + 1, boss_def.id);
@@ -1217,6 +1222,9 @@ impl LevelSession {
         if run.stage_index > 0 {
             session.initial_moves = run.moves_left;
             session.moves_left = run.moves_left;
+            // The carried Fury is counted on the boss gauge, which the flat bonuses of the
+            // first stage were already resized to.
+            session.set_fury_cost(balance.boss_fury_cost);
             session.fury = run.carried_fury.min(session.fury_max);
             session.overdrive_turns_left = run.carried_overdrive_turns;
         }
@@ -1417,12 +1425,13 @@ impl LevelSession {
         if !self.can_trigger_fury() {
             return (None, Vec::new());
         }
-        let (prepared, spawned) = self.board.apply_patron_fury_detailed(
-            self.patron,
-            tuning.thor_fury_strike_cells,
-            tuning.loki_fury_boosters,
-            rng,
-        );
+        let relics_wanted = self
+            .objectives
+            .iter()
+            .any(|p| matches!(p.objective, Objective::DropRelics { .. }) && p.done < p.target);
+        let (prepared, spawned) =
+            self.board
+                .apply_patron_fury_detailed(self.patron, tuning, relics_wanted, rng);
         let effective = match self.patron {
             PatronGod::Thor | PatronGod::Freya => prepared.is_some(),
             PatronGod::Loki => !spawned.is_empty(),

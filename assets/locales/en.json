@@ -228,11 +228,11 @@
   "patron.thor.name": "Thor, Thunderer",
   "patron.thor.desc": "Divine Fury: Strikes up to {cells} priority obstacles or tiles with lightning.",
   "patron.freya.name": "Freya, Vanadis",
-  "patron.freya.desc": "Divine Fury: Clears the most abundant rune color and grants +{pct}% spoils.",
+  "patron.freya.desc": "Divine Fury: Clears up to {count} runes of the most abundant color, obstacles first, and grants +{pct}% spoils.",
   "patron.loki.name": "Loki, Trickster",
   "patron.loki.desc": "Divine Fury: Conjures {count} random Line Bolt or Bomb boosters on the board.",
   "patron.odin.name": "Odin, Allfather",
-  "patron.odin.desc": "Divine Fury: Grants +{moves} extra moves and spawns a Surtr Bomb on the board.",
+  "patron.odin.desc": "Divine Fury: Extra moves: +{moves}. Spawns a Surtr Bomb on the board.",
 
   "city.panel.raids.button": "Boss Raids",
   "city.panel.raids.title": "Mythological Boss Raids",
