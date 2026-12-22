@@ -44,16 +44,21 @@ use wyrdstone_core::{
     SKALD_PASS_XP_PER_TIER, WONDER_MAX_STAGE,
 };
 
-pub(crate) fn format_reward_summary(i18n: &I18nCatalog, res: ResourceBundle, glory: u32) -> String {
+pub(super) fn format_reward_summary(i18n: &I18nCatalog, res: ResourceBundle, glory: u32) -> String {
+    i18n.t_fmt(
+        "city.panel.reward.prefix",
+        &[("items", format_reward_items(i18n, res, glory))],
+    )
+}
+
+/// The same list without its "Reward" label, for sentences that already say what it is.
+pub(super) fn format_reward_items(i18n: &I18nCatalog, res: ResourceBundle, glory: u32) -> String {
     let mut parts = Vec::new();
     if glory > 0 {
         parts.push(i18n.t_fmt("city.panel.reward.glory", &[("glory", glory.to_string())]));
     }
     parts.extend(reward_item_lines(i18n, res));
-    i18n.t_fmt(
-        "city.panel.reward.prefix",
-        &[("items", parts.join(i18n.t("ui.separator.comma")))],
-    )
+    parts.join(i18n.t("ui.separator.comma"))
 }
 
 /// Resource amounts paired with their locale label keys, in display order.

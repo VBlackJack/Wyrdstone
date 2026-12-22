@@ -114,6 +114,7 @@ pub struct ChapterDialogue {
 #[derive(Debug, Clone, Copy)]
 struct WeeklyRun {
     best_before: u32,
+    medal_before: u8,
     rewards: ResourceBundle,
     glory: u32,
 }
@@ -128,6 +129,8 @@ pub struct WeeklyReceipt {
     pub glory: u32,
     /// The share of `glory` paid before the run was recorded.
     pub glory_paid_early: u32,
+    /// Medal held before the run started; the tools above it were granted by the run.
+    pub medal_before: u8,
 }
 
 /// Shared mutable state across all Wyrdstone scenes.
@@ -603,6 +606,7 @@ impl GameContext {
     ) -> WeeklyReceipt {
         let week = wyrdstone_core::weekly_week_from_level_id(level_id)
             .unwrap_or_else(|| wyrdstone_core::weekly_challenge_week_index(today_day_index()));
+        let claimed = self.city.weekly_challenge.claimed_medal;
         let (medal, is_new_best, total, glory) =
             self.city.record_weekly_challenge_run(week, score, rewards);
         let mut receipt = WeeklyReceipt {
@@ -611,12 +615,14 @@ impl GameContext {
             rewards: total,
             glory,
             glory_paid_early: 0,
+            medal_before: claimed,
         };
         if let Some(run) = self.weekly_run.take() {
             receipt.is_new_best = score > run.best_before;
             receipt.rewards.add(&run.rewards);
             receipt.glory = receipt.glory.saturating_add(run.glory);
             receipt.glory_paid_early = run.glory;
+            receipt.medal_before = run.medal_before;
         }
         receipt
     }
@@ -1292,6 +1298,7 @@ impl GameContext {
         self.active_session = Some(session);
         self.weekly_run = Some(WeeklyRun {
             best_before: self.city.weekly_challenge.best_score,
+            medal_before: self.city.weekly_challenge.claimed_medal,
             rewards: ResourceBundle::default(),
             glory: 0,
         });

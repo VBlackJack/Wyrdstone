@@ -24,12 +24,11 @@ pub use anim::{animate_particles, secure_weekly_medal, tick_board_animation};
 use crate::audio::{
     cycle_bgm_volume, cycle_sfx_volume, play_sfx, toggle_mute, BgmTrack, SfxKind, SoundBank,
 };
-use crate::city_ui::modals::format_reward_summary;
 use crate::fjord_art::FjordTextures;
 use crate::platform::{HapticEvent, HapticKind, HudLayoutMode, SafeAreaInsets};
 use crate::runes_art::RuneTextures;
 use crate::scroll::UiScrollMemory;
-use crate::state::{ActiveModal, AppState, GameContext};
+use crate::state::{ActiveModal, AppState, GameContext, WeeklyReceipt};
 use crate::theme::*;
 use crate::vfx_art::{VfxTextures, BOARD_FRAME_SLICE_PX};
 use bevy::prelude::*;
@@ -38,8 +37,8 @@ use bevy::window::PrimaryWindow;
 use bevy::window::{MonitorSelection, WindowMode};
 use std::collections::{HashMap, HashSet};
 use wyrdstone_core::{
-    format_patron_desc, weekly_medal_name_key, ActiveTool, Booster, CellPos, ClearPreview,
-    DailyBountyKind, LevelOutcome, LevelSession, Turn, TurnStep,
+    format_patron_desc, weekly_medal_name_key, weekly_medal_reward, ActiveTool, Booster, CellPos,
+    ClearPreview, DailyBountyKind, I18nCatalog, LevelOutcome, LevelSession, Turn, TurnStep,
 };
 
 pub(super) const PARTICLES_PER_CLEARED_TILE: usize = 9;
@@ -137,6 +136,40 @@ pub struct Match3OverdriveText;
 /// Marker on the bottom HUD tooltip/hint text so hovering tools/Fury updates in-place.
 #[derive(Component)]
 pub struct Match3TooltipText;
+
+fn tool_count_key(tool: ActiveTool) -> &'static str {
+    match tool {
+        ActiveTool::Mjolnir => "match3.tool.mjolnir",
+        ActiveTool::SurtrEmber => "match3.tool.surtr_ember",
+        ActiveTool::LokiShuffle => "match3.tool.loki_shuffle",
+        ActiveTool::ThorBolt => "match3.tool.thor_bolt",
+        ActiveTool::BifrostPrism => "match3.tool.bifrost_prism",
+        ActiveTool::DrakkarCharge => "match3.tool.drakkar_charge",
+    }
+}
+
+/// What restarting a medalled Weekly run banked: the medal, its Glory and its tools.
+fn banked_toast_text(i18n: &I18nCatalog, receipt: &WeeklyReceipt) -> String {
+    let medal = i18n.t(weekly_medal_name_key(receipt.medal)).to_string();
+    let mut items = Vec::new();
+    if receipt.glory > 0 {
+        let glory = receipt.glory.to_string();
+        items.push(i18n.t_fmt("city.panel.reward.glory", &[("glory", glory)]));
+    }
+    for tier in receipt.medal_before.saturating_add(1)..=receipt.medal {
+        if let (_, Some(tool), _) = weekly_medal_reward(tier) {
+            items.push(i18n.t_fmt(tool_count_key(tool), &[("count", "1".to_string())]));
+        }
+    }
+    if items.is_empty() {
+        return i18n.t_fmt("match3.weekly.banked_plain", &[("medal", medal)]);
+    }
+    let reward = items.join(i18n.t("ui.separator.comma"));
+    i18n.t_fmt(
+        "match3.weekly.banked",
+        &[("medal", medal), ("reward", reward)],
+    )
+}
 
 pub(super) fn tool_hint_key(tool: ActiveTool) -> &'static str {
     match tool {
@@ -2045,15 +2078,9 @@ pub fn handle_match3_hud_buttons(
                 if ctx.active_level_id.is_some() {
                     let res = ctx.restart_board();
                     if let Ok(Some(receipt)) = res {
-                        let i18n = &ctx.data.i18n;
-                        let medal = i18n.t(weekly_medal_name_key(receipt.medal)).to_string();
-                        let reward = format_reward_summary(i18n, receipt.rewards, receipt.glory);
                         anim::spawn_board_toast(
                             &mut commands,
-                            i18n.t_fmt(
-                                "match3.weekly.banked",
-                                &[("medal", medal), ("reward", reward)],
-                            ),
+                            banked_toast_text(&ctx.data.i18n, &receipt),
                             &input_state,
                         );
                     }

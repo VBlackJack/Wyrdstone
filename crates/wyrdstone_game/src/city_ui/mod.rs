@@ -4284,7 +4284,7 @@ fn announce_bounty_payout(ctx: &mut GameContext) -> bool {
         return false;
     }
     let paid = std::mem::take(&mut ctx.pending_bounty_payout);
-    let summary = modals::format_reward_summary(&ctx.data.i18n, paid, 0);
+    let summary = modals::format_reward_items(&ctx.data.i18n, paid, 0);
     let xp = std::mem::take(&mut ctx.pending_bounty_xp).to_string();
     ctx.celebration_message = Some(ctx.data.i18n.t_fmt(
         "city.bounties.auto_paid_toast",
