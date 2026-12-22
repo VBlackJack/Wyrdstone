@@ -979,6 +979,18 @@ fn spawn_city_tree(
     let clan_badge = claimable_feats + claimable_cols + claimable_bounties;
     let tribute_ready = ctx.city.is_login_tribute_available(today_day_index());
     let right_panel_open = inspector_open || active_drawer != CityDrawer::None;
+    // The first quest's card replaces the first step of the tutorial banner.
+    let q1_active = ctx.tutorial_step == 0
+        && ctx
+            .city
+            .active_quest(&ctx.data.quests)
+            .is_some_and(|q| q.id == "q1");
+    // The realm ascension is offered only while the hub is clean.
+    let ascend_ready = ctx.active_modal == ActiveModal::None
+        && !right_panel_open
+        && ctx.celebration_message.is_none()
+        && !(ctx.tutorial_step < 3 && !q1_active)
+        && ctx.city.can_ascend_realm(&ctx.data.buildings);
 
     commands
         .spawn((
@@ -1387,11 +1399,6 @@ fn spawn_city_tree(
                         });
 
                     // Guided 3-step Tutorial Banner
-                    let q1_active = ctx.tutorial_step == 0
-                        && ctx
-                            .city
-                            .active_quest(&ctx.data.quests)
-                            .is_some_and(|q| q.id == "q1");
                     if ctx.tutorial_step < 3 && !q1_active {
                         let step_key = match ctx.tutorial_step {
                             0 => "tutorial.step0",
@@ -1481,17 +1488,15 @@ fn spawn_city_tree(
                     }
 
                     // 2b. Left strip: supplies, and the realm ascension when the hub is clean
-                    let ascend_ready = ctx.active_modal == ActiveModal::None
-                        && !right_panel_open
-                        && ctx.celebration_message.is_none()
-                        && !(ctx.tutorial_step < 3 && !q1_active)
-                        && ctx.city.can_ascend_realm(&ctx.data.buildings);
                     // The landscape phone dock has no height left for the supplies: they
                     // stand in a column in the free left margin instead.
                     let phone_column = hud_mode.is_phone_landscape();
                     let supplies = (is_portrait || phone_column)
                         && (ready_harvests >= 2 || ctx.city.energy < max_energy);
-                    if supplies || ascend_ready {
+                    // A third button would push this column down onto the forge's name, so
+                    // a landscape phone offers the ascension in the action column.
+                    let ascend_here = ascend_ready && !phone_column;
+                    if supplies || ascend_here {
                         top_col
                             .spawn((
                                 FocusPolicy::Block,
@@ -1524,15 +1529,8 @@ fn spawn_city_tree(
                                 if supplies {
                                     spawn_supply_buttons(qrow, ctx, ready_harvests, hud_mode);
                                 }
-                                if ascend_ready {
-                                    spawn_small_button_colored(
-                                        qrow,
-                                        i18n.t("city.quick.ascend"),
-                                        CityAction::ToggleModal(ActiveModal::Ascension),
-                                        COLOR_ACCENT_GOLD,
-                                        COLOR_TEXT_DARK,
-                                        true,
-                                    );
+                                if ascend_here {
+                                    spawn_ascend_button(qrow, i18n);
                                 }
                             });
                     }
@@ -1684,6 +1682,7 @@ fn spawn_city_tree(
                     safe,
                     active_drawer,
                     ready_harvests,
+                    ascend_ready,
                     (win_w, win_h),
                 );
             }
@@ -2211,6 +2210,17 @@ fn voyage_entry(ctx: &GameContext) -> (String, CityAction, Color, Color) {
     }
 }
 
+fn spawn_ascend_button(parent: &mut ChildBuilder, i18n: &I18nCatalog) {
+    spawn_small_button_colored(
+        parent,
+        i18n.t("city.quick.ascend"),
+        CityAction::ToggleModal(ActiveModal::Ascension),
+        COLOR_ACCENT_GOLD,
+        COLOR_TEXT_DARK,
+        true,
+    );
+}
+
 /// Bottom-right tray in landscape; a column beside the map on phones.
 fn spawn_action_dock(
     viewport: &mut ChildBuilder,
@@ -2219,6 +2229,7 @@ fn spawn_action_dock(
     safe: SafeAreaInsets,
     active_drawer: CityDrawer,
     ready_harvests: usize,
+    ascend_ready: bool,
     window: (f32, f32),
 ) {
     let i18n = &ctx.data.i18n;
@@ -2320,6 +2331,8 @@ fn spawn_action_dock(
             // On a landscape phone the supplies stand in the left column instead.
             if !phone {
                 spawn_supply_buttons(dock, ctx, ready_harvests, hud_mode);
+            } else if ascend_ready {
+                spawn_ascend_button(dock, i18n);
             }
             let mut drawer_button =
                 |drawer: CityDrawer, key: &str, badge: usize, ready_bg: Color, tip: &str| {

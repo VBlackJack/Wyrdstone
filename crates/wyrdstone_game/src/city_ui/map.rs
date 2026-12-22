@@ -1874,8 +1874,9 @@ mod tests {
 
     const PHONE_MAX_HEIGHT_PX: f32 = 500.0;
     /// The phone action column at its fullest: width, height and margin to the edges.
-    /// Voyage, Modes, Clan and Menu: on a phone the supplies stand in the left column.
-    const DOCK_BUTTONS: usize = 4;
+    /// Voyage, the realm ascension, Modes, Clan and Menu: on a phone the supplies stand in the
+    /// left column.
+    const DOCK_BUTTONS: usize = 5;
     const PHONE_ACTION_COLUMN_H_PX: f32 = DOCK_BUTTONS as f32 * MIN_TOUCH_TARGET_PX
         + (DOCK_BUTTONS - 1) as f32 * DOCK_ROW_GAP_PX
         + 2.0 * (PHONE_DOCK_PAD_PX + DOCK_BORDER_PX);
@@ -2090,7 +2091,7 @@ mod tests {
 
     #[test]
     fn phone_dock_stays_below_the_top_bar() {
-        // Voyage, Modes, Clan and Menu: the quest tap lives on the goal card.
+        // At its fullest, ascension included: the quest tap lives on the goal card.
         let height = PHONE_ACTION_COLUMN_H_PX;
         for &(win_w, win_h) in &[(640.0_f32, 360.0_f32), (780.0, 360.0)] {
             for safe in [
