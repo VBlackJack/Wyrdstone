@@ -790,7 +790,7 @@ mod tests {
 
 /// Taps measured through the real `ui_focus_system`, with one or two fingers.
 #[cfg(test)]
-mod two_finger_tests {
+pub(crate) mod two_finger_tests {
     use super::*;
     use bevy::input::mouse::MouseButtonInput;
     use bevy::input::touch::{TouchInput, TouchPhase};
@@ -808,7 +808,8 @@ mod two_finger_tests {
     /// Still inside A from its centre, but farther than a tap may travel.
     const DRAGGED_ON_A: Vec2 = Vec2::new(ON_A.x + TAP_SLOP_PX * 4.0, ON_A.y);
     /// (first finger, second finger): the ids decide which one Bevy takes as the cursor.
-    const ID_PAIRS: [(u64, u64); 7] = [(1, 2), (2, 1), (0, 1), (1, 0), (5, 9), (9, 5), (100, 3)];
+    pub(crate) const ID_PAIRS: [(u64, u64); 7] =
+        [(1, 2), (2, 1), (0, 1), (1, 0), (5, 9), (9, 5), (100, 3)];
     const IDLE_FRAMES: usize = 2;
 
     #[derive(Resource, Default)]
@@ -843,8 +844,8 @@ mod two_finger_tests {
     }
 
     /// Gives a node the place and size that the absent UI layout would.
-    fn lay_out(app: &mut App, entity: Entity, centre: Vec2, size: Vec2) {
-        let mut laid = app.world_mut().entity_mut(entity);
+    pub(crate) fn lay_out(world: &mut World, entity: Entity, centre: Vec2, size: Vec2) {
+        let mut laid = world.entity_mut(entity);
         laid.insert(GlobalTransform::from_translation(centre.extend(0.0)));
         let mut node = laid.get_mut::<ComputedNode>().expect("a node");
         let ReflectMut::Struct(fields) = node.reflect_mut() else {
@@ -863,7 +864,7 @@ mod two_finger_tests {
             .get_mut::<ViewVisibility>(entity)
             .expect("a view visibility")
             .set();
-        lay_out(app, entity, centre, BUTTON_SIZE);
+        lay_out(app.world_mut(), entity, centre, BUTTON_SIZE);
         entity
     }
 
@@ -1299,7 +1300,7 @@ mod two_finger_tests {
                 RelativeCursorPosition::default(),
             ))
             .id();
-        lay_out(&mut ui.app, panel, ON_A, PANEL_SIZE);
+        lay_out(ui.app.world_mut(), panel, ON_A, PANEL_SIZE);
         let content = ui
             .app
             .world_mut()
@@ -1307,7 +1308,7 @@ mod two_finger_tests {
             .set_parent(panel)
             .id();
         let below = ON_A + Vec2::Y * PANEL_SIZE.y * 0.5;
-        lay_out(&mut ui.app, content, below, PANEL_SIZE * 2.0);
+        lay_out(ui.app.world_mut(), content, below, PANEL_SIZE * 2.0);
         // Far enough to scroll, not far enough to count as a drag.
         let travel = (TOUCH_SCROLL_DEADZONE_PX + TAP_SLOP_PX) * 0.5;
         let scrolled = ON_A - Vec2::Y * travel;

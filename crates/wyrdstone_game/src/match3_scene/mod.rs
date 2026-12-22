@@ -19,6 +19,8 @@
 mod anim;
 mod fury_tip;
 mod hud;
+#[cfg(test)]
+mod touch_tests;
 
 pub use fury_tip::update_fury_tip;
 
@@ -3412,7 +3414,7 @@ mod press_tests {
     use bevy::window::WindowResized;
     use wyrdstone_core::{RuneType, WEEKLY_MEDAL_THRESHOLDS};
 
-    const PHONE: Vec2 = Vec2::new(400.0, 800.0);
+    pub(super) const PHONE: Vec2 = Vec2::new(400.0, 800.0);
     const DESKTOP: Vec2 = Vec2::new(1280.0, 720.0);
     /// Time step of an animation frame, and the most frames a turn may take.
     const TICK_SECS: f32 = 0.05;
@@ -3432,7 +3434,7 @@ mod press_tests {
         ctx
     }
 
-    fn level_context() -> GameContext {
+    pub(super) fn level_context() -> GameContext {
         let mut ctx = context();
         let id = ctx.data.levels[0].id.clone();
         ctx.start_level(&id).expect("level starts");
@@ -3443,6 +3445,26 @@ mod press_tests {
     /// without the board pointer input and the toast animation.
     fn scene(ctx: GameContext, win: Vec2) -> App {
         let mut app = App::new();
+        app.add_systems(
+            Update,
+            (
+                handle_match3_hud_buttons,
+                tick_board_animation,
+                secure_weekly_medal,
+                sync_match3_visuals,
+                update_fury_tip,
+                animate_particles,
+            )
+                .chain(),
+        );
+        set_up(&mut app, ctx, win);
+        // The first frame redraws once, because the sound bank is new.
+        frame(&mut app, 0.0);
+        app
+    }
+
+    /// Opens the match-3 scene in `app`, whose systems the caller chooses.
+    pub(super) fn set_up(app: &mut App, ctx: GameContext, win: Vec2) {
         app.init_resource::<Assets<Image>>()
             .init_resource::<Assets<Font>>()
             .init_resource::<Assets<AudioSource>>()
@@ -3456,19 +3478,7 @@ mod press_tests {
             .init_resource::<SafeAreaInsets>()
             .insert_resource(ctx)
             .add_event::<HapticEvent>()
-            .add_event::<WindowResized>()
-            .add_systems(
-                Update,
-                (
-                    handle_match3_hud_buttons,
-                    tick_board_animation,
-                    secure_weekly_medal,
-                    sync_match3_visuals,
-                    update_fury_tip,
-                    animate_particles,
-                )
-                    .chain(),
-            );
+            .add_event::<WindowResized>();
         app.world_mut().spawn((
             Window {
                 resolution: (win.x, win.y).into(),
@@ -3492,9 +3502,6 @@ mod press_tests {
         world
             .run_system_once(setup_match3_scene)
             .expect("the scene is set up");
-        // The first frame redraws once, because the sound bank is new.
-        frame(&mut app, 0.0);
-        app
     }
 
     fn frame(app: &mut App, secs: f32) {
@@ -3816,7 +3823,7 @@ mod press_tests {
     }
 
     /// Lays a board without a match or a move, so that the end of the turn shuffles it.
-    fn lock_the_board(session: &mut LevelSession) {
+    pub(super) fn lock_the_board(session: &mut LevelSession) {
         const RUNES: [RuneType; 4] = [
             RuneType::ALL[0],
             RuneType::ALL[1],
