@@ -34,7 +34,8 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::ui::FocusPolicy;
 use bevy::window::PrimaryWindow;
 use wyrdstone_core::{
-    voyage_stage_by_id, Objective, ResourceBundle, VoyageRealmDef, VOYAGE_STAGES_PER_REALM,
+    voyage_stage_by_id, Objective, PlayMode, ResourceBundle, VoyageRealmDef,
+    VOYAGE_STAGES_PER_REALM,
 };
 
 /// Aspect ratio of the realm paintings (1440x810).
@@ -263,6 +264,8 @@ pub fn paint_result_backdrop(
 pub struct VoyageScreen {
     window: Vec2,
     safe: SafeAreaInsets,
+    /// Endurance the screen was last drawn with.
+    energy: u32,
     dirty: bool,
     toast: Option<(String, f32)>,
     /// Chest just opened, shown until dismissed.
@@ -495,6 +498,11 @@ pub fn handle_voyage(
         screen.safe = *safe;
         screen.dirty = true;
     }
+    // Endurance comes back while the screen is open.
+    if ctx.city.energy != screen.energy {
+        screen.energy = ctx.city.energy;
+        screen.dirty = true;
+    }
     if let Some(key) = ctx.status_notice_key.take() {
         screen.toast = Some((ctx.data.i18n.t(&key).to_string(), TOAST_SECS));
         screen.dirty = true;
@@ -549,13 +557,6 @@ pub fn handle_voyage(
                 });
             }
         }
-        // A second tap on the current medallion starts it, even with its card over it.
-        if ctx.voyage_card.is_some() && action != Some(VoyageAction::CloseCard) {
-            if let Some(at) = pointer.filter(|at| tapped_current_again(&ctx, &screen, *at)) {
-                debug!("Second tap on the current stage at {at}");
-                action = Some(VoyageAction::Play);
-            }
-        }
     }
 
     if action.is_none() {
@@ -586,23 +587,6 @@ fn overlay_open(ctx: &GameContext, screen: &VoyageScreen) -> bool {
     ctx.voyage_card.is_some()
         || screen.opened_chest.is_some()
         || shown_realm(ctx).is_some_and(|realm| pending_story(ctx, realm).is_some())
-}
-
-fn tapped_current_again(ctx: &GameContext, screen: &VoyageScreen, at: Vec2) -> bool {
-    let (Some(realm), Some(card)) = (shown_realm(ctx), ctx.voyage_card.as_deref()) else {
-        return false;
-    };
-    let Some(idx) = realm.stages.iter().position(|s| s.id == card) else {
-        return false;
-    };
-    if node_state(ctx, card) != NodeState::Current {
-        return false;
-    }
-    let layout = compute_layout(screen.window, screen.safe);
-    layout
-        .centers
-        .get(idx)
-        .is_some_and(|c| c.distance(at) <= layout.node_px * CURRENT_SCALE * 0.5)
 }
 
 fn key_action(
@@ -743,11 +727,19 @@ fn locked_realm_line(ctx: &GameContext) -> String {
     let previous = ctx
         .voyage_realm
         .checked_sub(1)
-        .and_then(|i| ctx.data.voyage.get(i))
-        .map_or_else(String::new, |r| ctx.data.i18n.t(&r.name_key).to_string());
-    ctx.data
-        .i18n
-        .t_fmt("voyage.ui.locked_realm", &[("realm", previous)])
+        .and_then(|i| ctx.data.voyage.get(i));
+    match previous {
+        Some(realm) => ctx.data.i18n.t_fmt(
+            "voyage.ui.locked_realm",
+            &[("realm", ctx.data.i18n.t(&realm.name_key).to_string())],
+        ),
+        // No realm comes before the first one: it opens with the voyage itself.
+        None => ctx
+            .data
+            .i18n
+            .t(PlayMode::Voyage.unlock_hint_key())
+            .to_string(),
+    }
 }
 
 fn absolute(rect: Rect) -> Node {
@@ -2362,6 +2354,7 @@ pub fn animate_voyage(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::ecs::system::RunSystemOnce;
 
     const SIZES: [(f32, f32); 7] = [
         (1360.0, 860.0),
@@ -2436,6 +2429,110 @@ mod tests {
                 let left = (w - width) * 0.5;
                 assert!(left >= safe.left.max(safe.right), "{w}x{h}: {width} wide");
             }
+        }
+    }
+
+    /// A world in which `handle_voyage` can run, on a window of the given size.
+    fn voyage_world(ctx: GameContext, win: Vec2) -> World {
+        let mut world = World::new();
+        world.init_resource::<Assets<Image>>();
+        world.init_resource::<Assets<Font>>();
+        world.init_resource::<Assets<AudioSource>>();
+        world.init_resource::<Time>();
+        world.init_resource::<ButtonInput<KeyCode>>();
+        world.init_resource::<ButtonInput<MouseButton>>();
+        world.init_resource::<Touches>();
+        world.init_resource::<UiScrollMemory>();
+        world.init_resource::<RealmBackdrops>();
+        world.init_resource::<NextState<AppState>>();
+        world.insert_resource(SafeAreaInsets::default());
+        world.insert_resource(ctx);
+        world.insert_resource(VoyageScreen {
+            window: win,
+            ..default()
+        });
+        world.spawn((
+            Window {
+                resolution: (win.x, win.y).into(),
+                ..default()
+            },
+            PrimaryWindow,
+        ));
+        world
+            .run_system_once(crate::audio::init_sound_bank)
+            .expect("sounds build");
+        world
+            .run_system_once(crate::fjord_art::init_fjord_textures)
+            .expect("paintings decode");
+        world
+            .run_system_once(crate::vfx_art::init_vfx_textures)
+            .expect("effects build");
+        world
+            .run_system_once(crate::runes_art::init_rune_textures)
+            .expect("runes build");
+        world
+            .run_system_once(init_voyage_textures)
+            .expect("voyage paintings decode");
+        world
+    }
+
+    fn voyage_context() -> GameContext {
+        let mut ctx = GameContext::for_tests();
+        let hub = ctx.data.buildings[0].id.clone();
+        ctx.city.building_tiers.insert(hub, 1);
+        ctx.city.energy = 20;
+        for story in [Story::Intro, Story::Outro] {
+            ctx.city.seen_chapters.insert(story_id("midgard", story));
+        }
+        ctx.open_voyage();
+        ctx
+    }
+
+    #[test]
+    fn a_release_on_the_open_card_outside_its_buttons_launches_nothing() {
+        let win = Vec2::new(640.0, 360.0);
+        let mut ctx = voyage_context();
+        ctx.voyage_card = Some(wyrdstone_core::voyage_stage_id("midgard", 1));
+        let mut world = voyage_world(ctx, win);
+        let current = compute_layout(win, SafeAreaInsets::default()).centers[0];
+        let grid = (0..8).flat_map(|x| (0..6).map(move |y| Vec2::new(x as f32, y as f32) * 72.0));
+        for at in grid.chain([current]) {
+            let mut windows = world.query_filtered::<&mut Window, With<PrimaryWindow>>();
+            windows.single_mut(&mut world).set_cursor_position(Some(at));
+            let mut mouse = world.resource_mut::<ButtonInput<MouseButton>>();
+            mouse.reset_all();
+            mouse.press(MouseButton::Left);
+            mouse.release(MouseButton::Left);
+            world.run_system_once(handle_voyage).expect("voyage input");
+            let ctx = world.resource::<GameContext>();
+            assert!(ctx.active_session.is_none(), "a board started at {at}");
+            assert_eq!(ctx.city.energy, 20, "Endurance spent at {at}");
+            assert!(ctx.voyage_card.is_some(), "the card closed at {at}");
+        }
+    }
+
+    #[test]
+    fn the_screen_is_redrawn_when_endurance_changes() {
+        let mut world = voyage_world(voyage_context(), Vec2::new(640.0, 360.0));
+        world.run_system_once(handle_voyage).expect("voyage input");
+        let mut roots = world.query_filtered::<Entity, With<VoyageRoot>>();
+        let first = roots.single(&world);
+
+        world.resource_mut::<GameContext>().city.energy += 1;
+        world.run_system_once(handle_voyage).expect("voyage input");
+        assert_ne!(roots.single(&world), first);
+    }
+
+    #[test]
+    fn a_locked_realm_line_always_names_something() {
+        let mut ctx = GameContext::for_tests();
+        for realm in 0..ctx.data.voyage.len() {
+            ctx.voyage_realm = realm;
+            let line = locked_realm_line(&ctx);
+            assert!(
+                !line.contains("  ") && !line.contains('{'),
+                "{realm}: {line}"
+            );
         }
     }
 

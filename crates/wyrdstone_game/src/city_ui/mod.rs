@@ -4666,10 +4666,11 @@ pub fn handle_city_buttons(
                 }
             }
             CityAction::OpenVoyage => {
-                ctx.open_voyage();
-                play_sfx(&mut commands, &sound_bank, SfxKind::Upgrade);
-                next_state.set(AppState::Voyage);
-                return;
+                if ctx.open_voyage() {
+                    play_sfx(&mut commands, &sound_bank, SfxKind::Upgrade);
+                    next_state.set(AppState::Voyage);
+                    return;
+                }
             }
             CityAction::ShowVoyageHint => {
                 ctx.status_notice_key = Some(PlayMode::Voyage.unlock_hint_key().to_string());

@@ -3231,7 +3231,7 @@ mod voyage_finish_tests {
         assert!(ctx.city.completed_levels.contains(&boss_stage));
         assert!(ctx.city.defeated_bosses.is_empty());
         assert_eq!(ctx.city.stats.bosses_defeated, 0);
-        assert!(ctx.last_voyage.is_some_and(|v| v.first_clear));
+        assert!(ctx.last_rewards.wood > 0, "the clear paid its stage reward");
     }
 }
 

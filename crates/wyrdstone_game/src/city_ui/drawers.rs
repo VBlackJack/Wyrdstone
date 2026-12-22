@@ -352,7 +352,11 @@ pub(super) fn spawn_modes_drawer(
                             &title,
                             desc,
                             &button,
-                            CityAction::OpenVoyage,
+                            if unlocked {
+                                CityAction::OpenVoyage
+                            } else {
+                                CityAction::ShowVoyageHint
+                            },
                             if unlocked {
                                 COLOR_ACCENT_GOLD
                             } else {

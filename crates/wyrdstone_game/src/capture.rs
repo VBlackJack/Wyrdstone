@@ -540,7 +540,6 @@ fn install_profile(ctx: &mut GameContext, profile: Profile) {
     ctx.pending_offline_vault = None;
     ctx.voyage_realm = 0;
     ctx.voyage_card = None;
-    ctx.last_voyage = None;
     ctx.celebration_message = None;
     ctx.status_notice_key = None;
     ctx.selected_building_id = HUB_BUILDING_ID.to_string();
