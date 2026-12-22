@@ -1911,7 +1911,7 @@ mod tests {
             .chain(
                 desktop_sweep()
                     .into_iter()
-                    .filter(|&(w, h)| quest_card_fits_bay(w, h)),
+                    .filter(|&(w, h)| quest_card_fits_bay(w, h, SafeAreaInsets::default())),
             );
         for (win_w, win_h) in landscape {
             let is_phone = win_h < PHONE_MAX_HEIGHT_PX;
@@ -1923,8 +1923,8 @@ mod tests {
             for safe in insets.into_iter().take(if is_phone { 2 } else { 1 }) {
                 let map = compute_fjord_canvas_size(win_w, win_h, false);
                 let data = GameDataBundle::load_bundled(Language::Fr).expect("bundled data");
-                let dock_w = desktop_dock_max_px(win_w, win_h, &data);
-                let spot = landscape_quest_card_spot(win_w, win_h, is_phone, dock_w);
+                let dock_w = desktop_dock_max_px(win_w, win_h, &data, safe);
+                let spot = landscape_quest_card_spot(win_w, win_h, is_phone, dock_w, safe);
                 let (left, width) = (spot.left, spot.width);
                 let mode = if is_phone {
                     CardMode::Phone
@@ -2007,24 +2007,42 @@ mod tests {
         ];
         // The reviewed sizes all have room for the sixth button, the Voyage.
         for (win_w, win_h) in listed {
-            assert!(desktop_dock_has_voyage(win_w, win_h), "{win_w}x{win_h}");
+            assert!(
+                desktop_dock_has_voyage(win_w, win_h, SafeAreaInsets::default()),
+                "{win_w}x{win_h}"
+            );
         }
         for lang in [Language::En, Language::Fr] {
             let data = GameDataBundle::load_bundled(lang).expect("bundled data must parse");
-            for (win_w, win_h) in listed.into_iter().chain(desktop_sweep()) {
-                let at = format!("{win_w}x{win_h} {lang:?}");
-                let dock_w = desktop_dock_max_px(win_w, win_h, &data);
-                let spot = landscape_quest_card_spot(win_w, win_h, false, dock_w);
+            // Android tablets held sideways, where the dock sits inside the right inset.
+            let tablets = [
+                (760.0, 600.0),
+                (800.0, 600.0),
+                (1060.0, 800.0),
+                (1100.0, 800.0),
+                (1200.0, 800.0),
+            ];
+            let windows = listed.into_iter().chain(tablets).chain(desktop_sweep());
+            for (win_w, win_h, safe) in windows.flat_map(|(w, h)| {
+                [
+                    SafeAreaInsets::default(),
+                    SafeAreaInsets::for_android_viewport(w, h),
+                ]
+                .map(|safe| (w, h, safe))
+            }) {
+                let at = format!("{win_w}x{win_h} inset {} {lang:?}", safe.right);
+                let dock_w = desktop_dock_max_px(win_w, win_h, &data, safe);
+                let spot = landscape_quest_card_spot(win_w, win_h, false, dock_w, safe);
                 let dock = Rect4 {
-                    x: win_w - DESKTOP_DOCK_EDGE_PX - dock_w,
-                    y: win_h - DESKTOP_DOCK_BOTTOM_PX - DESKTOP_DOCK_HEIGHT_PX,
+                    x: win_w - safe.right - DESKTOP_DOCK_EDGE_PX - dock_w,
+                    y: win_h - safe.bottom - DESKTOP_DOCK_BOTTOM_PX - DESKTOP_DOCK_HEIGHT_PX,
                     w: dock_w,
                     h: DESKTOP_DOCK_HEIGHT_PX,
                 };
                 let height = tallest_card_px(spot.width, CardMode::Desktop);
                 let card = Rect4 {
                     x: spot.left,
-                    y: win_h - spot.bottom - height,
+                    y: win_h - safe.bottom - spot.bottom - height,
                     w: spot.width,
                     h: height,
                 };
@@ -2035,7 +2053,10 @@ mod tests {
                     h: card.h + 2.0 * CARD_DOCK_CLEAR_PX,
                 };
                 assert!(!grown.overlaps(&dock), "{at}: {card:?} {dock:?}");
-                assert!(card.x >= 0.0 && card.x + card.w <= win_w, "{at}");
+                assert!(
+                    card.x >= safe.left && card.x + card.w <= win_w - safe.right,
+                    "{at}"
+                );
                 assert!(
                     card.w >= QUEST_CARD_READABLE_WIDTH_PX - FIT_EPSILON_PX,
                     "{at}: {}",
@@ -2044,7 +2065,8 @@ mod tests {
             }
             // The dock keeps clear of the name plates above it.
             for (win_w, win_h) in listed {
-                let dock_w = desktop_dock_max_px(win_w, win_h, &data);
+                let none = SafeAreaInsets::default();
+                let dock_w = desktop_dock_max_px(win_w, win_h, &data, none);
                 let map = compute_fjord_canvas_size(win_w, win_h, false);
                 let top = win_h - DESKTOP_DOCK_BOTTOM_PX - DESKTOP_DOCK_HEIGHT_PX;
                 let dock = Rect4 {

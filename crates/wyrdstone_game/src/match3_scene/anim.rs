@@ -1050,7 +1050,10 @@ fn tick_board_toasts(
     }
     let measured = text_height > 0.0;
     for (entity, mut toast, mut node, mut visibility) in &mut toasts.lines {
-        toast.elapsed += dt;
+        // A covered message is not being read: it keeps its time for after the modal.
+        if !covered_by_modal {
+            toast.elapsed += dt;
+        }
         if toast.elapsed >= toast.lifetime || newest.is_some_and(|keep| keep != entity) {
             commands.entity(entity).despawn_recursive();
             continue;
@@ -3027,6 +3030,29 @@ mod tests {
         let world = app.world_mut();
         let left = world.query::<&BoardToastText>().iter(world).count();
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn a_board_toast_does_not_expire_behind_a_modal() {
+        fn tick(mut commands: Commands, mut toasts: BoardToasts, covered: Res<Covered>) {
+            let long = BOARD_TOAST_MAX_LIFETIME_SECS * 2.0;
+            tick_board_toasts(&mut commands, &mut toasts, long, covered.0, false);
+        }
+        #[derive(Resource)]
+        struct Covered(bool);
+        let mut app = App::new();
+        app.insert_resource(Covered(true));
+        app.add_systems(Update, tick);
+        let layout = Match3InputState::default();
+        spawn_board_toast(&mut app.world_mut().commands(), "up".to_string(), &layout);
+        app.update();
+        let world = app.world_mut();
+        assert_eq!(world.query::<&BoardToastText>().iter(world).count(), 1);
+
+        world.resource_mut::<Covered>().0 = false;
+        app.update();
+        let world = app.world_mut();
+        assert_eq!(world.query::<&BoardToastText>().iter(world).count(), 0);
     }
 
     #[test]

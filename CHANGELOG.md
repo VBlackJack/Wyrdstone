@@ -5,6 +5,7 @@ All notable changes to Wyrdstone are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **The Great Voyage**: A campaign of nine realms and 54 stages sails from the fjord, with a painted map for each realm, up to three stars per stage, star chests and short dialogues with the people of the saga. It opens from the village map, the action bar or the Modes drawer.
 - **First Fury Tip**: The first time Divine Fury is full, a bubble points at the Fury button. It shows once, closes on any tap and never blocks a move.
 - **One Painted Fjord**: The village is now a single painted landscape where every building stands on its own piece of land and changes look from ruin to tier 3. Buildings carry one short name plate with their tier and a harvest bubble above the roof, the top bar shows resources on one line, and the Yggdrasil Wonder grows on its own shore.
 - **Next Goal Card**: The village always shows the single most useful next step (reward to claim, quest, upgrade, daily board, boss) with one button, instead of a quest banner and a strip of claim buttons.
@@ -41,6 +42,9 @@ All notable changes to Wyrdstone are documented in this file.
 - **Externalized RON Data**: Moved Skalds' Feats (`achievements.ron`), Clan Rank thresholds (`balance.ron`), and per-building passive harvest yields (`buildings.ron`) out of Rust code.
 
 ### Changed
+- **Real Boss Fights**: Voyage bosses have their own Divine Fury gauge and hit points tuned from simulated games, so a fight lasts until its last moves.
+- **Growing Expedition**: Each Expedition wave asks for more than the one before it.
+- **Closing the Game**: Closing during a Gauntlet or a medalled Weekly run keeps what a retreat would have paid, without breaking the win streak.
 - **Fairer Village Levels**: All 18 village levels were retuned from simulated games: the first level can be won without Divine Fury, each building gets harder step by step, and timed levels leave at least 5 seconds per move. Divine Fury fills more slowly on village levels so that it is a highlight instead of an every-third-move habit.
 - **Balanced Patrons**: Freya's Fury clears at most 5 runes of the most frequent colour, those in the way of your objectives first, and Odin's grants 1 extra move instead of 2. Before that, Freya won almost every level.
 - **Readable Screens**: Body text is at least 14 px, accent buttons reach 4.5:1 contrast, touch targets are at least 48 px, drawers and side panels no longer cut their content, and the result screen has one clear main button and says how close a lost board was.

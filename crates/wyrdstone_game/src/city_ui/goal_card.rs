@@ -16,10 +16,7 @@
 
 //! The village "next goal" card: one useful thing to do, its progress and one button.
 
-use super::{
-    compute_fjord_canvas_size, desktop_dock_max_px, landscape_quest_card_spot, phone_map_shift_px,
-    spawn_small_button_colored, CityAction,
-};
+use super::{placed_card_spot, spawn_small_button_colored, CityAction};
 use crate::fjord_art::FjordTextures;
 use crate::platform::{HudLayoutMode, SafeAreaInsets};
 use crate::state::{today_day_index, ActiveModal, GameContext};
@@ -293,23 +290,15 @@ fn card_node(
     } else {
         // In landscape the card sits in the bay between the shrine and the meadery.
         let is_phone = hud_mode.is_phone_landscape();
-        let dock_w = desktop_dock_max_px(window.0, window.1, &ctx.data);
-        let spot = landscape_quest_card_spot(window.0, window.1, is_phone, dock_w);
+        let spot = placed_card_spot(Vec2::new(window.0, window.1), is_phone, safe, &ctx.data);
         let padding = padding_rect(if is_phone {
             PHONE_PADDING_PX
         } else {
             DESKTOP_PADDING_PX
         });
-        // A phone card follows the map where an inset moves it.
-        let shift = if is_phone {
-            let (map_w, _) = compute_fjord_canvas_size(window.0, window.1, false);
-            phone_map_shift_px(window.0, map_w, safe.right)
-        } else {
-            0.0
-        };
         Node {
-            left: Val::Px(spot.left - shift),
-            bottom: Val::Px(spot.bottom + safe.bottom),
+            left: Val::Px(spot.left),
+            bottom: Val::Px(spot.bottom),
             width: Val::Px(spot.width),
             padding,
             ..base

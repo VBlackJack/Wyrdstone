@@ -2250,6 +2250,25 @@ mod voyage_state_tests {
     }
 
     #[test]
+    fn closing_during_a_voyage_stage_pays_nothing_and_keeps_what_the_voyage_recorded() {
+        let mut ctx = open_voyage();
+        ctx.city.stats.win_streak = 4;
+        ctx.city.seen_fury_tip = true;
+        ctx.city
+            .completed_levels
+            .insert("voyage_midgard_1".to_string());
+        ctx.start_voyage_stage("voyage_midgard_2")
+            .expect("stage starts");
+        let saved = ctx.build_save_snapshot().city;
+        assert_eq!(saved.resources, ctx.city.resources);
+        assert_eq!(saved.glory, ctx.city.glory);
+        assert_eq!(saved.stats.win_streak, 4);
+        assert!(saved.seen_fury_tip);
+        assert!(saved.completed_levels.contains("voyage_midgard_1"));
+        assert!(!saved.completed_levels.contains("voyage_midgard_2"));
+    }
+
+    #[test]
     fn voyage_puzzles_and_bosses_use_their_own_fury_gauge() {
         let mut ctx = open_voyage();
         ctx.start_voyage_stage("voyage_midgard_1")

@@ -221,8 +221,10 @@ fn quest_card_min_left(win_w: f32, win_h: f32) -> f32 {
 }
 
 /// Whether the card fits between Odin's Shrine and the dock; if not it goes to the left edge.
-fn quest_card_fits_bay(win_w: f32, win_h: f32) -> bool {
+/// The dock sits inside the right inset.
+fn quest_card_fits_bay(win_w: f32, win_h: f32, safe: SafeAreaInsets) -> bool {
     let beside = win_w
+        - safe.right
         - DESKTOP_DOCK_EDGE_PX
         - CARD_DOCK_GAP_PX
         - quest_card_min_left(win_w, win_h)
@@ -231,24 +233,30 @@ fn quest_card_fits_bay(win_w: f32, win_h: f32) -> bool {
 }
 
 /// Width the window leaves the desktop dock beside a readable goal card.
-fn desktop_dock_room_px(win_w: f32, win_h: f32) -> f32 {
-    let card_left = if quest_card_fits_bay(win_w, win_h) {
+fn desktop_dock_room_px(win_w: f32, win_h: f32, safe: SafeAreaInsets) -> f32 {
+    let card_left = if quest_card_fits_bay(win_w, win_h, safe) {
         quest_card_min_left(win_w, win_h)
     } else {
-        DESKTOP_DOCK_EDGE_PX
+        DESKTOP_DOCK_EDGE_PX + safe.left
     };
-    win_w - DESKTOP_DOCK_EDGE_PX - CARD_DOCK_GAP_PX - card_left - QUEST_CARD_READABLE_WIDTH_PX
+    win_w
+        - safe.right
+        - DESKTOP_DOCK_EDGE_PX
+        - CARD_DOCK_GAP_PX
+        - card_left
+        - QUEST_CARD_READABLE_WIDTH_PX
 }
 
 /// Whether the desktop dock carries the Voyage. Where it cannot, the map pin and the Modes
 /// drawer still lead there.
-fn desktop_dock_has_voyage(win_w: f32, win_h: f32) -> bool {
-    desktop_dock_room_px(win_w, win_h) >= DESKTOP_DOCK_MIN_WIDTH_PX + DESKTOP_DOCK_VOYAGE_MIN_PX
+fn desktop_dock_has_voyage(win_w: f32, win_h: f32, safe: SafeAreaInsets) -> bool {
+    desktop_dock_room_px(win_w, win_h, safe)
+        >= DESKTOP_DOCK_MIN_WIDTH_PX + DESKTOP_DOCK_VOYAGE_MIN_PX
 }
 
 /// Widest the desktop dock may be: narrower windows wrap its labels to make room for the card.
-fn desktop_dock_max_px(win_w: f32, win_h: f32, data: &GameDataBundle) -> f32 {
-    let with_voyage = desktop_dock_has_voyage(win_w, win_h);
+fn desktop_dock_max_px(win_w: f32, win_h: f32, data: &GameDataBundle, safe: SafeAreaInsets) -> f32 {
+    let with_voyage = desktop_dock_has_voyage(win_w, win_h, safe);
     let min = DESKTOP_DOCK_MIN_WIDTH_PX
         + if with_voyage {
             DESKTOP_DOCK_VOYAGE_MIN_PX
@@ -256,7 +264,7 @@ fn desktop_dock_max_px(win_w: f32, win_h: f32, data: &GameDataBundle) -> f32 {
             0.0
         };
     desktop_dock_natural_px(data, with_voyage)
-        .min(desktop_dock_room_px(win_w, win_h))
+        .min(desktop_dock_room_px(win_w, win_h, safe))
         .max(min)
 }
 
@@ -269,7 +277,13 @@ pub(crate) struct CardSpot {
 }
 
 /// `dock_w` is the desktop dock's widest; a phone has its dock in a column and ignores it.
-fn landscape_quest_card_spot(win_w: f32, win_h: f32, is_phone: bool, dock_w: f32) -> CardSpot {
+fn landscape_quest_card_spot(
+    win_w: f32,
+    win_h: f32,
+    is_phone: bool,
+    dock_w: f32,
+    safe: SafeAreaInsets,
+) -> CardSpot {
     let (canvas_w, _) = compute_fjord_canvas_size(win_w, win_h, false);
     let preferred = (win_w - canvas_w) * 0.5 + canvas_w * QUEST_CARD_LEFT_PCT / 100.0;
     let bay = (canvas_w * (QUEST_CARD_RIGHT_PCT - QUEST_CARD_LEFT_PCT) / 100.0)
@@ -281,11 +295,21 @@ fn landscape_quest_card_spot(win_w: f32, win_h: f32, is_phone: bool, dock_w: f32
             bottom: PHONE_QUEST_CARD_BOTTOM_PX,
         };
     }
-    let right = win_w - DESKTOP_DOCK_EDGE_PX - dock_w - CARD_DOCK_GAP_PX;
-    if !quest_card_fits_bay(win_w, win_h) {
+    let right = win_w - safe.right - DESKTOP_DOCK_EDGE_PX - dock_w - CARD_DOCK_GAP_PX;
+    if !quest_card_fits_bay(win_w, win_h, safe) {
+        let left = DESKTOP_DOCK_EDGE_PX + safe.left;
+        if right - left < QUEST_CARD_READABLE_WIDTH_PX {
+            // Insets leave no room beside the dock: the card stands on it instead.
+            return CardSpot {
+                left,
+                width: (win_w - safe.right - DESKTOP_DOCK_EDGE_PX - left)
+                    .min(QUEST_CARD_MAX_WIDTH_PX),
+                bottom: DESKTOP_DOCK_BOTTOM_PX + DESKTOP_DOCK_HEIGHT_PX + CARD_DOCK_GAP_PX,
+            };
+        }
         return CardSpot {
-            left: DESKTOP_DOCK_EDGE_PX,
-            width: (right - DESKTOP_DOCK_EDGE_PX).min(QUEST_CARD_MAX_WIDTH_PX),
+            left,
+            width: (right - left).min(QUEST_CARD_MAX_WIDTH_PX),
             bottom: DESKTOP_DOCK_BOTTOM_PX,
         };
     }
@@ -330,10 +354,38 @@ type CardFaceQuery<'w, 's> = Query<
     ),
 >;
 
+/// Where the landscape goal card goes in the window, safe area included.
+fn placed_card_spot(
+    window: Vec2,
+    is_phone: bool,
+    safe: SafeAreaInsets,
+    data: &GameDataBundle,
+) -> CardSpot {
+    let dock_w = desktop_dock_max_px(window.x, window.y, data, safe);
+    let spot = landscape_quest_card_spot(window.x, window.y, is_phone, dock_w, safe);
+    // A phone card follows the map where an inset moves it.
+    let shift = if is_phone {
+        let (map_w, _) = compute_fjord_canvas_size(window.x, window.y, false);
+        phone_map_shift_px(window.x, map_w, safe.right)
+    } else {
+        0.0
+    };
+    CardSpot {
+        left: spot.left - shift,
+        width: spot.width,
+        bottom: spot.bottom + safe.bottom,
+    }
+}
+
 /// Keeps the goal card and the dock apart while the window is resized.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a Bevy system: the card, the dock and the parts that follow them"
+)]
 pub fn sync_card_and_dock(
     ctx: Res<GameContext>,
     layout_mode: Res<CityLayoutMode>,
+    safe_area: Res<SafeAreaInsets>,
     mut last_size: Local<Vec2>,
     mut cards: Query<&mut Node, (With<goal_card::GoalCard>, Without<DesktopActionDock>)>,
     mut docks: Query<&mut Node, (With<DesktopActionDock>, Without<goal_card::GoalCard>)>,
@@ -341,22 +393,28 @@ pub fn sync_card_and_dock(
     mut voyage_slots: VoyageSlotQuery,
 ) {
     let size = layout_mode.window_size;
-    if *last_size == size || layout_mode.hud_mode.is_mobile() {
+    let hud_mode = layout_mode.hud_mode;
+    // A portrait card hangs from both sides of the window and follows it by itself.
+    if *last_size == size || hud_mode.is_portrait() {
         return;
     }
     *last_size = size;
-    let dock_w = desktop_dock_max_px(size.x, size.y, &ctx.data);
-    for mut slot in &mut voyage_slots {
-        slot.display = if desktop_dock_has_voyage(size.x, size.y) {
-            Display::Flex
-        } else {
-            Display::None
-        };
+    let safe = *safe_area;
+    let is_phone = hud_mode.is_phone_landscape();
+    if !is_phone {
+        let dock_w = desktop_dock_max_px(size.x, size.y, &ctx.data, safe);
+        for mut slot in &mut voyage_slots {
+            slot.display = if desktop_dock_has_voyage(size.x, size.y, safe) {
+                Display::Flex
+            } else {
+                Display::None
+            };
+        }
+        for mut dock in &mut docks {
+            dock.max_width = Val::Px(dock_w);
+        }
     }
-    for mut dock in &mut docks {
-        dock.max_width = Val::Px(dock_w);
-    }
-    let spot = landscape_quest_card_spot(size.x, size.y, false, dock_w);
+    let spot = placed_card_spot(size, is_phone, safe, &ctx.data);
     for mut card in &mut cards {
         card.left = Val::Px(spot.left);
         card.width = Val::Px(spot.width);
@@ -2173,9 +2231,9 @@ fn spawn_action_dock(
     let max_width = if phone {
         Val::Auto
     } else {
-        Val::Px(desktop_dock_max_px(window.0, window.1, &ctx.data))
+        Val::Px(desktop_dock_max_px(window.0, window.1, &ctx.data, safe))
     };
-    let voyage_display = phone || desktop_dock_has_voyage(window.0, window.1);
+    let voyage_display = phone || desktop_dock_has_voyage(window.0, window.1, safe);
     let daily_ready = ctx.city.is_mode_unlocked(PlayMode::DailyTrial)
         && ctx.city.is_daily_available(today_day_index());
     let clan_badge = ctx.city.claimable_achievement_count(
