@@ -755,7 +755,10 @@ impl LevelSession {
             let boss_idx = ((run.wave / 5).saturating_sub(1) as usize) % bosses.len();
             let mut boss = bosses[boss_idx].clone();
             let hp_pct = 60u64.saturating_add(u64::from(run.wave).saturating_mul(8));
-            boss.max_hp = ((u64::from(boss.max_hp) * hp_pct) / 100).max(1_200) as u32;
+            boss.max_hp = ((u64::from(boss.max_hp) * hp_pct / 100)
+                * u64::from(balance.expedition_boss_hp_pct)
+                / 100)
+                .max(1_200) as u32;
             let base_lvl = run.generate_wave_level_v2(&balance.expedition, rng);
             boss.max_moves = base_lvl.max_moves;
             let mut level = boss.to_level_def();
@@ -1199,8 +1202,10 @@ impl LevelSession {
         rng: &mut R,
     ) -> Self {
         let mut scaled_boss = boss_def.clone();
-        scaled_boss.max_hp =
-            ((u64::from(boss_def.max_hp) * u64::from(GAUNTLET_HP_SCALE_PCT)) / 100).max(100) as u32;
+        scaled_boss.max_hp = ((u64::from(boss_def.max_hp) * u64::from(GAUNTLET_HP_SCALE_PCT) / 100)
+            * u64::from(balance.gauntlet_boss_hp_pct)
+            / 100)
+            .max(100) as u32;
         scaled_boss.max_moves = run.moves_left;
         let mut level = scaled_boss.to_level_def();
         level.id = format!("gauntlet_{}_{}", run.stage_index + 1, boss_def.id);

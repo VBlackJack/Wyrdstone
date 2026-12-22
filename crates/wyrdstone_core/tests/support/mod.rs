@@ -107,15 +107,21 @@ fn pin_recorded_budget(level: &mut LevelDef) {
     }
 }
 
-/// Starts a bundled boss raid with the given patron.
+/// Hit points of the first boss when the expected digests were recorded.
+const RECORDED_FENRIR_HP: u32 = 4_500;
+
+/// Starts a bundled boss raid with the given patron, at the hit points of the recording.
 pub fn boss_world(boss_id: &str, patron: PatronGod, seed: u64) -> World {
     let data = bundled();
-    let def = data
+    let mut def = data
         .bosses
         .iter()
         .find(|b| b.id == boss_id)
         .expect("boss")
         .clone();
+    if def.id == "boss_fenrir" {
+        def.max_hp = RECORDED_FENRIR_HP;
+    }
     let mut rng = StdRng::seed_from_u64(seed);
     let session = LevelSession::start_boss_with(
         def,

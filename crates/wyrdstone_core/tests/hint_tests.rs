@@ -21,7 +21,7 @@ use rand::{Rng, SeedableRng};
 use std::time::Instant;
 use wyrdstone_core::{
     Board, Cell, CellPos, GameDataBundle, Language, LevelOutcome, LevelSession, Objective,
-    ObjectiveProgress, RuneType,
+    ObjectiveProgress, PatronGod, RuneType,
 };
 
 const SIZE: usize = 6;
@@ -204,4 +204,55 @@ fn every_village_level_stays_winnable_without_divine_fury() {
             .collect()
     });
     assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn the_first_boss_is_a_real_fight_that_divine_fury_wins() {
+    const BOSS_RUNS: u64 = 80;
+    const WIN_FLOOR_PCT: u64 = 45;
+    const MEDIAN_MOVES_FLOOR: u32 = 10;
+    let data = data();
+    let boss = data.boss_by_id("boss_fenrir").expect("first boss");
+    let mut moves = Vec::new();
+    for seed in 0..BOSS_RUNS {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut session = LevelSession::start_boss_with(
+            boss.clone(),
+            None,
+            Default::default(),
+            PatronGod::Thor,
+            &data.balance,
+            &mut rng,
+        );
+        session.apply_session_tuning(&data.balance.session);
+        let mut played = 0;
+        while session.outcome == LevelOutcome::InProgress && session.moves_left > 0 {
+            if session.can_trigger_fury() {
+                let fury = session.trigger_fury(&data.balance.session, &mut rng);
+                if let Some((mut turn, _)) = fury.and_then(|outcome| outcome.turn) {
+                    while turn
+                        .advance(&mut session, &data.balance, &mut rng)
+                        .is_some()
+                    {}
+                }
+                continue;
+            }
+            let Some((a, b)) = session.best_hint_move(&data.balance) else {
+                break;
+            };
+            session.play_swap(a, b, &data.balance, &mut rng);
+            played += 1;
+        }
+        if session.outcome == LevelOutcome::Victory {
+            moves.push(played);
+        }
+    }
+    moves.sort_unstable();
+    let wins = moves.len() as u64;
+    assert!(
+        wins * 100 >= BOSS_RUNS * WIN_FLOOR_PCT,
+        "{wins}/{BOSS_RUNS} wins"
+    );
+    let median = moves[moves.len() / 2];
+    assert!(median >= MEDIAN_MOVES_FLOOR, "median {median} moves");
 }

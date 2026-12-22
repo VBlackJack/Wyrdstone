@@ -578,6 +578,14 @@ fn default_harvest_interval_seconds() -> u64 {
 fn default_watchtower_fury_pct_per_tier() -> u32 {
     15
 }
+fn default_gauntlet_boss_hp_pct() -> u32 {
+    101
+}
+
+fn default_expedition_boss_hp_pct() -> u32 {
+    25
+}
+
 fn default_puzzle_fury_cost() -> u32 {
     250
 }
@@ -693,6 +701,14 @@ pub struct BalanceConfig {
     #[serde(default = "default_trial_replay_reward")]
     pub trial_replay_reward: ResourceBundle,
     /// Fury needed to fill the gauge on village levels; other modes keep `FURY_CHARGE_MAX`.
+    /// Share of its Boss Raid hit points a boss keeps in the Ragnarok Gauntlet, on top of the
+    /// Gauntlet's own stage scale.
+    #[serde(default = "default_gauntlet_boss_hp_pct")]
+    pub gauntlet_boss_hp_pct: u32,
+    /// Share of its Boss Raid hit points a boss keeps on an Expedition boss wave, on top of the
+    /// wave scale.
+    #[serde(default = "default_expedition_boss_hp_pct")]
+    pub expedition_boss_hp_pct: u32,
     #[serde(default = "default_puzzle_fury_cost")]
     pub puzzle_fury_cost: u32,
     #[serde(default)]

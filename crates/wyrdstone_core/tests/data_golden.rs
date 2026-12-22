@@ -1229,7 +1229,7 @@ fn golden_expedition_boon_pool_order() {
 // 17. Bosses
 // ---------------------------------------------------------------------------
 
-const BOSS_DIGEST_EXPECTED: u64 = 0x855e_7c07_4c34_e9fa;
+const BOSS_DIGEST_EXPECTED: u64 = 0xedae_64ee_7b47_c259;
 
 #[test]
 fn golden_boss_level_defs_digest() {
@@ -1332,12 +1332,12 @@ fn golden_boss_damage_formula() {
 fn golden_boss_phase_two_boundary() {
     let d = data();
     let def = d.boss_by_id("boss_fenrir").unwrap().clone();
-    assert_eq!(def.max_hp, 4500);
+    assert_eq!(def.max_hp, 22_000);
     let mut boss = BossState::new(def);
     assert!(!boss.is_phase2());
-    boss.hp = 2250;
+    boss.hp = 11_000;
     assert!(!boss.is_phase2(), "exactly half is not phase 2");
-    boss.hp = 2249;
+    boss.hp = 10_999;
     assert!(boss.is_phase2());
     boss.hp = 0;
     assert!(!boss.is_phase2(), "a defeated boss is not in phase 2");
@@ -1348,14 +1348,14 @@ fn golden_boss_phase_two_entry_flag() {
     let d = data();
     let def = d.boss_by_id("boss_fenrir").unwrap().clone();
     let mut boss = BossState::new(def);
-    boss.hp = 2300;
+    boss.hp = 11_050;
     // 100 weakness-free obstacles-free tiles: deal enough to cross below half.
     let off_rune = RuneType::ALL
         .iter()
         .copied()
         .find(|r| *r != boss.def.weakness)
         .unwrap();
-    boss.apply_step_damage(&step_with(off_rune, 2, 1, 0), 0); // 90 damage: 2210 < 2250
+    boss.apply_step_damage(&step_with(off_rune, 2, 1, 0), 0); // 90 damage: 10960 < 11000
     assert!(boss.phase2_triggered);
     assert!(boss.just_entered_phase2);
     boss.apply_step_damage(&step_with(off_rune, 1, 1, 0), 0);
