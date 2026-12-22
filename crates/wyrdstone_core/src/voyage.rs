@@ -26,7 +26,7 @@ use crate::board::{Cell, RuneType};
 use crate::boss::{BossDef, BossState};
 use crate::city::{AmuletEffect, CityBonuses, ResourceBundle, ToolInventory};
 use crate::level::{LevelDef, LevelSession, Objective};
-use crate::patron::PatronGod;
+use crate::patron::{PatronGod, FURY_CHARGE_MAX};
 use crate::trials::parse_cell_token;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -220,8 +220,12 @@ pub fn voyage_stage_by_id<'a>(
 impl LevelSession {
     /// Starts a voyage board, as a boss encounter when the stage names one.
     ///
-    /// The session tuning is applied; other loadout bonuses are the caller's, as for village
-    /// boards. Voyage boards never receive the Realm Ascension scaling.
+    /// The session tuning and the Fury gauge are applied here: `puzzle_fury_cost` on normal
+    /// boards, `boss_fury_cost` on boss boards. Callers never call `set_fury_cost` themselves.
+    /// Other loadout bonuses are the caller's, as for village boards, and must be applied to the
+    /// returned session through [`LevelSession::apply_flat_fury_bonuses`]: Valhalla Flame, Patron
+    /// Devotion, war draughts and Valkyrie's Aid grant flat Fury meant for the default gauge.
+    /// Voyage boards never receive the Realm Ascension scaling.
     pub fn start_voyage<R: Rng>(
         stage: &VoyageStageDef,
         bosses: &[BossDef],
@@ -254,6 +258,20 @@ impl LevelSession {
         };
         let mut session = Self::start_full(level, amulet, city_bonuses, patron, boss, rng);
         session.apply_session_tuning(&balance.session);
+        session.set_fury_cost(if session.boss.is_some() {
+            balance.boss_fury_cost
+        } else {
+            balance.puzzle_fury_cost
+        });
         Ok(session)
+    }
+
+    /// Runs `bonuses` against the default Fury gauge, then restores the gauge of the session,
+    /// keeping the share charged. Flat Fury grants thus weigh the same on every gauge.
+    pub fn apply_flat_fury_bonuses(&mut self, bonuses: impl FnOnce(&mut Self)) {
+        let cost = self.fury_max;
+        self.set_fury_cost(FURY_CHARGE_MAX);
+        bonuses(self);
+        self.set_fury_cost(cost);
     }
 }

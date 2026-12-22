@@ -1432,14 +1432,11 @@ impl GameContext {
         }
         self.prepare_launch();
         session.apply_daily_blessing_with(self.today_blessing(), &self.data.balance.session);
-        self.apply_loadout_extras(&mut session);
         let aid = self.city.valkyrie_aid_for_level(stage_id);
-        session.apply_valkyrie_aid(aid, &mut self.rng);
-        // After every flat starting bonus, as on village levels and raids.
-        session.set_fury_cost(if session.boss.is_some() {
-            self.data.balance.boss_fury_cost
-        } else {
-            self.data.balance.puzzle_fury_cost
+        // The stage already has its gauge; flat Fury is worded for the default one.
+        session.apply_flat_fury_bonuses(|session| {
+            self.apply_loadout_extras(session);
+            session.apply_valkyrie_aid(aid, &mut self.rng);
         });
         self.voyage_realm = self.voyage_realm_of(stage_id).unwrap_or(0);
         self.voyage_card = None;
@@ -2108,6 +2105,8 @@ impl GameContext {
 mod voyage_state_tests {
     use super::*;
 
+    use wyrdstone_core::WarDraught;
+
     const TEST_ENERGY: u32 = 20;
 
     fn open_voyage() -> GameContext {
@@ -2162,6 +2161,49 @@ mod voyage_state_tests {
         assert_eq!(ctx.voyage_following_stage(), None);
         ctx.open_voyage();
         assert_eq!(ctx.voyage_realm, 1);
+    }
+
+    #[test]
+    fn flat_fury_bonuses_fill_the_same_share_of_every_voyage_gauge() {
+        /// Flame, Devotion, Valkyrie's Aid and, when asked, a full-gauge War Draught.
+        fn arm(ctx: &mut GameContext, board_id: &str, draught: Option<WarDraught>) {
+            ctx.city.stats.win_streak = 10;
+            ctx.city.patron_devotion.insert(ctx.city.selected_patron, 3);
+            ctx.city.active_war_draught = draught;
+            for _ in 0..5 {
+                ctx.city.record_level_defeat(board_id);
+            }
+        }
+        fn share(ctx: &GameContext) -> u32 {
+            let session = ctx.active_session.as_ref().expect("session");
+            session.fury * 100 / session.fury_max
+        }
+
+        for draught in [None, Some(WarDraught::MeadOfPoetry)] {
+            // A village level applies its bonuses on the default gauge before resizing it.
+            let mut ctx = open_voyage();
+            let level = ctx.data.levels[0].id.clone();
+            arm(&mut ctx, &level, draught);
+            ctx.start_level(&level).expect("village level starts");
+            let reference = share(&ctx);
+            assert!(reference >= 40, "the bonuses must weigh: {reference}");
+
+            let boss = wyrdstone_core::voyage_stages(&ctx.data.voyage)
+                .find(|(_, stage)| stage.boss_id.is_some())
+                .map(|(_, stage)| stage.id.clone())
+                .expect("a boss stage");
+            for stage in ["voyage_midgard_1".to_string(), boss] {
+                let mut ctx = open_voyage();
+                let before: Vec<String> = wyrdstone_core::voyage_stages(&ctx.data.voyage)
+                    .map(|(_, other)| other.id.clone())
+                    .take_while(|id| *id != stage)
+                    .collect();
+                ctx.city.completed_levels.extend(before);
+                arm(&mut ctx, &stage, draught);
+                ctx.start_voyage_stage(&stage).expect("stage starts");
+                assert!(share(&ctx).abs_diff(reference) <= 1, "{stage}");
+            }
+        }
     }
 
     #[test]

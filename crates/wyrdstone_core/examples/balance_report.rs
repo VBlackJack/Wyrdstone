@@ -25,8 +25,8 @@
 //! rate the stage aims for.
 //!
 //! Bots cast Divine Fury as soon as it is ready (never with `--no-fury`; the `nofury` column is
-//! the mixed bot that never casts it) and use no tool. Village sessions get the village Fury gauge.
-//! On timed levels every move costs
+//! the mixed bot that never casts it) and use no tool. Village sessions get the village Fury gauge,
+//! voyage sessions the one `start_voyage` gives them. On timed levels every move costs
 //! them a fixed thinking time, the clock being stopped while the board animates, as in the game.
 //! `new` has no building, amulet or win streak; `veteran` has every building at tier 3. Moves
 //! left and star shares are those of the `mixed` bot, our model of an average player.
@@ -256,7 +256,7 @@ fn play(
 /// Plays `runs` seeded games of the session built by `start`.
 fn simulate(
     bot: Bot,
-    fury: bool,
+    casts: bool,
     balance: &BalanceConfig,
     runs: u64,
     start: impl Fn(&mut StdRng) -> LevelSession,
@@ -266,7 +266,7 @@ fn simulate(
         let mut rng = StdRng::seed_from_u64(seed);
         let mut session = start(&mut rng);
         while session.outcome == LevelOutcome::InProgress && session.moves_left > 0 {
-            if fury && session.can_trigger_fury() {
+            if casts && session.can_trigger_fury() {
                 cast_fury(&mut session, balance, &mut rng);
                 if session.outcome != LevelOutcome::InProgress {
                     break;
@@ -659,7 +659,7 @@ fn voyage_row(
     let balance = &data.balance;
     let [with_fury, without] = [true, false].map(|fury| {
         simulate(Bot::Mixed, fury, balance, runs, |rng| {
-            let mut session = LevelSession::start_voyage(
+            LevelSession::start_voyage(
                 stage,
                 &data.bosses,
                 balance,
@@ -668,13 +668,7 @@ fn voyage_row(
                 profile.patron,
                 rng,
             )
-            .expect("bundled stages must start");
-            session.set_fury_cost(if session.boss.is_some() {
-                balance.boss_fury_cost
-            } else {
-                balance.puzzle_fury_cost
-            });
-            session
+            .expect("bundled stages must start")
         })
     });
     let pct = |n: u64, of: u64| n as f64 * 100.0 / of.max(1) as f64;
@@ -779,7 +773,9 @@ fn main() {
     let data = GameDataBundle::load_bundled(Language::En).expect("bundled data must load");
     if filter.starts_with("voyage") {
         voyage_report(&data, &filter, runs);
-    } else if bosses {
+        return;
+    }
+    if bosses {
         boss_report(&data, runs);
     }
     if gauntlet {
