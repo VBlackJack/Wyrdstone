@@ -633,19 +633,7 @@ impl GameContext {
             .city
             .discover_next_relic_for_building(building_id, &self.data.collections);
         self.roll_daily_bounties(today_day_index());
-        self.city
-            .daily_bounties
-            .record_progress(DailyBountyKind::WinBoards, 1);
-        self.city
-            .record_endless_decree_progress(&self.data.quests, EndlessDecreeKind::WinRaids, 1);
-        if beats_boss {
-            self.city.record_endless_decree_progress(
-                &self.data.quests,
-                EndlessDecreeKind::DefeatBosses,
-                1,
-            );
-        }
-        self.city.skald_pass.add_xp(skald_xp);
+        credit_board_progress(&mut self.city, &self.data, beats_boss, skald_xp);
         self.last_skald_xp_gained = skald_xp;
     }
 
@@ -941,13 +929,15 @@ impl GameContext {
     }
 
     fn build_save_snapshot(&self) -> SaveData {
-        // A Gauntlet run is not saved. The file holds the city as a retreat would leave it, so
-        // closing the game keeps the pay of the cleared stages. The live run goes on, and the
-        // next save replaces this one, so nothing is paid twice.
+        // Neither a Gauntlet run nor a board is saved. The file holds what a retreat would pay,
+        // so closing the game keeps it. The win streak stays: closing is not a retreat. The live
+        // run goes on and the next save replaces this one, so nothing is paid twice.
         let mut city = self.city.clone();
         if let Some(run) = &self.active_gauntlet {
-            city.reset_win_streak();
             forfeit_payout(&mut city, run);
+        }
+        if let Some(session) = &self.active_session {
+            settle_medalled_weekly(&mut city, &self.data, session);
         }
         SaveData {
             schema_version: wyrdstone_core::save::SAVE_SCHEMA_VERSION,
@@ -1644,6 +1634,45 @@ fn forfeit_payout(city: &mut CityState, run: &GauntletRun) -> u32 {
     city.record_gauntlet_result(run.stages_cleared(), false, &run.total_rewards)
 }
 
+/// The bounty, Decree and Skald progress of a won board.
+fn credit_board_progress(
+    city: &mut CityState,
+    data: &GameDataBundle,
+    beats_boss: bool,
+    skald_xp: u32,
+) {
+    city.daily_bounties
+        .record_progress(DailyBountyKind::WinBoards, 1);
+    city.record_endless_decree_progress(&data.quests, EndlessDecreeKind::WinRaids, 1);
+    if beats_boss {
+        city.record_endless_decree_progress(&data.quests, EndlessDecreeKind::DefeatBosses, 1);
+    }
+    city.skald_pass.add_xp(skald_xp);
+}
+
+/// Records on `city` what retreating from a medalled Weekly board would bank, without breaking or
+/// extending the win streak. Any other board leaves `city` as it is.
+fn settle_medalled_weekly(city: &mut CityState, data: &GameDataBundle, session: &LevelSession) {
+    if !session.can_bank_weekly_run() {
+        return;
+    }
+    let mut board = session.clone();
+    board.bank_weekly_run();
+    let today = today_day_index();
+    let week = wyrdstone_core::weekly_week_from_level_id(&board.level.id)
+        .unwrap_or_else(|| wyrdstone_core::weekly_challenge_week_index(today));
+    let streaks = (city.stats.win_streak, city.stats.best_win_streak);
+    city.record_weekly_challenge_run(week, board.score, &board.earned_rewards(&data.balance));
+    city.discover_next_relic_for_building(
+        wyrdstone_core::WEEKLY_CHALLENGE_BUILDING_ID,
+        &data.collections,
+    );
+    city.settle_claim_days(today);
+    city.ensure_daily_bounties(today);
+    credit_board_progress(city, data, false, wyrdstone_core::SKALD_XP_DAILY_WIN);
+    (city.stats.win_streak, city.stats.best_win_streak) = streaks;
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn load_backup_snapshot(save_path: Option<&std::path::Path>) -> Result<SaveData, &'static str> {
     let Some(backup_path) = resolve_backup_path(save_path) else {
@@ -2195,6 +2224,7 @@ mod defect_tests {
             glory + 3 * wyrdstone_core::GAUNTLET_STAGE_PARTIAL_GLORY
         );
         assert_eq!(reloaded.city.stats.best_gauntlet_stage, 3);
+        assert_eq!(reloaded.city.stats.win_streak, 4);
     }
 
     #[test]
@@ -2244,13 +2274,16 @@ mod defect_tests {
     }
 
     #[test]
-    fn closing_before_the_first_stage_is_won_saves_what_a_retreat_would() {
+    fn closing_before_the_first_stage_is_won_pays_nothing() {
         let dir = TempSaveDir::new("gauntlet_empty");
         let mut ctx = gauntlet_saved_after(&dir, 0);
         let (resources, glory) = (ctx.city.resources, ctx.city.glory);
         let saved = read_save(&dir);
         assert_eq!((saved.city.resources, saved.city.glory), (resources, glory));
+        assert_eq!(saved.city.stats.win_streak, 4, "closing is not a retreat");
         assert_eq!(ctx.abandon_active_session(), None);
+        assert_eq!(ctx.city.stats.win_streak, 0, "retreating still breaks it");
+        ctx.city.stats.win_streak = saved.city.stats.win_streak;
         assert_same_pay(&saved.city, &ctx.city);
     }
 
@@ -2258,6 +2291,99 @@ mod defect_tests {
         ctx.start_weekly_challenge().expect("weekly starts");
         ctx.active_session.as_mut().expect("session").score =
             wyrdstone_core::WEEKLY_MEDAL_THRESHOLDS[0];
+    }
+
+    /// A Weekly board holding Bronze, saved to `dir` when the medal was reached.
+    fn weekly_saved_at_bronze(dir: &TempSaveDir) -> GameContext {
+        let mut ctx = GameContext::for_tests();
+        ctx.save_path = Some(dir.path.join("save.json"));
+        ctx.city.stats.win_streak = 4;
+        ctx.city.stats.best_win_streak = 4;
+        weekly_at_bronze(&mut ctx);
+        assert_eq!(ctx.secure_weekly_medal(), Some(1));
+        ctx
+    }
+
+    /// Everything a banked board changes, the win streak aside.
+    fn assert_same_banking(saved: &CityState, live: &CityState) {
+        let mut stats = live.stats;
+        stats.win_streak = saved.stats.win_streak;
+        stats.best_win_streak = saved.stats.best_win_streak;
+        assert_eq!(saved.stats, stats);
+        assert_eq!(saved.resources, live.resources);
+        assert_eq!(saved.glory, live.glory);
+        for (a, b) in [
+            (
+                format!("{:?}", saved.weekly_challenge),
+                format!("{:?}", live.weekly_challenge),
+            ),
+            (
+                format!("{:?}", saved.daily_bounties),
+                format!("{:?}", live.daily_bounties),
+            ),
+            (
+                format!("{:?}", saved.skald_pass),
+                format!("{:?}", live.skald_pass),
+            ),
+            (
+                format!("{:?}", saved.endless_decree),
+                format!("{:?}", live.endless_decree),
+            ),
+        ] {
+            assert_eq!(a, b);
+        }
+        assert_eq!(saved.found_relics, live.found_relics);
+    }
+
+    #[test]
+    fn closing_a_medalled_weekly_run_keeps_what_a_retreat_would_bank() {
+        let dir = TempSaveDir::new("weekly_close");
+        let mut ctx = weekly_saved_at_bronze(&dir);
+        let (resources, victories) = (ctx.city.resources, ctx.city.stats.total_victories);
+        let saved = read_save(&dir).city;
+
+        assert!(saved.resources.gold > resources.gold, "board rewards");
+        assert_eq!(saved.stats.total_victories, victories + 1);
+        assert_eq!(
+            (saved.stats.win_streak, saved.stats.best_win_streak),
+            (4, 4)
+        );
+        // The live run is untouched and goes on.
+        assert_eq!(ctx.city.stats.total_victories, victories);
+        assert!(ctx
+            .active_session
+            .as_ref()
+            .is_some_and(|s| s.can_bank_weekly_run()));
+
+        ctx.bank_active_weekly_run();
+        assert_same_banking(&saved, &ctx.city);
+    }
+
+    #[test]
+    fn a_weekly_run_saved_then_finished_is_paid_once() {
+        let dir = TempSaveDir::new("weekly_finish");
+        let mut ctx = weekly_saved_at_bronze(&dir);
+        ctx.active_session.as_mut().expect("session").score =
+            wyrdstone_core::WEEKLY_MEDAL_THRESHOLDS[1];
+        assert_eq!(ctx.secure_weekly_medal(), Some(2));
+        ctx.persist();
+
+        ctx.bank_active_weekly_run();
+        let saved = read_save(&dir).city;
+        assert_same_banking(&saved, &ctx.city);
+        assert_eq!(saved.stats.win_streak, ctx.city.stats.win_streak);
+    }
+
+    #[test]
+    fn closing_a_weekly_run_without_a_medal_pays_nothing() {
+        let dir = TempSaveDir::new("weekly_no_medal");
+        let mut ctx = GameContext::for_tests();
+        ctx.save_path = Some(dir.path.join("save.json"));
+        ctx.start_weekly_challenge().expect("weekly starts");
+        ctx.active_session.as_mut().expect("session").score =
+            wyrdstone_core::WEEKLY_MEDAL_THRESHOLDS[0] - 1;
+        ctx.persist();
+        assert_same_banking(&read_save(&dir).city, &ctx.city);
     }
 
     fn medal_rewards(medals: std::ops::RangeInclusive<u8>) -> (ResourceBundle, u32) {
@@ -2287,10 +2413,15 @@ mod defect_tests {
         let (medals, medal_glory) = medal_rewards(1..=2);
         let mut expected = resources;
         expected.add(&medals);
+        // The file also holds what a retreat would bank for the board itself.
+        let mut banked = ctx.active_session.clone().expect("session");
+        assert!(banked.bank_weekly_run());
+        expected.add(&banked.earned_rewards(&ctx.data.balance));
         assert_eq!(saved.city.weekly_challenge.claimed_medal, 2);
         assert_eq!(saved.city.resources, expected);
         assert_eq!(saved.city.glory, glory + medal_glory);
-        assert_eq!(saved.city.stats.total_victories, 0, "the run is not over");
+        assert_eq!(saved.city.stats.total_victories, 1);
+        assert_eq!(ctx.city.stats.total_victories, 0, "the run is not over");
     }
 
     #[test]
