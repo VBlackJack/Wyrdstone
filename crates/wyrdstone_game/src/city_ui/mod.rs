@@ -46,7 +46,8 @@ use bevy::window::{MonitorSelection, PrimaryWindow, WindowMode, WindowResized};
 #[cfg(any(target_os = "android", target_arch = "wasm32"))]
 use bevy::window::{PrimaryWindow, WindowResized};
 use wyrdstone_core::{
-    ActiveTool, EndlessDecreeKind, I18nCatalog, PatronGod, PlayMode, QuestCondition, RealmTheme,
+    ActiveTool, BalanceConfig, EndlessDecreeKind, GameDataBundle, I18nCatalog, PatronGod, PlayMode,
+    QuestCondition, RealmTheme,
 };
 
 const CELEBRATION_DURATION_SECS: f32 = 3.2;
@@ -62,15 +63,54 @@ const MIN_CITY_TOP_BAR_HEIGHT_PX: f32 = 24.0;
 /// normalized building positions across every landscape resolution.
 const FJORD_MAP_ASPECT: f32 = 1280.0 / 720.0;
 const PORTRAIT_MAP_HUD_RESERVE_PX: f32 = 156.0;
+/// Window height that is not available to the lowest map pins in portrait, with Android
+/// insets: top bar 90 + 34 above the map, then plate 19, goal card 100, gap 10, bottom
+/// bar 60 and gesture bar 20.
+const PORTRAIT_CARD_CLEARANCE_PX: f32 = 333.0;
+/// Base of the lowest pins (shrine, meadery) as a share of the map height.
+const PORTRAIT_LOWEST_BASE: f32 = 0.88;
 const PORTRAIT_MAP_MIN_HEIGHT_PX: f32 = 420.0;
 const PORTRAIT_MAP_MAX_HEIGHT_PX: f32 = 560.0;
+/// Height of the two-row portrait top bar, used until the first layout measures it.
+const PORTRAIT_TOP_BAR_ESTIMATE_PX: f32 = 90.0;
 const MAP_PAN_DEADZONE_PX: f32 = 6.0;
 /// Width of the phone landscape action column, sized for the letterbox beside the map.
 const PHONE_DOCK_WIDTH_PX: f32 = 70.0;
+const PHONE_DOCK_EDGE_PX: f32 = 4.0;
+const PHONE_DOCK_PAD_PX: f32 = 2.0;
+const DOCK_ROW_GAP_PX: f32 = 4.0;
+const DOCK_BORDER_PX: f32 = 1.0;
 /// Height the desktop action dock keeps free below the drawer.
 const DESKTOP_DOCK_RESERVE_PX: f32 = 60.0;
-/// Widest quest card that stays clear of the shrine on a phone held sideways.
-const PHONE_QUEST_CARD_MAX_WIDTH_PX: f32 = 150.0;
+/// In landscape the quest card sits in the empty bay between the shrine and the meadery,
+/// whose painted edges are these percentages of the map width.
+const QUEST_CARD_LEFT_PCT: f32 = 31.0;
+const QUEST_CARD_RIGHT_PCT: f32 = 73.5;
+const QUEST_CARD_MAX_WIDTH_PX: f32 = 400.0;
+const QUEST_CARD_MIN_WIDTH_PX: f32 = 180.0;
+/// Right edge of Odin's Shrine at its largest, as a share of the map width.
+const QUEST_CARD_MIN_LEFT_PCT: f32 = 28.5;
+/// Narrowest the desktop card stays readable at; the action dock wraps its labels to keep it.
+const QUEST_CARD_READABLE_WIDTH_PX: f32 = 300.0;
+const QUEST_CARD_BOTTOM_PX: f32 = 14.0;
+const PHONE_QUEST_CARD_BOTTOM_PX: f32 = 6.0;
+/// Desktop action dock: margins, chrome and the widest a glyph of its labels gets, in em.
+const DESKTOP_DOCK_EDGE_PX: f32 = 14.0;
+const DESKTOP_DOCK_BOTTOM_PX: f32 = 6.0;
+const DESKTOP_DOCK_PAD_PX: f32 = 2.0;
+const DESKTOP_DOCK_GAP_PX: f32 = 6.0;
+/// A wrapped label makes a button two lines tall.
+const DESKTOP_DOCK_HEIGHT_PX: f32 = 56.0;
+const DESKTOP_DOCK_GLYPH_EM: f32 = 0.52;
+const HUB_BUTTON_CHROME_PX: f32 = 24.0;
+/// Narrowest five buttons with two-line labels can get.
+const DESKTOP_DOCK_MIN_WIDTH_PX: f32 = 424.0;
+/// Room the sixth button, the Voyage, needs with its label wrapped.
+const DESKTOP_DOCK_VOYAGE_MIN_PX: f32 = 96.0;
+/// Free space kept between the goal card and the action dock.
+const CARD_DOCK_GAP_PX: f32 = 8.0;
+/// Widest the village banner gets, as a share of the window width.
+const CITY_BANNER_MAX_WIDTH_VW: f32 = 86.0;
 const THOUSAND: u32 = 1_000;
 const COMPACT_FROM: u32 = 10_000;
 const MILLION: u32 = 1_000_000;
@@ -103,7 +143,10 @@ pub struct FjordMapBackdrop;
 /// In portrait mode the 16:9 map expands horizontally past `win_w` and pans via touch drag.
 pub(crate) fn compute_fjord_canvas_size(win_w: f32, win_h: f32, is_portrait: bool) -> (f32, f32) {
     if is_portrait {
+        // The lowest name plates have to end above the goal card.
+        let above_card = (win_h - PORTRAIT_CARD_CLEARANCE_PX) / PORTRAIT_LOWEST_BASE;
         let target_h = (win_h - PORTRAIT_MAP_HUD_RESERVE_PX)
+            .min(above_card)
             .clamp(PORTRAIT_MAP_MIN_HEIGHT_PX, PORTRAIT_MAP_MAX_HEIGHT_PX)
             .min(win_h.max(1.0));
         let w = (target_h * FJORD_MAP_ASPECT).max(win_w.max(1.0));
@@ -115,8 +158,218 @@ pub(crate) fn compute_fjord_canvas_size(win_w: f32, win_h: f32, is_portrait: boo
     (w, h)
 }
 
-fn compute_portrait_map_top_px(win_h: f32, canvas_h: f32) -> f32 {
-    ((win_h - canvas_h) * 0.5).max(0.0)
+/// How far a phone held sideways moves its map left, so that a side inset wider than the
+/// letterbox does not push the action column onto the plates of the right-hand pins.
+fn phone_map_shift_px(win_w: f32, map_w: f32, safe_right: f32) -> f32 {
+    (safe_right - (win_w - map_w) * 0.5).max(0.0)
+}
+
+/// The longest label the Voyage button of the dock can show.
+fn longest_voyage_label(data: &GameDataBundle) -> String {
+    data.voyage
+        .iter()
+        .map(|realm| {
+            let total = realm.stages.len().to_string();
+            data.i18n.t_fmt(
+                "voyage.ui.dock",
+                &[
+                    ("realm", data.i18n.t(&realm.name_key).to_string()),
+                    ("n", total.clone()),
+                    ("total", total),
+                ],
+            )
+        })
+        .chain([data.i18n.t("voyage.ui.dock_locked").to_string()])
+        .max_by_key(|label| label.chars().count())
+        .unwrap_or_default()
+}
+
+/// Width of the desktop dock with all its buttons on one line, two-digit badges included.
+/// It errs on the wide side: the dock is capped to what is returned here.
+fn desktop_dock_natural_px(data: &GameDataBundle, with_voyage: bool) -> f32 {
+    let (i18n, balance) = (&data.i18n, &data.balance);
+    let mut labels = vec![
+        i18n.t_fmt("city.harvest.collect_all", &[("count", "99".to_string())]),
+        i18n.t_fmt(
+            "city.button.drink_mead",
+            &[
+                ("energy", balance.mead_refill_energy.to_string()),
+                ("cost", balance.mead_refill_cost.to_string()),
+            ],
+        ),
+        badged_label(i18n, "city.drawer.modes.button", 9),
+        badged_label(i18n, "city.drawer.clan.button", 99),
+        badged_label(i18n, "city.button.menu", 9),
+    ];
+    if with_voyage {
+        labels.push(longest_voyage_label(data));
+    }
+    let buttons: f32 = labels
+        .iter()
+        .map(|label| {
+            let text = label.chars().count() as f32 * FONT_SMALL * DESKTOP_DOCK_GLYPH_EM;
+            (text + HUB_BUTTON_CHROME_PX).max(MIN_TOUCH_TARGET_PX)
+        })
+        .sum();
+    buttons + (labels.len() - 1) as f32 * DESKTOP_DOCK_GAP_PX + 2.0 * DESKTOP_DOCK_PAD_PX + 2.0
+}
+
+/// Leftmost the landscape quest card may start: past Odin's Shrine.
+fn quest_card_min_left(win_w: f32, win_h: f32) -> f32 {
+    let (canvas_w, _) = compute_fjord_canvas_size(win_w, win_h, false);
+    (win_w - canvas_w) * 0.5 + canvas_w * QUEST_CARD_MIN_LEFT_PCT / 100.0
+}
+
+/// Whether the card fits between Odin's Shrine and the dock; if not it goes to the left edge.
+fn quest_card_fits_bay(win_w: f32, win_h: f32) -> bool {
+    let beside = win_w
+        - DESKTOP_DOCK_EDGE_PX
+        - CARD_DOCK_GAP_PX
+        - quest_card_min_left(win_w, win_h)
+        - DESKTOP_DOCK_MIN_WIDTH_PX;
+    beside >= QUEST_CARD_READABLE_WIDTH_PX
+}
+
+/// Width the window leaves the desktop dock beside a readable goal card.
+fn desktop_dock_room_px(win_w: f32, win_h: f32) -> f32 {
+    let card_left = if quest_card_fits_bay(win_w, win_h) {
+        quest_card_min_left(win_w, win_h)
+    } else {
+        DESKTOP_DOCK_EDGE_PX
+    };
+    win_w - DESKTOP_DOCK_EDGE_PX - CARD_DOCK_GAP_PX - card_left - QUEST_CARD_READABLE_WIDTH_PX
+}
+
+/// Whether the desktop dock carries the Voyage. Where it cannot, the map pin and the Modes
+/// drawer still lead there.
+fn desktop_dock_has_voyage(win_w: f32, win_h: f32) -> bool {
+    desktop_dock_room_px(win_w, win_h) >= DESKTOP_DOCK_MIN_WIDTH_PX + DESKTOP_DOCK_VOYAGE_MIN_PX
+}
+
+/// Widest the desktop dock may be: narrower windows wrap its labels to make room for the card.
+fn desktop_dock_max_px(win_w: f32, win_h: f32, data: &GameDataBundle) -> f32 {
+    let with_voyage = desktop_dock_has_voyage(win_w, win_h);
+    let min = DESKTOP_DOCK_MIN_WIDTH_PX
+        + if with_voyage {
+            DESKTOP_DOCK_VOYAGE_MIN_PX
+        } else {
+            0.0
+        };
+    desktop_dock_natural_px(data, with_voyage)
+        .min(desktop_dock_room_px(win_w, win_h))
+        .max(min)
+}
+
+/// Where the landscape quest card goes, before the safe area.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CardSpot {
+    pub left: f32,
+    pub width: f32,
+    pub bottom: f32,
+}
+
+/// `dock_w` is the desktop dock's widest; a phone has its dock in a column and ignores it.
+fn landscape_quest_card_spot(win_w: f32, win_h: f32, is_phone: bool, dock_w: f32) -> CardSpot {
+    let (canvas_w, _) = compute_fjord_canvas_size(win_w, win_h, false);
+    let preferred = (win_w - canvas_w) * 0.5 + canvas_w * QUEST_CARD_LEFT_PCT / 100.0;
+    let bay = (canvas_w * (QUEST_CARD_RIGHT_PCT - QUEST_CARD_LEFT_PCT) / 100.0)
+        .min(QUEST_CARD_MAX_WIDTH_PX);
+    if is_phone {
+        return CardSpot {
+            left: preferred,
+            width: bay.max(QUEST_CARD_MIN_WIDTH_PX),
+            bottom: PHONE_QUEST_CARD_BOTTOM_PX,
+        };
+    }
+    let right = win_w - DESKTOP_DOCK_EDGE_PX - dock_w - CARD_DOCK_GAP_PX;
+    if !quest_card_fits_bay(win_w, win_h) {
+        return CardSpot {
+            left: DESKTOP_DOCK_EDGE_PX,
+            width: (right - DESKTOP_DOCK_EDGE_PX).min(QUEST_CARD_MAX_WIDTH_PX),
+            bottom: DESKTOP_DOCK_BOTTOM_PX,
+        };
+    }
+    let min_left = quest_card_min_left(win_w, win_h);
+    let width = (right - min_left).min(QUEST_CARD_MAX_WIDTH_PX);
+    CardSpot {
+        left: preferred.min(right - width).max(min_left),
+        width,
+        bottom: QUEST_CARD_BOTTOM_PX,
+    }
+}
+
+/// Marks the desktop action dock so a window resize can cap it again.
+#[derive(Component)]
+pub struct DesktopActionDock;
+
+/// Marks the slot of the Voyage button, which a narrow desktop window hides.
+#[derive(Component)]
+pub struct DockVoyageButton;
+
+type VoyageSlotQuery<'w, 's> = Query<
+    'w,
+    's,
+    &'static mut Node,
+    (
+        With<DockVoyageButton>,
+        Without<goal_card::GoalCard>,
+        Without<goal_card::GoalCardFace>,
+        Without<DesktopActionDock>,
+    ),
+>;
+
+type CardFaceQuery<'w, 's> = Query<
+    'w,
+    's,
+    &'static mut Node,
+    (
+        With<goal_card::GoalCardFace>,
+        Without<goal_card::GoalCard>,
+        Without<DesktopActionDock>,
+        Without<DockVoyageButton>,
+    ),
+>;
+
+/// Keeps the goal card and the dock apart while the window is resized.
+pub fn sync_card_and_dock(
+    ctx: Res<GameContext>,
+    layout_mode: Res<CityLayoutMode>,
+    mut last_size: Local<Vec2>,
+    mut cards: Query<&mut Node, (With<goal_card::GoalCard>, Without<DesktopActionDock>)>,
+    mut docks: Query<&mut Node, (With<DesktopActionDock>, Without<goal_card::GoalCard>)>,
+    mut faces: CardFaceQuery,
+    mut voyage_slots: VoyageSlotQuery,
+) {
+    let size = layout_mode.window_size;
+    if *last_size == size || layout_mode.hud_mode.is_mobile() {
+        return;
+    }
+    *last_size = size;
+    let dock_w = desktop_dock_max_px(size.x, size.y, &ctx.data);
+    for mut slot in &mut voyage_slots {
+        slot.display = if desktop_dock_has_voyage(size.x, size.y) {
+            Display::Flex
+        } else {
+            Display::None
+        };
+    }
+    for mut dock in &mut docks {
+        dock.max_width = Val::Px(dock_w);
+    }
+    let spot = landscape_quest_card_spot(size.x, size.y, false, dock_w);
+    for mut card in &mut cards {
+        card.left = Val::Px(spot.left);
+        card.width = Val::Px(spot.width);
+        card.bottom = Val::Px(spot.bottom);
+    }
+    for mut face in &mut faces {
+        face.display = goal_card::face_display(spot.width);
+    }
+}
+
+/// The portrait map starts right under the top bar.
+fn compute_portrait_map_top_px(safe_top: f32, bar_h: f32) -> f32 {
+    CITY_TOP_EDGE_PORTRAIT_PX + safe_top + bar_h
 }
 
 fn compute_portrait_pan_for_x_pct(canvas_w: f32, win_w: f32, focus_x_pct: f32) -> f32 {
@@ -161,9 +414,17 @@ pub struct FjordSnowflake {
     pub phase: f32,
 }
 
+/// How far a spark and a smoke puff rise, in percent of their building's height.
+pub(super) const EMBER_RISE_PCT: f32 = 26.0;
+pub(super) const SMOKE_RISE_PCT: f32 = 42.0;
+const EMBER_SPEED_PCT: f32 = 14.0;
+const EMBER_SWAY_PCT: f32 = 2.5;
+
 /// Rising warm ember spark glowing on rebuilt (`tier > 0`) Fjord buildings.
 #[derive(Component)]
 pub struct FjordEmber {
+    /// Height of the fire the spark rises from.
+    pub source_y_pct: f32,
     pub base_x_pct: f32,
     pub base_y_pct: f32,
     pub y_pct: f32,
@@ -181,6 +442,8 @@ pub struct FjordWaterShimmer {
 /// Soft chimney smoke puff drifting above rebuilt Forge, Meadery, and Great Hall roofs.
 #[derive(Component)]
 pub struct FjordSmokePuff {
+    /// Height of the chimney mouth.
+    pub source_y_pct: f32,
     pub base_y_pct: f32,
     pub y_pct: f32,
     pub phase: f32,
@@ -272,6 +535,8 @@ pub struct CityLayoutMode {
     pub last_map_size: Vec2,
     pub last_canvas_window_size: Vec2,
     pub last_top_bar_height: f32,
+    /// Last measured portrait top bar height; unlike the field above it survives rebuilds.
+    pub portrait_bar_height: f32,
     pub window_size: Vec2,
     pub pan_touch_id: Option<u64>,
     pub pan_last_x: f32,
@@ -435,6 +700,7 @@ pub fn setup_city_ui(
         last_map_size: Vec2::ZERO,
         last_canvas_window_size: Vec2::new(win_w, win_h),
         last_top_bar_height: 0.0,
+        portrait_bar_height: PORTRAIT_TOP_BAR_ESTIMATE_PX,
         window_size: Vec2::new(win_w, win_h),
         pan_touch_id: None,
         pan_last_x: 0.0,
@@ -454,6 +720,7 @@ pub fn setup_city_ui(
         win_w,
         win_h,
         *safe_area,
+        PORTRAIT_TOP_BAR_ESTIMATE_PX,
         CityDrawer::None,
         inspector_open,
         inspector_tab,
@@ -626,6 +893,7 @@ fn spawn_city_tree(
     win_w: f32,
     win_h: f32,
     safe: SafeAreaInsets,
+    portrait_bar_px: f32,
     active_drawer: CityDrawer,
     inspector_open: bool,
     inspector_tab: InspectorTab,
@@ -725,7 +993,7 @@ fn spawn_city_tree(
                 .portrait_map_pan_x
                 .unwrap_or_else(|| compute_portrait_pan_for_x_pct(canvas_w, win_w, selected_x_pct))
                 .clamp(0.0, max_pan_x);
-            let portrait_map_top = compute_portrait_map_top_px(win_h, canvas_h);
+            let portrait_map_top = compute_portrait_map_top_px(safe.top, portrait_bar_px);
 
             // 1. Exact 16:9 Interactive Fjord Map Canvas (pins stay terrain-locked across every resolution).
             viewport
@@ -759,6 +1027,11 @@ fn spawn_city_tree(
                         }
                     } else {
                         Node {
+                            left: Val::Px(if hud_mode.is_phone_landscape() {
+                                -phone_map_shift_px(win_w, canvas_w, safe.right)
+                            } else {
+                                0.0
+                            }),
                             width: Val::Px(canvas_w),
                             height: Val::Px(canvas_h),
                             flex_shrink: 0.0,
@@ -1121,6 +1394,7 @@ fn spawn_city_tree(
                                     Node {
                                         align_self: AlignSelf::Center,
                                         justify_content: JustifyContent::Center,
+                                        max_width: Val::Vw(CITY_BANNER_MAX_WIDTH_VW),
                                         padding: UiRect::axes(Val::Px(14.0), Val::Px(6.0)),
                                         border: UiRect::all(Val::Px(1.5)),
                                         ..default()
@@ -1137,6 +1411,12 @@ fn spawn_city_tree(
                                             ..default()
                                         },
                                         TextColor(COLOR_TEXT_PRIMARY),
+                                        TextLayout::new_with_justify(JustifyText::Center),
+                                        Node {
+                                            flex_shrink: 1.0,
+                                            min_width: Val::Px(0.0),
+                                            ..default()
+                                        },
                                     ));
                                 });
                         }
@@ -1202,7 +1482,14 @@ fn spawn_city_tree(
 
             // 3. Next goal card
             if !(is_mobile && right_panel_open) {
-                goal_card::spawn_goal_card(viewport, ctx, fjord_art, hud_mode, safe);
+                goal_card::spawn_goal_card(
+                    viewport,
+                    ctx,
+                    fjord_art,
+                    hud_mode,
+                    safe,
+                    (win_w, win_h),
+                );
             }
 
             // 4. Unified Slide-Out Drawer (Modes / Clan / Burger Menu / Building Inspector)
@@ -1332,7 +1619,15 @@ fn spawn_city_tree(
 
             // 4a. Landscape action dock (portrait has its bottom navigation instead).
             if !is_portrait {
-                spawn_action_dock(viewport, ctx, hud_mode, safe, active_drawer, ready_harvests);
+                spawn_action_dock(
+                    viewport,
+                    ctx,
+                    hud_mode,
+                    safe,
+                    active_drawer,
+                    ready_harvests,
+                    (win_w, win_h),
+                );
             }
 
             // 4b. Portrait Thumb-Zone Bottom Navigation Bar OR Desktop Hover Tooltip Bar
@@ -1866,10 +2161,21 @@ fn spawn_action_dock(
     safe: SafeAreaInsets,
     active_drawer: CityDrawer,
     ready_harvests: usize,
+    window: (f32, f32),
 ) {
     let i18n = &ctx.data.i18n;
     let phone = hud_mode.is_phone_landscape();
-    let edge = if phone { 4.0 } else { 14.0 };
+    let (edge, edge_bottom) = if phone {
+        (PHONE_DOCK_EDGE_PX, PHONE_DOCK_EDGE_PX)
+    } else {
+        (DESKTOP_DOCK_EDGE_PX, DESKTOP_DOCK_BOTTOM_PX)
+    };
+    let max_width = if phone {
+        Val::Auto
+    } else {
+        Val::Px(desktop_dock_max_px(window.0, window.1, &ctx.data))
+    };
+    let voyage_display = phone || desktop_dock_has_voyage(window.0, window.1);
     let daily_ready = ctx.city.is_mode_unlocked(PlayMode::DailyTrial)
         && ctx.city.is_daily_available(today_day_index());
     let clan_badge = ctx.city.claimable_achievement_count(
@@ -1882,12 +2188,19 @@ fn spawn_action_dock(
 
     viewport
         .spawn((
+            DesktopActionDock,
             FocusPolicy::Block,
             Interaction::default(),
             Node {
                 position_type: PositionType::Absolute,
                 right: Val::Px(edge + safe.right),
-                bottom: Val::Px(edge + safe.bottom),
+                bottom: Val::Px(edge_bottom + safe.bottom),
+                max_width,
+                min_height: if phone {
+                    Val::Auto
+                } else {
+                    Val::Px(DESKTOP_DOCK_HEIGHT_PX)
+                },
                 width: if phone {
                     Val::Px(PHONE_DOCK_WIDTH_PX)
                 } else {
@@ -1903,10 +2216,14 @@ fn spawn_action_dock(
                 } else {
                     AlignItems::Center
                 },
-                column_gap: Val::Px(6.0),
-                row_gap: Val::Px(4.0),
-                padding: UiRect::all(Val::Px(if phone { 2.0 } else { 4.0 })),
-                border: UiRect::all(Val::Px(1.0)),
+                column_gap: Val::Px(DESKTOP_DOCK_GAP_PX),
+                row_gap: Val::Px(DOCK_ROW_GAP_PX),
+                padding: UiRect::all(Val::Px(if phone {
+                    PHONE_DOCK_PAD_PX
+                } else {
+                    DESKTOP_DOCK_PAD_PX
+                })),
+                border: UiRect::all(Val::Px(DOCK_BORDER_PX)),
                 ..default()
             },
             BackgroundColor(COLOR_HUD_GROUP_BG),
@@ -1915,30 +2232,34 @@ fn spawn_action_dock(
             ZIndex(39),
         ))
         .with_children(|dock| {
+            // A phone always has room for it; a narrow desktop window leaves the Voyage to
+            // its map pin and the Modes drawer.
             let (label, action, bg, fg) = voyage_entry(ctx);
-            spawn_hub_button(
-                dock,
-                hud_mode,
-                &label,
-                action,
-                bg,
-                fg,
-                true,
-                Some(i18n.t("voyage.ui.pin_tooltip")),
-            );
-            // The landscape phone card has no room for the quest the main goal displaced.
-            if phone && goal_card::sidelined_quest(ctx).is_some() {
+            dock.spawn((
+                DockVoyageButton,
+                Node {
+                    display: if voyage_display {
+                        Display::Flex
+                    } else {
+                        Display::None
+                    },
+                    flex_direction: FlexDirection::Column,
+                    ..default()
+                },
+            ))
+            .with_children(|slot| {
                 spawn_hub_button(
-                    dock,
+                    slot,
                     hud_mode,
-                    i18n.t("city.nav.quest"),
-                    CityAction::FocusActiveQuest,
-                    COLOR_PANEL_CARD,
-                    COLOR_TEXT_PRIMARY,
+                    &label,
+                    action,
+                    bg,
+                    fg,
                     true,
-                    None,
+                    Some(i18n.t("voyage.ui.pin_tooltip")),
                 );
-            }
+            });
+            // On a landscape phone the supplies stand in the left column instead.
             if !phone {
                 spawn_supply_buttons(dock, ctx, ready_harvests, hud_mode);
             }
@@ -3164,8 +3485,8 @@ pub fn handle_city_buttons(
                                 (
                                     -pan_x,
                                     compute_portrait_map_top_px(
-                                        layout_mode.window_size.y,
-                                        canvas_h,
+                                        safe_area.top,
+                                        layout_mode.portrait_bar_height,
                                     ),
                                 )
                             } else {
@@ -4346,6 +4667,7 @@ pub fn handle_city_buttons(
             layout_mode.window_size.x,
             layout_mode.window_size.y,
             *safe_area,
+            layout_mode.portrait_bar_height,
             layout_mode.active_drawer,
             layout_mode.inspector_open,
             layout_mode.inspector_tab,
@@ -4969,13 +5291,14 @@ pub fn animate_city_ambience(
         }
 
         for (mut ember, parent, mut tf, mut img) in &mut ember_q {
-            ember.y_pct -= 22.0 * dt;
-            if ember.y_pct < 6.0 {
-                ember.y_pct = 86.0;
+            ember.y_pct -= EMBER_SPEED_PCT * dt;
+            let top = ember.source_y_pct - EMBER_RISE_PCT;
+            if ember.y_pct < top {
+                ember.y_pct = ember.source_y_pct;
             }
-            let sway = (t * 2.4 + ember.phase).sin() * 4.0;
-            let alpha = ((ember.y_pct - 6.0) / 80.0).clamp(0.1, 0.9);
-            let target_x = (ember.base_x_pct + sway).clamp(4.0, 94.0);
+            let sway = (t * 2.4 + ember.phase).sin() * EMBER_SWAY_PCT;
+            let alpha = ((ember.y_pct - top) / EMBER_RISE_PCT).clamp(0.1, 0.9);
+            let target_x = ember.base_x_pct + sway;
             let psize = parent_nodes
                 .get(parent.get())
                 .map(|n| n.size())
@@ -4987,10 +5310,10 @@ pub fn animate_city_ambience(
 
         for (mut smoke, parent, mut tf, mut img) in &mut smoke_q {
             smoke.y_pct -= 12.0 * dt;
-            if smoke.y_pct < -24.0 {
-                smoke.y_pct = 18.0;
+            if smoke.y_pct < smoke.source_y_pct - SMOKE_RISE_PCT {
+                smoke.y_pct = smoke.source_y_pct;
             }
-            let life = ((18.0 - smoke.y_pct) / 42.0).clamp(0.0, 1.0);
+            let life = ((smoke.source_y_pct - smoke.y_pct) / SMOKE_RISE_PCT).clamp(0.0, 1.0);
             let sway = (t * 1.4 + smoke.phase).sin() * (4.0 + life * 8.0);
             let size = 12.0 + life * 16.0;
             let psize = parent_nodes
@@ -5123,6 +5446,11 @@ pub fn sync_map_building_layout(
             {
                 layout_mode.last_top_bar_height = bar_h;
                 if layout_mode.is_portrait {
+                    layout_mode.portrait_bar_height = bar_h;
+                    let map_top = compute_portrait_map_top_px(safe_area.top, bar_h);
+                    for (_, mut map_node) in &mut map_q {
+                        map_node.top = Val::Px(map_top);
+                    }
                     let top_edge =
                         CITY_TOP_EDGE_PORTRAIT_PX + safe_area.top + bar_h + CITY_DRAWER_TOP_GAP_PX;
                     let bottom_edge = PORTRAIT_BOTTOM_NAV_HEIGHT_PX + 10.0 + safe_area.bottom;
@@ -5164,6 +5492,9 @@ pub fn sync_map_building_layout(
             for (_, mut map_node) in &mut map_q {
                 map_node.width = Val::Px(canvas_w);
                 map_node.height = Val::Px(canvas_h);
+                if layout_mode.hud_mode.is_phone_landscape() {
+                    map_node.left = Val::Px(-phone_map_shift_px(win_w, canvas_w, safe_area.right));
+                }
                 if layout_mode.is_portrait {
                     let max_pan = (canvas_w - win_w).max(0.0);
                     let pan_x = scroll_mem
@@ -5172,7 +5503,10 @@ pub fn sync_map_building_layout(
                         .clamp(0.0, max_pan);
                     scroll_mem.portrait_map_pan_x = Some(pan_x);
                     map_node.left = Val::Px(-pan_x);
-                    map_node.top = Val::Px(compute_portrait_map_top_px(win_h, canvas_h));
+                    map_node.top = Val::Px(compute_portrait_map_top_px(
+                        safe_area.top,
+                        layout_mode.portrait_bar_height,
+                    ));
                 }
             }
         }

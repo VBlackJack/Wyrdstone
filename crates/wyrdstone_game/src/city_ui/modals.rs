@@ -44,6 +44,9 @@ use wyrdstone_core::{
     SKALD_PASS_XP_PER_TIER, WONDER_MAX_STAGE,
 };
 
+/// Longest side of the Yggdrasil picture in its window.
+const WONDER_MODAL_TREE_PX: f32 = 96.0;
+
 pub(super) fn format_reward_summary(i18n: &I18nCatalog, res: ResourceBundle, glory: u32) -> String {
     i18n.t_fmt(
         "city.panel.reward.prefix",
@@ -3778,11 +3781,12 @@ pub(super) fn spawn_wonder_modal(
                     ..default()
                 })
                 .with_children(|hdr| {
+                    let tree = fjord_art.wonder_tree(stage, WONDER_MAX_STAGE);
                     hdr.spawn((
-                        ImageNode::new(vfx.yggdrasil_wonder.clone()),
+                        ImageNode::new(tree.image.clone()),
                         Node {
-                            width: Val::Px(64.0),
-                            height: Val::Px(64.0),
+                            width: Val::Px(WONDER_MODAL_TREE_PX / tree.aspect.max(1.0)),
+                            height: Val::Px(WONDER_MODAL_TREE_PX * tree.aspect.min(1.0)),
                             flex_shrink: 0.0,
                             ..default()
                         },

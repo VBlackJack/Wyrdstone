@@ -22,7 +22,7 @@ mod hud;
 
 pub use fury_tip::update_fury_tip;
 
-pub use anim::{animate_particles, secure_weekly_medal, tick_board_animation};
+pub use anim::{animate_board_toast, animate_particles, secure_weekly_medal, tick_board_animation};
 
 use crate::audio::{
     cycle_bgm_volume, cycle_sfx_volume, play_sfx, toggle_mute, BgmTrack, SfxKind, SoundBank,
@@ -42,7 +42,8 @@ use bevy::window::{MonitorSelection, WindowMode};
 use std::collections::{HashMap, HashSet};
 use wyrdstone_core::{
     format_patron_desc, weekly_medal_name_key, weekly_medal_reward, ActiveTool, Booster, CellPos,
-    ClearPreview, DailyBountyKind, I18nCatalog, LevelOutcome, LevelSession, Turn, TurnStep,
+    ClearPreview, DailyBountyKind, I18nCatalog, LevelOutcome, LevelSession, ResourceBundle, Turn,
+    TurnStep,
 };
 
 pub(super) const PARTICLES_PER_CLEARED_TILE: usize = 9;
@@ -60,8 +61,25 @@ pub(super) const HINT_IDLE_SECS: f32 = 5.0;
 pub(super) const LOW_MOVES_THRESHOLD: u32 = 3;
 pub(super) const FLOATING_TEXT_LIFETIME_SECS: f32 = 0.85;
 pub(super) const FLOATING_TEXT_RISE_SPEED_PX: f32 = 58.0;
-/// Longer than a score popup: a medal line has to be read.
-pub(super) const BOARD_TOAST_LIFETIME_SECS: f32 = 2.4;
+/// Time a short board toast stays up, and the time the longest one gets.
+pub(super) const BOARD_TOAST_MIN_LIFETIME_SECS: f32 = 2.4;
+pub(super) const BOARD_TOAST_MAX_LIFETIME_SECS: f32 = 5.0;
+/// Message lengths, in characters, at which those two times apply.
+pub(super) const BOARD_TOAST_SHORT_CHARS: usize = 40;
+pub(super) const BOARD_TOAST_LONG_CHARS: usize = 120;
+/// Share of the lifetime after which a board toast starts fading.
+pub(super) const BOARD_TOAST_FADE_START: f32 = 0.75;
+pub(super) const BOARD_TOAST_RISE_PX: f32 = 40.0;
+pub(super) const BOARD_TOAST_PANEL_ALPHA: f32 = 0.85;
+pub(super) const BOARD_TOAST_BORDER_PX: f32 = 1.5;
+pub(super) const BOARD_TOAST_PADDING_X_PX: f32 = 14.0;
+pub(super) const BOARD_TOAST_PADDING_Y_PX: f32 = 8.0;
+/// On a landscape phone, a toast taller than this many lines is set in the body size.
+pub(super) const BOARD_TOAST_PHONE_MAX_LINES: f32 = 2.0;
+/// Line height of a text, as a multiple of its font size.
+pub(super) const BOARD_TOAST_LINE_HEIGHT: f32 = 1.2;
+/// Above the HUD root, so that the toast reads over the board.
+pub(super) const BOARD_TOAST_Z: i32 = 1;
 pub(super) const BOARD_TOAST_FONT_SIZE: f32 = 28.0;
 /// Widest a board toast may be, as a share of the window width. It also stays within the board,
 /// which the side panels of a landscape screen never cover.
@@ -156,7 +174,50 @@ fn tool_count_key(tool: ActiveTool) -> &'static str {
     }
 }
 
-/// What restarting a medalled Weekly run banked: the medal, its Glory and its tools.
+/// How long the village shows what a forfeited Gauntlet paid.
+const FORFEIT_NOTICE_SECS: f32 = 4.5;
+const FORFEIT_ITEMS_PER_LINE: usize = 2;
+
+/// One "+amount resource" text per non-zero resource of the bundle.
+fn resource_items(i18n: &I18nCatalog, res: ResourceBundle) -> Vec<String> {
+    [
+        (res.wood, "resources.label.wood"),
+        (res.stone, "resources.label.stone"),
+        (res.gold, "resources.label.gold"),
+        (res.mead, "resources.label.mead"),
+    ]
+    .into_iter()
+    .filter(|(amount, _)| *amount > 0)
+    .map(|(amount, label)| {
+        i18n.t_fmt(
+            "city.panel.reward.item",
+            &[
+                ("amount", amount.to_string()),
+                ("resource", i18n.t(label).to_string()),
+            ],
+        )
+    })
+    .collect()
+}
+
+/// The village notice for a Gauntlet left by retreating.
+fn forfeit_text(i18n: &I18nCatalog, rewards: ResourceBundle, glory: u32) -> String {
+    let mut items = Vec::new();
+    if glory > 0 {
+        items.push(i18n.t_fmt("city.panel.reward.glory", &[("glory", glory.to_string())]));
+    }
+    items.extend(resource_items(i18n, rewards));
+    // The village banner does not wrap by itself, so the list is broken into short lines.
+    let comma = i18n.t("ui.separator.comma");
+    let reward = items
+        .chunks(FORFEIT_ITEMS_PER_LINE)
+        .map(|line| line.join(comma))
+        .collect::<Vec<_>>()
+        .join("\n");
+    i18n.t_fmt("match3.gauntlet.forfeited", &[("reward", reward)])
+}
+
+/// What restarting a medalled Weekly run banked: the medal, its Glory, resources and tools.
 fn banked_toast_text(i18n: &I18nCatalog, receipt: &WeeklyReceipt) -> String {
     let medal = i18n.t(weekly_medal_name_key(receipt.medal)).to_string();
     let mut items = Vec::new();
@@ -164,6 +225,7 @@ fn banked_toast_text(i18n: &I18nCatalog, receipt: &WeeklyReceipt) -> String {
         let glory = receipt.glory.to_string();
         items.push(i18n.t_fmt("city.panel.reward.glory", &[("glory", glory)]));
     }
+    items.extend(resource_items(i18n, receipt.rewards));
     for tier in receipt.medal_before.saturating_add(1)..=receipt.medal {
         if let (_, Some(tool), _) = weekly_medal_reward(tier) {
             items.push(i18n.t_fmt(tool_count_key(tool), &[("count", "1".to_string())]));
@@ -233,6 +295,22 @@ pub struct FloatingScoreShadow {
     pub base_alpha: f32,
 }
 
+/// A message laid over the board. It is plain UI without `Interaction`, so taps go through.
+#[derive(Component)]
+pub struct BoardToast {
+    pub elapsed: f32,
+    pub lifetime: f32,
+    /// Offset of the board centre from the screen centre, positive upwards.
+    pub center_y: f32,
+}
+
+/// The dark panel behind the text of a `BoardToast`.
+#[derive(Component)]
+pub struct BoardToastPanel;
+
+#[derive(Component)]
+pub struct BoardToastText;
+
 /// Expanding lightning beam, shockwave ring, or runic mandala VFX for boosters and active tools.
 #[derive(Component)]
 pub struct BlastBeam {
@@ -243,7 +321,7 @@ pub struct BlastBeam {
     pub end_scale: f32,
 }
 
-/// Flickering warm light halo aligned to the wall torches in `match3_bg.png`.
+/// Flickering warm light halo aligned to the wall torches of the painted backdrop.
 #[derive(Component)]
 pub struct SanctuaryTorchGlow {
     pub norm_x: f32,
@@ -1960,7 +2038,10 @@ pub fn handle_match3_hud_buttons(
                 } else {
                     AppState::FjordCity
                 };
-                ctx.abandon_active_session();
+                if let Some((rewards, glory)) = ctx.abandon_active_session() {
+                    ctx.celebration_message = Some(forfeit_text(&ctx.data.i18n, rewards, glory));
+                    ctx.celebration_timer_secs = FORFEIT_NOTICE_SECS;
+                }
                 ctx.active_modal = ActiveModal::None;
                 scroll_mem.modal_offset_y = 0.0;
                 next_state.set(origin);
@@ -3077,6 +3158,32 @@ pub fn sync_match3_visuals(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn banked_and_forfeited_notices_list_the_resources_paid() {
+        let i18n = wyrdstone_core::GameDataBundle::load_bundled(wyrdstone_core::Language::En)
+            .expect("bundled data")
+            .i18n;
+        let rewards = ResourceBundle {
+            wood: 40,
+            gold: 70,
+            ..Default::default()
+        };
+        let receipt = WeeklyReceipt {
+            medal: 3,
+            is_new_best: false,
+            rewards,
+            glory: 0,
+            glory_paid_early: 0,
+            medal_before: 3,
+        };
+        for text in [
+            banked_toast_text(&i18n, &receipt),
+            forfeit_text(&i18n, rewards, 0),
+        ] {
+            assert!(text.contains("+40 Timber, +70 Gold"), "{text}");
+        }
+    }
 
     #[test]
     fn clear_hint_flags_board_dirty_only_when_a_hint_was_showing() {

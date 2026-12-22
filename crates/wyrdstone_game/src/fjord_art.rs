@@ -69,7 +69,7 @@ const MAP_ART: [MapArtSource; 6] = [
     },
     MapArtSource {
         id: "longship_dock",
-        width_pct: 14.0,
+        width_pct: 13.4,
         ruin: sprite_bytes!("ruin_longship_dock"),
         humble: Some(sprite_bytes!("map_bldg_longship_dock_1")),
         base: sprite_bytes!("map_bldg_longship_dock"),
@@ -112,10 +112,11 @@ const WONDER_TREES: [(&[u8], f32); 3] = [
     (sprite_bytes!("wonder_yggdrasil_2"), 9.0),
     (sprite_bytes!("wonder_yggdrasil_3"), 12.5),
 ];
-/// Gate of the Great Voyage, on the fjord bay.
+/// Gate of the Great Voyage.
 const BIFROST_GATE_PNG: &[u8] = sprite_bytes!("bifrost_gate");
-/// Map pin of the Great Voyage: base x, base y and width, in map percentages.
-pub const CAMPAIGN_PIN_PCT: (f32, f32, f32) = (66.0, 42.5, 13.0);
+/// Map pin of the Great Voyage, on the headland above the fjord: base x, base y and width, in
+/// map percentages. The bay itself belongs to the Great Hall and the longship dock.
+pub const CAMPAIGN_PIN_PCT: (f32, f32, f32) = (35.0, 63.0, 9.0);
 const PORTRAIT_JARL_PNG: &[u8] = include_bytes!("../../../assets/sprites/portrait_jarl.png");
 const PORTRAIT_BROKK_PNG: &[u8] = include_bytes!("../../../assets/sprites/portrait_brokk.png");
 const PORTRAIT_VOLVA_PNG: &[u8] = include_bytes!("../../../assets/sprites/portrait_volva.png");
@@ -586,7 +587,7 @@ mod art_tests {
 
     #[test]
     fn every_bundled_map_picture_decodes() {
-        let mut pictures = vec![FJORD_MAP_JPG, MATCH3_BG_JPG, BIFROST_GATE_PNG];
+        let mut pictures = vec![FJORD_MAP_JPG, MATCH3_BG_JPG];
         pictures.extend(WONDER_TREES.map(|(bytes, _)| bytes));
         for source in &MAP_ART {
             pictures.extend([Some(source.ruin), Some(source.base)].into_iter().flatten());

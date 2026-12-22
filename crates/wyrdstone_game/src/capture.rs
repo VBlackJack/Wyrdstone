@@ -55,6 +55,11 @@ const PORTRAIT: Viewport = Viewport("portrait", 390.0, 844.0);
 const PHONE: Viewport = Viewport("phone", 844.0, 390.0);
 const HD: Viewport = Viewport("hd", 1920.0, 1080.0);
 const TALL: Viewport = Viewport("tall", 412.0, 892.0);
+const SMALL_PHONE: Viewport = Viewport("smallphone", 640.0, 360.0);
+const HD720: Viewport = Viewport("hd720", 1280.0, 720.0);
+const WXGA: Viewport = Viewport("wxga", 1366.0, 768.0);
+const HDPLUS: Viewport = Viewport("hdplus", 1600.0, 900.0);
+const NARROW: Viewport = Viewport("narrow", 360.0, 780.0);
 
 /// Adjusts the freshly installed profile right before a shot.
 type Prepare = fn(&mut GameContext);
@@ -182,7 +187,19 @@ fn all_shots() -> Vec<Shot> {
         &[],
     );
     let village = [DESKTOP, HD, PORTRAIT, TALL, PHONE];
-    add("city_fresh", &village, Profile::Fresh, hub, none, &[]);
+    let first_screen = [
+        DESKTOP,
+        HD,
+        PORTRAIT,
+        TALL,
+        PHONE,
+        SMALL_PHONE,
+        HD720,
+        WXGA,
+        HDPLUS,
+        NARROW,
+    ];
+    add("city_fresh", &first_screen, Profile::Fresh, hub, none, &[]);
     add(
         "city_humble",
         &village,
@@ -209,7 +226,17 @@ fn all_shots() -> Vec<Shot> {
     );
     add(
         "city_late",
-        &[DESKTOP, HD, WIDE, PORTRAIT, TALL, PHONE],
+        &[
+            DESKTOP,
+            HD,
+            WIDE,
+            PORTRAIT,
+            TALL,
+            PHONE,
+            SMALL_PHONE,
+            HD720,
+            WXGA,
+        ],
         Profile::Late,
         hub,
         |c| grow_village(c, 3, 10),
