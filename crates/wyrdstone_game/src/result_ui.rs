@@ -506,6 +506,9 @@ fn spawn_result_ui(
                             24.0
                         })),
                         overflow: Overflow::clip(),
+                        // Bevy clips at the content box by default, which cut the last row of
+                        // buttons when layout rounding pushed it past that edge.
+                        overflow_clip_margin: OverflowClipMargin::padding_box(),
                         ..default()
                     },
                     card_shadow,

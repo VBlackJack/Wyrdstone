@@ -33,6 +33,8 @@ mod title_ui;
 mod ui_style;
 mod vfx_art;
 mod voyage_ui;
+#[cfg(test)]
+mod web_manifest_tests;
 
 use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::{ButtonState, InputSystem};
@@ -180,6 +182,13 @@ pub fn run_app() {
             ui_style::fit_cover_images,
             platform::handle_haptic_events,
         ),
+    )
+    // The close request is read before the frame that despawns the window.
+    .add_systems(
+        Update,
+        match3_scene::settle_on_exit
+            .after(match3_scene::tick_board_animation)
+            .before(bevy::window::close_when_requested),
     )
     // Title screen
     .add_systems(
@@ -429,6 +438,7 @@ mod system_param_tests {
         assert_system_valid(match3_scene::sync_match3_visuals);
         assert_system_valid(match3_scene::update_fury_tip);
         assert_system_valid(match3_scene::animate_particles);
+        assert_system_valid(match3_scene::settle_on_exit);
         assert_system_valid(match3_scene::animate_board_toast);
         assert_system_valid(match3_scene::cleanup_match3_scene);
 
