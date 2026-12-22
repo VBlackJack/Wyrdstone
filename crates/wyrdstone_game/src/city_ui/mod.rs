@@ -1148,8 +1148,11 @@ fn spawn_city_tree(
                         && ctx.celebration_message.is_none()
                         && !(ctx.tutorial_step < 3 && !q1_active)
                         && ctx.city.can_ascend_realm(&ctx.data.buildings);
-                    let supplies =
-                        is_portrait && (ready_harvests >= 2 || ctx.city.energy < max_energy);
+                    // The landscape phone dock has no height left for the supplies: they
+                    // stand in a column in the free left margin instead.
+                    let phone_column = hud_mode.is_phone_landscape();
+                    let supplies = (is_portrait || phone_column)
+                        && (ready_harvests >= 2 || ctx.city.energy < max_energy);
                     if supplies || ascend_ready {
                         top_col
                             .spawn((
@@ -1157,10 +1160,21 @@ fn spawn_city_tree(
                                 Interaction::default(),
                                 Node {
                                     align_self: AlignSelf::FlexStart,
-                                    flex_wrap: FlexWrap::Wrap,
+                                    flex_direction: if phone_column {
+                                        FlexDirection::Column
+                                    } else {
+                                        FlexDirection::Row
+                                    },
+                                    flex_wrap: if phone_column {
+                                        FlexWrap::NoWrap
+                                    } else {
+                                        FlexWrap::Wrap
+                                    },
                                     column_gap: Val::Px(6.0),
                                     row_gap: Val::Px(4.0),
-                                    max_width: if is_mobile && !is_portrait {
+                                    max_width: if phone_column {
+                                        Val::Px(PHONE_DOCK_WIDTH_PX)
+                                    } else if is_mobile && !is_portrait {
                                         Val::Percent(94.0)
                                     } else {
                                         Val::Percent(100.0)
@@ -1925,7 +1939,9 @@ fn spawn_action_dock(
                     None,
                 );
             }
-            spawn_supply_buttons(dock, ctx, ready_harvests, hud_mode);
+            if !phone {
+                spawn_supply_buttons(dock, ctx, ready_harvests, hud_mode);
+            }
             let mut drawer_button =
                 |drawer: CityDrawer, key: &str, badge: usize, ready_bg: Color, tip: &str| {
                     let open = active_drawer == drawer;
