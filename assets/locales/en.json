@@ -573,7 +573,7 @@
   "city.panel.raids.gauntlet_locked": "Unlock: 50 Glory or 1 Boss slain",
   "city.panel.stats.trials": "Yggdrasil Trials: {done}/{total} solved ({par} Gold Seals)",
   "city.panel.stats.gauntlet": "Ragnarok Gauntlet: Best Stage {best}/{total} ({clears} full clears)",
-  "match3.hud.trial_par": "Gold: {par}",
+  "match3.hud.trial_par": "Gold Seal: {par}",
   "match3.hud.gauntlet_stage": "Gauntlet {cur}/{total}",
   "match3.callout.gauntlet_next": "STAGE {stage}/{total}: {boss} (+{bonus} Moves!)",
   "result.trial.par_achieved": "Gold Seal earned!",
@@ -865,5 +865,11 @@
   "city.goal.wonder": "Grow Yggdrasil",
   "city.goal.quest_chip": "Quest {cur}/{target}",
   "result.ready.more": "+{count} more",
-  "result.ready.all": "{count} rewards ready"
+  "result.ready.all": "{count} new things in the village",
+  "match3.gauntlet.forfeited": "Gauntlet abandoned:\n{reward}",
+  "match3.pause.restart_blocked.daily": "A Daily Trial cannot be restarted.",
+  "match3.pause.restart_blocked.expedition": "An Expedition wave cannot be restarted.",
+  "match3.pause.restart_blocked.gauntlet": "A Gauntlet cannot be restarted.",
+  "match3.pause.restart_blocked.energy": "Not enough Endurance to restart.",
+  "result.button.new_gauntlet_cost": "New Gauntlet\n(-{cost} End.)"
 }

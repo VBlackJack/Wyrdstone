@@ -2725,10 +2725,17 @@ pub(super) fn spawn_match3_hud(
                                         == wyrdstone_core::GAUNTLET_BUILDING_ID;
                                     let has_energy =
                                         ctx.city.energy >= ctx.data.balance.energy_cost_per_level;
-                                    let can_restart = !is_daily
-                                        && !is_exp
-                                        && !is_gauntlet
-                                        && (session.is_trial || has_energy);
+                                    let blocked_key = if is_daily {
+                                        Some("match3.pause.restart_blocked.daily")
+                                    } else if is_exp {
+                                        Some("match3.pause.restart_blocked.expedition")
+                                    } else if is_gauntlet {
+                                        Some("match3.pause.restart_blocked.gauntlet")
+                                    } else if !session.is_trial && !has_energy {
+                                        Some("match3.pause.restart_blocked.energy")
+                                    } else {
+                                        None
+                                    };
                                     body.spawn(Node {
                                         flex_wrap: FlexWrap::Wrap,
                                         column_gap: Val::Px(8.0),
@@ -2767,7 +2774,33 @@ pub(super) fn spawn_match3_hud(
                                                         TextColor(COLOR_TEXT_ON_ACCENT),
                                                     ));
                                                 });
-                                            if can_restart {
+                                            if blocked_key.is_some() {
+                                                // Not a button: the reason is spelled out below.
+                                                act_row
+                                                    .spawn((
+                                                        Node {
+                                                            flex_grow: 1.0,
+                                                            min_height: Val::Px(
+                                                                MIN_TOUCH_TARGET_PX,
+                                                            ),
+                                                            justify_content: JustifyContent::Center,
+                                                            align_items: AlignItems::Center,
+                                                            ..default()
+                                                        },
+                                                        BackgroundColor(COLOR_BUTTON_DISABLED),
+                                                        BorderRadius::all(Val::Px(RADIUS_SM)),
+                                                    ))
+                                                    .with_children(|off| {
+                                                        off.spawn((
+                                                            Text::new(i18n.t("match3.hud.restart")),
+                                                            TextFont {
+                                                                font_size: FONT_SMALL,
+                                                                ..default()
+                                                            },
+                                                            TextColor(COLOR_TEXT_MUTED),
+                                                        ));
+                                                    });
+                                            } else {
                                                 let r_lbl = if confirm_restart {
                                                     i18n.t("match3.hud.restart_confirm").to_string()
                                                 } else if session.is_trial {
@@ -2823,6 +2856,17 @@ pub(super) fn spawn_match3_hud(
                                             }
                                         },
                                     );
+
+                                    if let Some(key) = blocked_key {
+                                        body.spawn((
+                                            Text::new(i18n.t(key)),
+                                            TextFont {
+                                                font_size: FONT_SMALL,
+                                                ..default()
+                                            },
+                                            TextColor(COLOR_TEXT_MUTED),
+                                        ));
+                                    }
 
                                     spawn_active_buffs_card(body, i18n, session);
 
