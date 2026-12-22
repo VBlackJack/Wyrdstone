@@ -16,9 +16,11 @@
 
 //! Plays every bundled level with four bots and two player profiles and prints win rates.
 //!
-//! Usage: `cargo run --release -p wyrdstone_core --example balance_report -- [runs] [filter]`
+//! Usage: `cargo run --release -p wyrdstone_core --example balance_report -- [runs] [filter]
+//! [--patron thor|freya|loki|odin] [--no-fury]`
 //!
-//! Bots cast Divine Fury as soon as it is ready and use no tool. On timed levels every move costs
+//! Bots cast Divine Fury as soon as it is ready (never with `--no-fury`; the `nofury` column is
+//! the mixed bot that never casts it) and use no tool. Sessions get the village Fury gauge. On timed levels every move costs
 //! them a fixed thinking time, the clock being stopped while the board animates, as in the game.
 //! `new` has no building, amulet or win streak; `veteran` has every building at tier 3. Moves
 //! left and star shares are those of the `mixed` bot, our model of an average player.
@@ -114,6 +116,12 @@ fn veteran_profile(data: &GameDataBundle) -> Profile {
     }
 }
 
+fn parse_patron(name: &str) -> Option<PatronGod> {
+    PatronGod::ALL
+        .into_iter()
+        .find(|god| format!("{god:?}").eq_ignore_ascii_case(name))
+}
+
 fn valid_swaps(session: &LevelSession) -> Vec<(CellPos, CellPos)> {
     let (cols, rows) = (session.board.cols(), session.board.rows());
     let mut out = Vec::new();
@@ -202,6 +210,7 @@ fn play(
     level: &LevelDef,
     profile: &Profile,
     bot: Bot,
+    casts: bool,
     balance: &BalanceConfig,
     runs: u64,
 ) -> Tally {
@@ -217,8 +226,9 @@ fn play(
             &mut rng,
         );
         session.apply_session_tuning(&balance.session);
+        session.set_fury_cost(balance.puzzle_fury_cost);
         while session.outcome == LevelOutcome::InProgress && session.moves_left > 0 {
-            if session.can_trigger_fury() {
+            if casts && session.can_trigger_fury() {
                 cast_fury(&mut session, balance, &mut rng);
                 if session.outcome != LevelOutcome::InProgress {
                     break;
@@ -251,21 +261,35 @@ fn quantile(sorted: &[u32], percent: usize) -> u32 {
         .unwrap_or(0)
 }
 
-fn row(level: &LevelDef, profile: &Profile, balance: &BalanceConfig, runs: u64) -> String {
+struct Row {
+    line: String,
+    wins: [f64; 5],
+}
+
+fn row(
+    level: &LevelDef,
+    profile: &Profile,
+    casts: bool,
+    balance: &BalanceConfig,
+    runs: u64,
+) -> Row {
     let pct = |n: u64, of: u64| n as f64 * 100.0 / of.max(1) as f64;
     let [casual, hint, mixed, planner] = [Bot::Casual, Bot::Hint, Bot::Mixed, Bot::Planner]
-        .map(|bot| play(level, profile, bot, balance, runs));
-    format!(
-        "{:<16}{:>6}{:>6} | {:>5.0}% {:>5.0}% {:>5.0}% {:>5.0}% | {:>3} {:>3} {:>3} | {:>4.0}% {:>4.0}% {:>4.0}% | {:>5.0}%",
+        .map(|bot| play(level, profile, bot, casts, balance, runs));
+    let without = play(level, profile, Bot::Mixed, false, balance, runs);
+    let wins = [&casual, &hint, &mixed, &planner, &without].map(|t| pct(t.wins, runs));
+    let line = format!(
+        "{:<16}{:>6}{:>6} | {:>5.0}% {:>5.0}% {:>5.0}% {:>5.0}% {:>5.0}% | {:>3} {:>3} {:>3} | {:>4.0}% {:>4.0}% {:>4.0}% | {:>5.0}%",
         level.id,
         level.max_moves,
         level
             .time_limit_seconds
             .map_or_else(|| "-".to_string(), |s| s.to_string()),
-        pct(casual.wins, runs),
-        pct(hint.wins, runs),
-        pct(mixed.wins, runs),
-        pct(planner.wins, runs),
+        wins[0],
+        wins[1],
+        wins[2],
+        wins[3],
+        wins[4],
         quantile(&mixed.moves_left, 25),
         quantile(&mixed.moves_left, 50),
         quantile(&mixed.moves_left, 75),
@@ -273,11 +297,26 @@ fn row(level: &LevelDef, profile: &Profile, balance: &BalanceConfig, runs: u64) 
         pct(mixed.stars[2], mixed.wins),
         pct(mixed.stars[3], mixed.wins),
         pct(mixed.timeouts, runs),
-    )
+    );
+    Row { line, wins }
 }
 
 fn main() {
-    let mut args = std::env::args().skip(1);
+    let mut positional = Vec::new();
+    let mut casts = true;
+    let mut patron = None;
+    let mut raw = std::env::args().skip(1);
+    while let Some(arg) = raw.next() {
+        match arg.as_str() {
+            "--no-fury" => casts = false,
+            "--patron" => {
+                let name = raw.next().unwrap_or_default();
+                patron = Some(parse_patron(&name).expect("patron is thor, freya, loki or odin"));
+            }
+            _ => positional.push(arg),
+        }
+    }
+    let mut args = positional.into_iter();
     let runs = args
         .next()
         .and_then(|a| a.parse().ok())
@@ -291,10 +330,16 @@ fn main() {
         .filter(|l| l.id.contains(&filter))
         .collect();
 
-    for profile in [new_profile(&data), veteran_profile(&data)] {
-        println!("\nprofile {} ({runs} runs)", profile.name);
+    for mut profile in [new_profile(&data), veteran_profile(&data)] {
+        profile.patron = patron.unwrap_or(profile.patron);
         println!(
-            "{:<16}{:>6}{:>6} | {:>6} {:>6} {:>6} {:>6} | {:>11} | {:>17} | {:>6}",
+            "\nprofile {} ({runs} runs, patron {:?}, fury {})",
+            profile.name,
+            profile.patron,
+            if casts { "cast" } else { "never cast" }
+        );
+        println!(
+            "{:<16}{:>6}{:>6} | {:>6} {:>6} {:>6} {:>6} {:>6} | {:>11} | {:>17} | {:>6}",
             "level",
             "moves",
             "time",
@@ -302,23 +347,35 @@ fn main() {
             "hint",
             "mixed",
             "plan",
+            "nofury",
             "left 25/50/75",
             "stars 1/2/3",
             "late"
         );
-        let rows: Vec<String> = thread::scope(|scope| {
+        let rows: Vec<Row> = thread::scope(|scope| {
             let profile = &profile;
             let handles: Vec<_> = levels
                 .iter()
-                .map(|&level| scope.spawn(move || row(level, profile, balance, runs)))
+                .map(|&level| scope.spawn(move || row(level, profile, casts, balance, runs)))
                 .collect();
             handles
                 .into_iter()
                 .map(|h| h.join().expect("bot thread must not panic"))
                 .collect()
         });
-        for line in rows {
-            println!("{line}");
+        for row in &rows {
+            println!("{}", row.line);
         }
+        let mean =
+            |i: usize| rows.iter().map(|r| r.wins[i]).sum::<f64>() / rows.len().max(1) as f64;
+        println!(
+            "{:<28} | {:>5.1}% {:>5.1}% {:>5.1}% {:>5.1}% {:>5.1}%",
+            "average",
+            mean(0),
+            mean(1),
+            mean(2),
+            mean(3),
+            mean(4)
+        );
     }
 }
