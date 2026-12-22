@@ -264,7 +264,7 @@ pub fn paint_result_backdrop(
 pub struct VoyageScreen {
     window: Vec2,
     safe: SafeAreaInsets,
-    /// Endurance the screen was last drawn with.
+    /// Endurance last seen; `stale` stays set until it is drawn.
     energy: u32,
     /// Redraw now: a player action, or a window or safe-area change.
     dirty: bool,

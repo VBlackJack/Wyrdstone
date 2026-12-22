@@ -3301,6 +3301,10 @@ mod exit_tests {
         ("village", |ctx| {
             let id = ctx.data.levels[0].id.clone();
             ctx.start_level(&id).expect("level starts");
+            // A rune still charged, for the flush of the remaining boosters to set off.
+            let board = &mut ctx.active_session.as_mut().expect("a board").board;
+            let cell = board.get_mut(CellPos::new(0, 0)).expect("a cell");
+            cell.booster = wyrdstone_core::Booster::Bomb;
         }),
         ("voyage", |ctx| voyage_board(ctx, false)),
         ("voyage_boss", |ctx| voyage_board(ctx, true)),
