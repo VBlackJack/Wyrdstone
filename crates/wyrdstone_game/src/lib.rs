@@ -211,7 +211,7 @@ pub fn run_app() {
     )
     .add_systems(
         PostUpdate,
-        city_ui::animate_city_ambience
+        (city_ui::animate_city_ambience, city_ui::animate_map_pins)
             .after(bevy::ui::UiSystem::Layout)
             .before(bevy::transform::TransformSystem::TransformPropagate)
             .run_if(in_state(AppState::FjordCity)),
@@ -379,6 +379,7 @@ mod system_param_tests {
         assert_system_valid(city_ui::sync_map_building_layout);
         assert_system_valid(city_ui::animate_fjord_harvest_orbs);
         assert_system_valid(city_ui::animate_city_ambience);
+        assert_system_valid(city_ui::animate_map_pins);
         assert_system_valid(city_ui::cleanup_city_ui);
 
         // Match-3 systems

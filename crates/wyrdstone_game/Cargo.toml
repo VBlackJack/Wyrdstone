@@ -41,6 +41,7 @@ bevy = { version = "=0.15.2", default-features = false, features = [
     "bevy_audio",
     "wav",
     "png",
+    "jpeg",
 ] }
 bevy_winit = { version = "=0.15.2", default-features = false }
 
