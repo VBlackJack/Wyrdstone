@@ -46,7 +46,7 @@ use bevy::window::{MonitorSelection, PrimaryWindow, WindowMode, WindowResized};
 #[cfg(any(target_os = "android", target_arch = "wasm32"))]
 use bevy::window::{PrimaryWindow, WindowResized};
 use wyrdstone_core::{
-    ActiveTool, BalanceConfig, EndlessDecreeKind, GameDataBundle, I18nCatalog, PatronGod, PlayMode,
+    ActiveTool, EndlessDecreeKind, GameDataBundle, I18nCatalog, PatronGod, PlayMode,
     QuestCondition, RealmTheme,
 };
 
@@ -1680,9 +1680,11 @@ fn spawn_city_tree(
                     ctx,
                     hud_mode,
                     safe,
-                    active_drawer,
-                    ready_harvests,
-                    ascend_ready,
+                    DockState {
+                        active_drawer,
+                        ready_harvests,
+                        ascend_ready,
+                    },
                     (win_w, win_h),
                 );
             }
@@ -2221,17 +2223,27 @@ fn spawn_ascend_button(parent: &mut ChildBuilder, i18n: &I18nCatalog) {
     );
 }
 
+/// What the action dock shows beyond the context.
+struct DockState {
+    active_drawer: CityDrawer,
+    ready_harvests: usize,
+    ascend_ready: bool,
+}
+
 /// Bottom-right tray in landscape; a column beside the map on phones.
 fn spawn_action_dock(
     viewport: &mut ChildBuilder,
     ctx: &GameContext,
     hud_mode: HudLayoutMode,
     safe: SafeAreaInsets,
-    active_drawer: CityDrawer,
-    ready_harvests: usize,
-    ascend_ready: bool,
+    state: DockState,
     window: (f32, f32),
 ) {
+    let DockState {
+        active_drawer,
+        ready_harvests,
+        ascend_ready,
+    } = state;
     let i18n = &ctx.data.i18n;
     let phone = hud_mode.is_phone_landscape();
     let (edge, edge_bottom) = if phone {
