@@ -264,9 +264,12 @@ pub fn paint_result_backdrop(
 pub struct VoyageScreen {
     window: Vec2,
     safe: SafeAreaInsets,
-    /// Endurance the screen was last drawn with.
+    /// Endurance last seen; `stale` stays set until it is drawn.
     energy: u32,
+    /// Redraw now: a player action, or a window or safe-area change.
     dirty: bool,
+    /// Redraw once no button is pressed: something changed behind the player's back.
+    stale: bool,
     toast: Option<(String, f32)>,
     /// Chest just opened, shown until dismissed.
     opened_chest: Option<String>,
@@ -498,22 +501,24 @@ pub fn handle_voyage(
         screen.safe = *safe;
         screen.dirty = true;
     }
-    // Endurance comes back while the screen is open. A redraw would replace the button under
-    // a finger and lose its tap, so it waits for the release.
-    let holding = mouse.pressed(MouseButton::Left) || touches.iter().next().is_some();
-    if ctx.city.energy != screen.energy && !holding {
+    // Endurance comes back and messages come and go while the screen is open. These only mark
+    // the screen stale: a redraw would replace the button under a finger and lose its tap.
+    if ctx.city.energy != screen.energy {
         screen.energy = ctx.city.energy;
-        screen.dirty = true;
+        screen.stale = true;
     }
     if let Some(key) = ctx.status_notice_key.take() {
         screen.toast = Some((ctx.data.i18n.t(&key).to_string(), TOAST_SECS));
-        screen.dirty = true;
+        screen.stale = true;
     }
-    if let Some((_, left)) = screen.toast.as_mut() {
-        *left -= time.delta_secs();
-        if *left <= 0.0 {
-            screen.toast = None;
-            screen.dirty = true;
+    // A message that is not drawn yet keeps its whole duration.
+    if !screen.stale {
+        if let Some((_, left)) = screen.toast.as_mut() {
+            *left -= time.delta_secs();
+            if *left <= 0.0 {
+                screen.toast = None;
+                screen.stale = true;
+            }
         }
     }
 
@@ -576,8 +581,16 @@ pub fn handle_voyage(
         );
     }
 
-    if screen.dirty {
+    // A mouse press and release in one frame fires on the next one only: until then the
+    // armed button must stay, although nothing is held any more.
+    let busy = mouse.pressed(MouseButton::Left)
+        || touches.iter().next().is_some()
+        || screen.press_arm.is_armed();
+    if screen.dirty || (screen.stale && !busy) {
         screen.dirty = false;
+        screen.stale = false;
+        // The buttons are replaced, so a press armed on one of them can never complete.
+        screen.press_arm = PressArm::default();
         for root in &roots {
             commands.entity(root).try_despawn_recursive();
         }
@@ -2562,6 +2575,148 @@ mod tests {
             .release(MouseButton::Left);
         world.run_system_once(handle_voyage).expect("release");
         assert!(world.resource::<GameContext>().active_session.is_some());
+    }
+
+    /// The open stage card, drawn once, and its Play button.
+    fn drawn_card() -> (World, Entity) {
+        let mut ctx = voyage_context();
+        ctx.voyage_card = Some(wyrdstone_core::voyage_stage_id("midgard", 1));
+        let mut world = voyage_world(ctx, Vec2::new(640.0, 360.0));
+        world.run_system_once(handle_voyage).expect("voyage input");
+        let button = play_button(&mut world);
+        (world, button)
+    }
+
+    fn play_button(world: &mut World) -> Entity {
+        world
+            .query::<(Entity, &VoyageAction)>()
+            .iter(world)
+            .find(|(_, action)| **action == VoyageAction::Play)
+            .map(|(entity, _)| entity)
+            .expect("the card has a Play button")
+    }
+
+    /// One frame of `handle_voyage`, `secs` after the previous one, consuming the mouse edges.
+    fn frame(world: &mut World, secs: f32) {
+        world
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs_f32(secs));
+        world.run_system_once(handle_voyage).expect("voyage input");
+        world.resource_mut::<ButtonInput<MouseButton>>().clear();
+    }
+
+    fn hold(world: &mut World, button: Entity) {
+        world.entity_mut(button).insert(Interaction::Pressed);
+        world
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+    }
+
+    fn let_go(world: &mut World, button: Entity, on: Interaction) {
+        world.entity_mut(button).insert(on);
+        world
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+    }
+
+    fn is_drawn(world: &mut World, line: &str) -> bool {
+        world
+            .query::<&Text>()
+            .iter(world)
+            .any(|text| text.0 == line)
+    }
+
+    const NOTICE_KEY: &str = "voyage.ui.chest_claimed";
+
+    /// Puts a notice on screen and returns its text.
+    fn show_notice(world: &mut World) -> String {
+        world.resource_mut::<GameContext>().status_notice_key = Some(NOTICE_KEY.into());
+        frame(world, 0.0);
+        let line = world.resource::<GameContext>().data.i18n.t(NOTICE_KEY);
+        let line = line.to_string();
+        assert!(is_drawn(world, &line), "the notice is not drawn");
+        line
+    }
+
+    #[test]
+    fn a_message_expiring_does_not_swallow_a_tap_on_play() {
+        let (mut world, _) = drawn_card();
+        let line = show_notice(&mut world);
+        let button = play_button(&mut world);
+
+        hold(&mut world, button);
+        frame(&mut world, 0.0);
+        frame(&mut world, TOAST_SECS + 1.0);
+        assert_eq!(play_button(&mut world), button, "redrawn under the finger");
+
+        let_go(&mut world, button, Interaction::Hovered);
+        frame(&mut world, 0.0);
+        assert!(world.resource::<GameContext>().active_session.is_some());
+        assert!(!is_drawn(&mut world, &line), "the message stayed");
+    }
+
+    #[test]
+    fn a_notice_arriving_during_a_long_hold_is_shown_in_full_after_it() {
+        let (mut world, button) = drawn_card();
+        hold(&mut world, button);
+        frame(&mut world, 0.0);
+        world.resource_mut::<GameContext>().status_notice_key = Some(NOTICE_KEY.into());
+        frame(&mut world, TOAST_SECS);
+        frame(&mut world, TOAST_SECS);
+        assert_eq!(play_button(&mut world), button, "redrawn under the finger");
+
+        // Released outside the button: nothing is played and the screen stays open.
+        let_go(&mut world, button, Interaction::None);
+        frame(&mut world, TOAST_SECS);
+        let line = world.resource::<GameContext>().data.i18n.t(NOTICE_KEY);
+        let line = line.to_string();
+        assert!(world.resource::<GameContext>().active_session.is_none());
+        assert!(is_drawn(&mut world, &line), "not drawn after the release");
+
+        frame(&mut world, TOAST_SECS - 0.1);
+        assert!(is_drawn(&mut world, &line), "cut short");
+        frame(&mut world, 0.2);
+        assert!(!is_drawn(&mut world, &line), "never leaves");
+    }
+
+    #[test]
+    fn a_click_within_one_frame_survives_a_message_expiring_on_it() {
+        let (mut world, _) = drawn_card();
+        show_notice(&mut world);
+        let button = play_button(&mut world);
+
+        hold(&mut world, button);
+        world
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+        frame(&mut world, TOAST_SECS + 1.0);
+        assert_eq!(play_button(&mut world), button, "redrawn before it fired");
+        assert!(world.resource::<GameContext>().active_session.is_none());
+
+        world.entity_mut(button).insert(Interaction::Hovered);
+        frame(&mut world, 0.0);
+        assert!(world.resource::<GameContext>().active_session.is_some());
+    }
+
+    #[test]
+    fn a_resize_under_a_finger_redraws_at_once_and_later_changes_still_do() {
+        let (mut world, button) = drawn_card();
+        hold(&mut world, button);
+        frame(&mut world, 0.0);
+
+        let mut windows = world.query_filtered::<&mut Window, With<PrimaryWindow>>();
+        windows.single_mut(&mut world).resolution.set(800.0, 480.0);
+        frame(&mut world, 0.0);
+        let resized = play_button(&mut world);
+        assert_ne!(resized, button, "the new size waited for the release");
+
+        world
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+        frame(&mut world, 0.0);
+        world.resource_mut::<GameContext>().city.energy += 1;
+        frame(&mut world, 0.0);
+        assert_ne!(play_button(&mut world), resized, "stuck on the lost press");
     }
 
     #[test]
