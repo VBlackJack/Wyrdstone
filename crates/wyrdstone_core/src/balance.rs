@@ -101,9 +101,9 @@ const DEFAULT_EXPEDITION_WAVE_ONE_RUNE_TYPES: usize = 5;
 const DEFAULT_EXPEDITION_ICE_BASE: u32 = 6;
 const DEFAULT_EXPEDITION_ICE_PER_WAVE: u32 = 2;
 const DEFAULT_EXPEDITION_ICE_CAP: u32 = 16;
-const DEFAULT_EXPEDITION_RUNE_TARGET_BASE: u32 = 14;
-const DEFAULT_EXPEDITION_RUNE_TARGET_PER_WAVE: u32 = 3;
-const DEFAULT_EXPEDITION_RUNE_TARGET_CAP: u32 = 36;
+const DEFAULT_EXPEDITION_RUNE_TARGET_BASE: u32 = 16;
+const DEFAULT_EXPEDITION_RUNE_TARGET_PER_WAVE: u32 = 2;
+const DEFAULT_EXPEDITION_RUNE_TARGET_PER_MOVE_MAX: u32 = 4;
 const DEFAULT_EXPEDITION_SCORE_BASE: u32 = 3000;
 const DEFAULT_EXPEDITION_SCORE_PER_WAVE: u32 = 900;
 const DEFAULT_EXPEDITION_SCORE_WAVE_INTERVAL: u32 = 3;
@@ -301,7 +301,8 @@ pub struct ExpeditionTuning {
     pub ice_cap: u32,
     pub rune_target_base: u32,
     pub rune_target_per_wave: u32,
-    pub rune_target_cap: u32,
+    /// Most runes a wave asks for per move it grants; the target otherwise grows without end.
+    pub rune_target_per_move_max: u32,
     pub score_base: u32,
     pub score_per_wave: u32,
     pub score_wave_interval: u32,
@@ -331,7 +332,7 @@ impl Default for ExpeditionTuning {
             ice_cap: DEFAULT_EXPEDITION_ICE_CAP,
             rune_target_base: DEFAULT_EXPEDITION_RUNE_TARGET_BASE,
             rune_target_per_wave: DEFAULT_EXPEDITION_RUNE_TARGET_PER_WAVE,
-            rune_target_cap: DEFAULT_EXPEDITION_RUNE_TARGET_CAP,
+            rune_target_per_move_max: DEFAULT_EXPEDITION_RUNE_TARGET_PER_MOVE_MAX,
             score_base: DEFAULT_EXPEDITION_SCORE_BASE,
             score_per_wave: DEFAULT_EXPEDITION_SCORE_PER_WAVE,
             score_wave_interval: DEFAULT_EXPEDITION_SCORE_WAVE_INTERVAL,

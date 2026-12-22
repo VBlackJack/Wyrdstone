@@ -1092,7 +1092,7 @@ fn golden_daily_challenge_covers_every_archetype_and_frost() {
 // 16. Expedition
 // ---------------------------------------------------------------------------
 
-const EXPEDITION_DIGEST_EXPECTED: u64 = 0x52bf_fa44_bd90_8f7b;
+const EXPEDITION_DIGEST_EXPECTED: u64 = 0x8b7b_3a12_58d2_eeab;
 const BOON_DIGEST_EXPECTED: u64 = 0xca63_fe59_8bfc_d2e5;
 
 fn run_at(wave: u32, extra_moves: u32) -> ExpeditionRun {

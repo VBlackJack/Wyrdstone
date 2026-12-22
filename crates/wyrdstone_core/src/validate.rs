@@ -49,6 +49,9 @@ const MIN_RUN_LEN: usize = 3;
 /// Maximum allowed phase-2 HP percentage threshold.
 const MAX_PERCENT: u32 = 100;
 
+/// Most runes per move a wave may ask for: a match of four, or a smaller one with its cascade.
+const MAX_RUNE_TARGET_PER_MOVE: u32 = 4;
+
 /// Collects every problem found in the bundle, or returns `Ok(())` when the data is consistent.
 pub fn validate_bundle(b: &GameDataBundle) -> Result<(), String> {
     let mut problems: Vec<String> = Vec::new();
@@ -841,6 +844,12 @@ fn check_balance(bal: &BalanceConfig, b: &GameDataBundle, problems: &mut Vec<Str
         problems.push(format!(
             "balance.expedition.score_wave_interval: {} must be at least 1",
             e.score_wave_interval
+        ));
+    }
+    if !(1..=MAX_RUNE_TARGET_PER_MOVE).contains(&e.rune_target_per_move_max) {
+        problems.push(format!(
+            "balance.expedition.rune_target_per_move_max: {} outside 1..={MAX_RUNE_TARGET_PER_MOVE}",
+            e.rune_target_per_move_max
         ));
     }
     if e.boon_choices < 1 || e.boon_choices > e.boons.len() {
