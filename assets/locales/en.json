@@ -862,6 +862,7 @@
   "city.goal.daily": "Daily Trial is open",
   "city.goal.boss": "Boss in reach: {boss}",
   "city.goal.wonder": "Grow Yggdrasil",
+  "city.goal.quest_line": "Quest: {quest} ({cur}/{target})",
   "result.ready.more": "+{count} more",
   "result.ready.all": "{count} rewards ready"
 }

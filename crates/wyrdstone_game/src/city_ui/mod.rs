@@ -288,6 +288,8 @@ pub(crate) struct CityRightDrawerPanel;
 #[derive(Component, Clone)]
 pub enum CityAction {
     SelectBuilding(String),
+    /// Opens a building on its Upgrade tab.
+    InspectUpgrade(String),
     CloseInspector,
     SelectInspectorTab(InspectorTab),
     SelectDifficulty(u8),
@@ -1876,6 +1878,19 @@ fn spawn_action_dock(
             ZIndex(39),
         ))
         .with_children(|dock| {
+            // The landscape phone card has no room for the quest the main goal displaced.
+            if phone && goal_card::sidelined_quest(ctx).is_some() {
+                spawn_hub_button(
+                    dock,
+                    hud_mode,
+                    i18n.t("city.nav.quest"),
+                    CityAction::FocusActiveQuest,
+                    COLOR_PANEL_CARD,
+                    COLOR_TEXT_PRIMARY,
+                    true,
+                    None,
+                );
+            }
             spawn_supply_buttons(dock, ctx, ready_harvests, hud_mode);
             let mut drawer_button =
                 |drawer: CityDrawer, key: &str, badge: usize, ready_bg: Color, tip: &str| {
@@ -2963,14 +2978,16 @@ pub fn handle_city_buttons(
     let has_pin_press = tapped_actions.iter().any(|a| {
         matches!(
             a,
-            CityAction::SelectBuilding(_) | CityAction::CollectHarvest(_)
+            CityAction::SelectBuilding(_)
+                | CityAction::InspectUpgrade(_)
+                | CityAction::CollectHarvest(_)
         )
     });
 
     let before_modes_mask = ctx.city.unlocked_modes_mask();
     for action in tapped_actions {
         match action {
-            CityAction::SelectBuilding(id) => {
+            CityAction::SelectBuilding(id) | CityAction::InspectUpgrade(id) => {
                 if has_harvest_press {
                     continue;
                 }
@@ -2980,7 +2997,11 @@ pub fn handle_city_buttons(
                 ctx.shortage_guidance = None;
                 layout_mode.active_drawer = CityDrawer::None;
                 layout_mode.inspector_open = true;
-                layout_mode.inspector_tab = InspectorTab::Raid;
+                layout_mode.inspector_tab = if matches!(action, CityAction::InspectUpgrade(_)) {
+                    InspectorTab::Upgrade
+                } else {
+                    InspectorTab::Raid
+                };
                 scroll_mem.inspector_offset_y = 0.0;
                 sync_portrait_pan_for_building(&ctx, &layout_mode, &mut scroll_mem, id);
                 play_sfx(&mut commands, &sound_bank, SfxKind::Swap);

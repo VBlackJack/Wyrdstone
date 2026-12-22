@@ -118,7 +118,7 @@ fn goal_view(ctx: &GameContext, goal: &NextGoal) -> Option<GoalView> {
                     &[("building", text(&building.name_key))],
                 ),
                 "city.goal.open",
-                CityAction::SelectBuilding(building_id.clone()),
+                CityAction::InspectUpgrade(building_id.clone()),
             )
         }
         NextGoalKind::Quest { .. } => quest_view("city.goal.go", CityAction::FocusActiveQuest)?,
@@ -142,6 +142,55 @@ fn goal_view(ctx: &GameContext, goal: &NextGoal) -> Option<GoalView> {
             open(ActiveModal::Wonder),
         ),
     })
+}
+
+/// The quest step still open while the card points at something else, with its progress.
+pub(super) fn sidelined_quest(ctx: &GameContext) -> Option<(String, u32, u32)> {
+    let goal = next_goal(&ctx.city, &ctx.data, today_day_index())?;
+    if matches!(
+        goal.kind,
+        NextGoalKind::Quest { .. }
+            | NextGoalKind::EndlessDecree
+            | NextGoalKind::ClaimReward(RewardSource::Quest)
+    ) {
+        return None;
+    }
+    let i18n = &ctx.data.i18n;
+    if let Some(quest) = ctx.city.active_quest(&ctx.data.quests) {
+        let (current, target) = ctx.city.quest_progress(quest);
+        return Some((i18n.t(&quest.title_key).to_string(), current, target));
+    }
+    ctx.city
+        .is_endless_decree_active(&ctx.data.quests)
+        .then(|| {
+            let decree = &ctx.city.endless_decree;
+            let title = i18n.t_fmt(
+                "city.decree.banner",
+                &[("num", decree.decree_number().to_string())],
+            );
+            (title, decree.progress.min(decree.target()), decree.target())
+        })
+}
+
+/// A tappable second line that does what the quest's own "Go" button does.
+fn spawn_quest_line(parent: &mut ChildBuilder, label: String) {
+    parent
+        .spawn((
+            Button,
+            CityAction::FocusActiveQuest,
+            Node {
+                min_height: Val::Px(MIN_TOUCH_TARGET_PX),
+                align_items: AlignItems::Center,
+                padding: UiRect::horizontal(Val::Px(8.0)),
+                margin: UiRect::top(Val::Px(4.0)),
+                border: UiRect::all(Val::Px(1.0)),
+                ..default()
+            },
+            BackgroundColor(COLOR_PANEL_CARD),
+            BorderColor(COLOR_PANEL_BORDER),
+            BorderRadius::all(Val::Px(RADIUS_SM)),
+        ))
+        .with_children(|line| spawn_text(line, label, COLOR_TEXT_PRIMARY));
 }
 
 fn card_node(hud_mode: HudLayoutMode, safe: SafeAreaInsets) -> Node {
@@ -194,7 +243,18 @@ fn spawn_text(parent: &mut ChildBuilder, text: String, color: Color) {
     ));
 }
 
-fn spawn_progress(parent: &mut ChildBuilder, ctx: &GameContext, goal: &NextGoal) {
+fn spawn_progress(
+    parent: &mut ChildBuilder,
+    ctx: &GameContext,
+    goal: &NextGoal,
+    hud_mode: HudLayoutMode,
+) {
+    // The narrow landscape card lets the bar give way to the counter.
+    let bar_min_width = if hud_mode.is_phone_landscape() {
+        0.0
+    } else {
+        BAR_MIN_WIDTH_PX
+    };
     let ready = goal.current >= goal.target;
     let fill = if ready {
         COLOR_ACCENT_GREEN
@@ -213,7 +273,7 @@ fn spawn_progress(parent: &mut ChildBuilder, ctx: &GameContext, goal: &NextGoal)
             row.spawn((
                 Node {
                     flex_grow: 1.0,
-                    min_width: Val::Px(BAR_MIN_WIDTH_PX),
+                    min_width: Val::Px(bar_min_width),
                     height: Val::Px(BAR_HEIGHT_PX),
                     overflow: Overflow::clip(),
                     ..default()
@@ -318,7 +378,20 @@ pub(super) fn spawn_goal_card(
                     {
                         spawn_text(info, detail, COLOR_TEXT_PRIMARY);
                     }
-                    spawn_progress(info, ctx, &goal);
+                    spawn_progress(info, ctx, &goal, hud_mode);
+                    if !hud_mode.is_phone_landscape() {
+                        if let Some((title, current, target)) = sidelined_quest(ctx) {
+                            let label = ctx.data.i18n.t_fmt(
+                                "city.goal.quest_line",
+                                &[
+                                    ("quest", title),
+                                    ("cur", current.to_string()),
+                                    ("target", target.to_string()),
+                                ],
+                            );
+                            spawn_quest_line(info, label);
+                        }
+                    }
                 });
             });
             let bg = if goal.current >= goal.target {
