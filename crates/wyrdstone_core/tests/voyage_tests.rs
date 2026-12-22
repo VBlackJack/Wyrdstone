@@ -21,8 +21,9 @@ use rand::SeedableRng;
 use std::collections::HashSet;
 use wyrdstone_core::validate::validate_bundle;
 use wyrdstone_core::{
-    voyage_stages, CityState, GameDataBundle, Language, LevelSession, Objective, PatronGod,
-    PlayMode, ResourceBundle, VOYAGE_REALM_IDS,
+    voyage_stages, Board, CellPos, CityBonuses, CityState, GameDataBundle, Language, LevelSession,
+    Objective, PatronGod, PlayMode, ResourceBundle, ValkyrieAidTier, FURY_CHARGE_MAX,
+    VOYAGE_REALM_IDS,
 };
 
 const BOSS_STAGES: [(&str, &str); 4] = [
@@ -74,7 +75,7 @@ fn campaign_holds_nine_realms_of_six_distinct_boards() {
         assert_eq!(level.building_id, "voyage");
         assert!((6..=9).contains(&level.cols), "{}", stage.id);
         assert!((7..=9).contains(&level.rows), "{}", stage.id);
-        assert!((14..=34).contains(&stage.moves), "{}", stage.id);
+        assert!((17..=28).contains(&stage.moves), "{}", stage.id);
         let mut blocked = level.blocked_cells.clone();
         blocked.sort_unstable();
         assert!(
@@ -84,6 +85,44 @@ fn campaign_holds_nine_realms_of_six_distinct_boards() {
         );
     }
     assert_eq!(shapes.len(), 54);
+}
+
+#[test]
+fn objectives_stay_readable_and_differ_within_a_realm() {
+    let data = data();
+    for (realm_index, realm) in data.voyage.iter().enumerate() {
+        let mut combinations = HashSet::new();
+        let mut six_runes = 0;
+        for stage in &realm.stages {
+            assert!(stage.objectives.len() <= 2, "{}", stage.id);
+            six_runes += usize::from(stage.rune_types_count > 5);
+            let mut kinds: Vec<String> = stage
+                .objectives
+                .iter()
+                .map(|objective| match objective {
+                    Objective::CollectRune { rune, target } => {
+                        assert!((12..=30).contains(target), "{}", stage.id);
+                        format!("collect {rune:?}")
+                    }
+                    Objective::ClearIce { .. } => "ice".to_string(),
+                    Objective::ReachScore { .. } => "score".to_string(),
+                    Objective::DropRelics { .. } => "relics".to_string(),
+                })
+                .collect();
+            kinds.sort();
+            assert!(
+                combinations.insert(kinds),
+                "{} repeats the objectives of an earlier stage",
+                stage.id
+            );
+        }
+        let allowed = if realm_index < 6 {
+            0
+        } else {
+            realm.stages.len() / 2
+        };
+        assert!(six_runes <= allowed, "{}: six rune kinds", realm.id);
+    }
 }
 
 #[test]
@@ -136,6 +175,42 @@ fn boss_stages_start_their_boss_with_the_stage_tuning() {
                 _ => panic!("{}: boss mismatch", stage.id),
             }
         }
+    }
+}
+
+#[test]
+fn voyage_stages_take_the_puzzle_or_boss_fury_gauge() {
+    let data = data();
+    let bonuses = CityBonuses {
+        starting_fury: 20,
+        ..Default::default()
+    };
+    for (_, stage) in voyage_stages(&data.voyage) {
+        let mut rng = StdRng::seed_from_u64(0);
+        let mut session = LevelSession::start_voyage(
+            stage,
+            &data.bosses,
+            &data.balance,
+            None,
+            bonuses,
+            PatronGod::default(),
+            &mut rng,
+        )
+        .expect("session");
+        let cost = if stage.boss_id.is_some() {
+            data.balance.boss_fury_cost
+        } else {
+            data.balance.puzzle_fury_cost
+        };
+        assert_eq!(session.fury_max, cost, "{}", stage.id);
+        assert_eq!(session.fury, 20 * cost / FURY_CHARGE_MAX, "{}", stage.id);
+
+        session.apply_flat_fury_bonuses(|s| {
+            s.apply_valkyrie_aid(ValkyrieAidTier::Vanguard, &mut rng);
+        });
+        let flat = 20 + ValkyrieAidTier::Vanguard.starting_fury();
+        assert_eq!(session.fury_max, cost, "{}", stage.id);
+        assert_eq!(session.fury, flat * cost / FURY_CHARGE_MAX, "{}", stage.id);
     }
 }
 
@@ -386,4 +461,141 @@ fn missing_voyage_locale_keys_are_refused() {
 fn chest_thresholds_must_increase_and_stay_reachable() {
     assert_refused("chest thresholds", |d| d.voyage[0].chests[1].stars = 6);
     assert_refused("chest thresholds", |d| d.voyage[0].chests[2].stars = 19);
+}
+
+/// Moves played before the halves of a cut board are checked.
+const CUT_BOARD_MOVES: usize = 30;
+
+/// Connected regions of the playable cells of a board.
+fn regions(board: &Board) -> Vec<HashSet<CellPos>> {
+    let playable = |p: CellPos| board.get(p).is_some_and(|cell| !cell.blocked);
+    let mut seen = HashSet::new();
+    let mut regions = Vec::new();
+    for row in 0..board.rows() {
+        for col in 0..board.cols() {
+            let start = CellPos { col, row };
+            let mut open = vec![start];
+            let mut region = HashSet::new();
+            while let Some(p) = open.pop() {
+                if !playable(p) || !seen.insert(p) {
+                    continue;
+                }
+                region.insert(p);
+                open.push(CellPos {
+                    col: p.col + 1,
+                    ..p
+                });
+                open.push(CellPos {
+                    row: p.row + 1,
+                    ..p
+                });
+                if p.col > 0 {
+                    open.push(CellPos {
+                        col: p.col - 1,
+                        ..p
+                    });
+                }
+                if p.row > 0 {
+                    open.push(CellPos {
+                        row: p.row - 1,
+                        ..p
+                    });
+                }
+            }
+            if !region.is_empty() {
+                regions.push(region);
+            }
+        }
+    }
+    regions
+}
+
+/// True when a blocked cell has playable cells both above and below it.
+fn has_cut_column(board: &Board) -> bool {
+    (0..board.cols()).any(|col| {
+        let column: Vec<bool> = (0..board.rows())
+            .map(|row| board.get(CellPos { col, row }).is_some_and(|c| !c.blocked))
+            .collect();
+        let first = column.iter().position(|&open| open);
+        let last = column.iter().rposition(|&open| open);
+        matches!((first, last), (Some(a), Some(b)) if column[a..=b].contains(&false))
+    })
+}
+
+fn has_match_inside(session: &LevelSession, region: &HashSet<CellPos>) -> bool {
+    region.iter().any(|&a| {
+        [
+            CellPos {
+                col: a.col + 1,
+                ..a
+            },
+            CellPos {
+                row: a.row + 1,
+                ..a
+            },
+        ]
+        .into_iter()
+        .any(|b| region.contains(&b) && session.clone().begin_swap(a, b).is_ok())
+    })
+}
+
+#[test]
+fn cut_boards_refill_every_cell_and_keep_each_part_playable() {
+    let data = data();
+    let mut checked = Vec::new();
+    for (_, stage) in voyage_stages(&data.voyage) {
+        let mut rng = StdRng::seed_from_u64(1);
+        let mut session = LevelSession::start_voyage(
+            stage,
+            &data.bosses,
+            &data.balance,
+            None,
+            Default::default(),
+            PatronGod::default(),
+            &mut rng,
+        )
+        .expect("session");
+        let parts = regions(&session.board);
+        if parts.len() == 1 && !has_cut_column(&session.board) {
+            continue;
+        }
+        checked.push(stage.id.clone());
+
+        // Only the board matters here: the game must not end before the last move.
+        session.moves_left = u32::MAX;
+        session.time_left_secs = None;
+        for objective in &mut session.objectives {
+            objective.target = u32::MAX;
+        }
+        if let Some(boss) = session.boss.as_mut() {
+            boss.def.max_hp = u32::MAX;
+            boss.hp = u32::MAX;
+        }
+        for turn in 0..CUT_BOARD_MOVES {
+            let (a, b) = session
+                .best_hint_move(&data.balance)
+                .unwrap_or_else(|| panic!("{}: no move at turn {turn}", stage.id));
+            session.play_swap(a, b, &data.balance, &mut rng);
+            for &pos in parts.iter().flatten() {
+                let cell = session.board.get(pos).expect("cell");
+                assert!(
+                    cell.crate_layers > 0 || cell.chained || cell.has_movable_piece(),
+                    "{}: ({}, {}) left empty at turn {turn}",
+                    stage.id,
+                    pos.col,
+                    pos.row
+                );
+            }
+        }
+        for (index, part) in parts.iter().enumerate() {
+            assert!(
+                has_match_inside(&session, part),
+                "{}: part {index} has no match left",
+                stage.id
+            );
+        }
+    }
+    for id in ["voyage_helheim_2", "voyage_helheim_3"] {
+        assert!(checked.iter().any(|c| c == id), "{id} was not checked");
+    }
 }
