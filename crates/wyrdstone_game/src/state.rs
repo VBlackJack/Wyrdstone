@@ -483,8 +483,9 @@ impl GameContext {
         }
     }
 
-    /// Rolls the bounty board over, paying what was completed and left unclaimed.
+    /// Moves the daily rewards to `today`, paying bounties completed and left unclaimed.
     pub fn roll_daily_bounties(&mut self, today: u64) {
+        self.city.settle_claim_days(today);
         let claimable_xp: u32 = self
             .city
             .daily_bounties

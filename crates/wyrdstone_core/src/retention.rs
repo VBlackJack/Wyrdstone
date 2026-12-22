@@ -406,6 +406,34 @@ pub const CLOCK_TOLERANCE_WEEKS: u64 = 1;
 /// Paid claims remembered for boards that were replaced.
 const CLAIM_LOG_LEN: usize = 32;
 
+/// Days a daily reward was paid on, kept as ranges so that a long run of days stays small.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaidDays(Vec<(u64, u64)>);
+
+impl PaidDays {
+    pub fn contains(&self, day: u64) -> bool {
+        self.0.iter().any(|&(from, to)| (from..=to).contains(&day))
+    }
+
+    pub fn insert(&mut self, day: u64) {
+        if self.contains(day) {
+            return;
+        }
+        let (mut from, mut to) = (day, day);
+        self.0.retain(|&(start, end)| {
+            let adjacent = end.saturating_add(1) == day || day.saturating_add(1) == start;
+            if adjacent {
+                from = from.min(start);
+                to = to.max(end);
+            }
+            !adjacent
+        });
+        self.0.push((from, to));
+        let excess = self.0.len().saturating_sub(CLAIM_LOG_LEN);
+        self.0.drain(..excess);
+    }
+}
+
 /// Deterministic set of 3 rotating daily contracts keyed by UTC day index.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DailyBountyBoard {
