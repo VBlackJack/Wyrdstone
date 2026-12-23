@@ -2406,7 +2406,7 @@ pub fn animate_voyage(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scroll::two_finger_tests::ID_PAIRS;
+    use crate::scroll::two_finger_tests::id_pairs;
     use bevy::ecs::system::RunSystemOnce;
     use bevy::input::touch::{touch_screen_input_system, TouchInput, TouchPhase};
     use TouchPhase::{Canceled, Ended, Moved, Started};
@@ -2826,7 +2826,7 @@ mod tests {
     fn two_resting_fingers_never_change_the_realm() {
         let mut world = map_world();
         let mut failures = Vec::new();
-        for (first, second) in ID_PAIRS {
+        for (first, second) in id_pairs() {
             for (a, b) in [(LEFT_THUMB, RIGHT_THUMB), (RIGHT_THUMB, LEFT_THUMB)] {
                 for first_lifts in [true, false] {
                     let step = format!("first={first} second={second} {a} lifts={first_lifts}");
@@ -2851,7 +2851,7 @@ mod tests {
     fn a_swipe_belongs_to_its_finger_whatever_another_does() {
         let mut world = map_world();
         let mut failures = Vec::new();
-        for (swiper, other) in ID_PAIRS {
+        for (swiper, other) in id_pairs() {
             for other_lands_first in [true, false] {
                 let step = format!("swiper={swiper} other={other} first={other_lands_first}");
                 reopen_map(&mut world);
@@ -2878,7 +2878,7 @@ mod tests {
     fn a_swipe_made_with_two_fingers_turns_one_page() {
         let mut world = map_world();
         let mut failures = Vec::new();
-        for (first, second) in ID_PAIRS {
+        for (first, second) in id_pairs() {
             for together in [true, false] {
                 let step = format!("first={first} second={second} together={together}");
                 reopen_map(&mut world);
@@ -2906,7 +2906,7 @@ mod tests {
     fn a_swipe_past_the_last_realm_is_heard_once_with_two_fingers() {
         let mut world = map_world();
         let last = world.resource::<GameContext>().data.voyage.len() - 1;
-        for (first, second) in ID_PAIRS {
+        for (first, second) in id_pairs() {
             reopen_map(&mut world);
             world.resource_mut::<GameContext>().voyage_realm = last;
             let (a, b) = (SWIPE_WIN * 0.5, SWIPE_WIN * 0.5 + Vec2::Y * 90.0);
@@ -2947,7 +2947,7 @@ mod tests {
     #[test]
     fn a_resting_finger_lets_another_swipe_again_and_again() {
         let mut world = map_world();
-        for (rest, swiper) in ID_PAIRS {
+        for (rest, swiper) in id_pairs() {
             reopen_map(&mut world);
             let from = SWIPE_WIN * 0.5;
             fingers(&mut world, &[(Started, rest, LEFT_THUMB)]);
@@ -2964,7 +2964,7 @@ mod tests {
     fn a_finger_landing_as_another_lifts_never_changes_the_realm() {
         let mut world = map_world();
         let mut failures = Vec::new();
-        for (first, second) in ID_PAIRS.into_iter().chain([(0, 0), (7, 7)]) {
+        for (first, second) in id_pairs().into_iter().chain([(0, 0), (7, 7)]) {
             reopen_map(&mut world);
             fingers(&mut world, &[(Started, first, LEFT_THUMB)]);
             fingers(
