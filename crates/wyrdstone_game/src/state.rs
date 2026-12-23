@@ -47,11 +47,14 @@ pub const NOTICE_SAVE_READ_ONLY: &str = "save.warning.read_only";
 pub const NOTICE_SAVE_NEWER_VERSION: &str = "save.warning.newer_version";
 /// Notice shown when another page changed the browser save, so saving is suspended.
 pub const NOTICE_SAVE_OTHER_TAB: &str = "save.warning.other_tab";
+/// Notice shown when the browser save cannot be copied, so saving is suspended.
+pub const NOTICE_SAVE_NO_COPY: &str = "save.warning.no_copy";
+/// Notice shown when the browser refuses to store the save.
+pub const NOTICE_SAVE_WRITE_FAILED: &str = "save.warning.write_failed";
 /// Notice shown when the export is refused because another page changed the browser backup.
 #[cfg(any(target_arch = "wasm32", test))]
 pub const NOTICE_BACKUP_OTHER_TAB: &str = "city.panel.backup.other_tab";
 /// Notice shown when an unreadable save was preserved and a fresh city was started.
-#[cfg(not(target_arch = "wasm32"))]
 const NOTICE_UNREADABLE_BACKED_UP: &str = "save.notice.unreadable_backed_up";
 
 /// Notice shown when the export is refused because no progress was loaded.
@@ -74,6 +77,15 @@ pub enum ReadOnlyCause {
         )
     )]
     OtherTab,
+    /// The browser save could not be used, and no copy of it could be kept.
+    #[cfg_attr(
+        not(target_arch = "wasm32"),
+        allow(
+            dead_code,
+            reason = "only the browser build keeps its copies in the browser storage"
+        )
+    )]
+    NotCopied,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -273,9 +285,9 @@ pub struct GameContext {
     pub save_read_only: bool,
     /// Why `save_read_only` is set (never serialized); `None` while saving is allowed.
     pub save_read_only_cause: Option<ReadOnlyCause>,
-    /// True when the read-only session holds real progress (it started from a readable `.bak`,
-    /// or could save until another page changed the browser save), so its state is trustworthy
-    /// enough to export.
+    /// True when the read-only session holds real progress (it started from a readable `.bak`
+    /// or browser backup, or could save until then), so its state is trustworthy enough to
+    /// export.
     save_read_only_has_progress: bool,
     /// True once the primary file is known to be good this session (loaded or written by us),
     /// which is the only time its content may be rotated into the `.bak` copy.
@@ -1235,7 +1247,7 @@ impl GameContext {
     ///
     /// While the existing save is unreadable (`save_read_only`), nothing is written until the
     /// unreadable file has been copied aside. In the browser, nothing is written either once
-    /// another page has changed the save.
+    /// another page has changed the save, or while a save it could not use has no copy.
     pub fn persist(&mut self) {
         // Checked first: on the web, a write does not depend on `save_path`.
         if self.detached {
@@ -1355,7 +1367,8 @@ impl GameContext {
     /// copy fails (the failure is logged).
     ///
     /// In the browser, the replacement is refused, read-only or not, once another page has
-    /// changed the save, and when the save cannot be read.
+    /// changed the save, when the save cannot be read, and when a save this page neither loaded
+    /// nor wrote cannot be copied.
     fn lift_save_read_only(&mut self) -> Result<(), &'static str> {
         #[cfg(any(target_arch = "wasm32", test))]
         if let Some(storage) = self.page_storage() {
@@ -1571,8 +1584,8 @@ impl GameContext {
     /// Resets player progression to a brand-new Saga and persists immediately.
     ///
     /// Returns `false` (nothing changed, notice set) when a newer-version save could not be
-    /// preserved first, or, in the browser, when another page changed the save or it cannot be
-    /// read.
+    /// preserved first, or, in the browser, when another page changed the save, it cannot be
+    /// read, or it cannot be copied.
     pub fn reset_saga(&mut self) -> bool {
         if self.lift_save_read_only().is_err() {
             return false;
@@ -1630,7 +1643,15 @@ impl GameContext {
         self.energy_regen_anchor_unix_secs = now_unix_secs();
         self.has_existing_save = true;
         self.persist();
+        self.announce_kept_copy();
         true
+    }
+
+    /// Tells the player that the save just replaced was copied. Only the browser build does:
+    /// Windows and Android say nothing, as before.
+    pub fn announce_kept_copy(&mut self) {
+        #[cfg(any(target_arch = "wasm32", test))]
+        self.announce_kept_web_copy();
     }
 
     fn apply_loadout_extras(&mut self, session: &mut LevelSession) -> bool {
@@ -2628,6 +2649,7 @@ fn read_only_notice(cause: Option<ReadOnlyCause>) -> &'static str {
     match cause {
         Some(ReadOnlyCause::NewerVersion) => NOTICE_SAVE_NEWER_VERSION,
         Some(ReadOnlyCause::OtherTab) => NOTICE_SAVE_OTHER_TAB,
+        Some(ReadOnlyCause::NotCopied) => NOTICE_SAVE_NO_COPY,
         Some(ReadOnlyCause::Unreadable) | None => NOTICE_SAVE_READ_ONLY,
     }
 }
@@ -3946,6 +3968,14 @@ mod read_only_notice_tests {
         assert_eq!(
             read_only_notice(Some(ReadOnlyCause::OtherTab)),
             NOTICE_SAVE_OTHER_TAB
+        );
+    }
+
+    #[test]
+    fn a_save_which_could_not_be_copied_maps_to_its_notice() {
+        assert_eq!(
+            read_only_notice(Some(ReadOnlyCause::NotCopied)),
+            NOTICE_SAVE_NO_COPY
         );
     }
 

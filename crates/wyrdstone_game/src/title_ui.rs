@@ -20,7 +20,7 @@ use crate::audio::{toggle_mute, BgmTrack, SoundBank};
 use crate::fjord_art::FjordTextures;
 use crate::platform::{HudLayoutMode, SafeAreaInsets};
 use crate::scroll::{PressArm, UiScrollMemory};
-use crate::state::{AppState, GameContext, NOTICE_SAVE_OTHER_TAB};
+use crate::state::{AppState, GameContext, NOTICE_SAVE_OTHER_TAB, NOTICE_SAVE_WRITE_FAILED};
 use crate::theme::*;
 use crate::ui_style::{
     button_shadow, display_font, gold_glow_shadow, panel_shadow, sliced_gold_button_image,
@@ -176,8 +176,10 @@ pub fn cleanup_title_ui(
 ) {
     title_art.0 = None;
     // A notice shown on the Title screen has been seen: do not repeat it on the hub. The
-    // read-only save warning stays until the player restarts.
-    if !ctx.save_read_only {
+    // read-only save warning stays until the player restarts. New Saga leaves this screen as it
+    // saves, so a browser save refused then has not been seen yet.
+    let write_failed = ctx.status_notice_key.as_deref() == Some(NOTICE_SAVE_WRITE_FAILED);
+    if !ctx.save_read_only && !write_failed {
         ctx.status_notice_key = None;
     }
     for entity in &roots {
@@ -1346,6 +1348,26 @@ mod tests {
 
         redraw_with_notice(&mut app, crate::state::NOTICE_SAVE_READ_ONLY);
         assert!(is_drawn(&mut app, crate::state::NOTICE_SAVE_READ_ONLY));
+    }
+
+    #[test]
+    fn only_a_refused_save_is_still_told_after_the_title() {
+        let dir = SaveDir::new("refused_save");
+        let mut app = title_app(&dir);
+        for (key, left) in [
+            (NOTICE_SAVE_WRITE_FAILED, Some(NOTICE_SAVE_WRITE_FAILED)),
+            (crate::state::NOTICE_SAVE_READ_ONLY, None),
+        ] {
+            let world = app.world_mut();
+            world.resource_mut::<GameContext>().status_notice_key = Some(key.to_string());
+
+            world
+                .run_system_once(cleanup_title_ui)
+                .expect("title closes");
+
+            let ctx = world.resource::<GameContext>();
+            assert_eq!(ctx.status_notice_key.as_deref(), left);
+        }
     }
 
     #[test]

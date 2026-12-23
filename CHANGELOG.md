@@ -6,6 +6,8 @@ All notable changes to Wyrdstone are documented in this file.
 
 ### Fixed
 - **Two Browser Tabs**: When the game is open in two browser tabs, a tab left behind no longer overwrites the progress saved by the other one, nor the backup it exported. It stops saving and shows a message that asks you to reload the page. A tab opened before this version is not protected and can still overwrite your save: close it or reload it.
+- **Browser Save Copies**: In the browser, a save that the game cannot read is copied before a new one replaces it, and the game now tells you about it. New Saga and Import Backup also copy a save made by a newer version before they replace it. The last three copies stay in the browser, until you clear the site data. If no copy can be made, for example because the browser storage is full, the save is left as it is and nothing is saved: a message says so.
+- **Full Browser Storage**: In the browser, a message tells you when your progress is not saved because the browser storage is full.
 
 ## [0.3.0] - 2026-12-23
 
