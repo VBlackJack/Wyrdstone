@@ -38,12 +38,6 @@ use wyrdstone_core::{
 /// File name of the primary save inside the platform data directory.
 #[cfg(all(not(target_arch = "wasm32"), not(feature = "dev-capture")))]
 const SAVE_FILE_NAME: &str = "wyrdstone_save.json";
-/// Primary save key in browser `localStorage` on WASM32 web builds.
-#[cfg(target_arch = "wasm32")]
-const WEB_STORAGE_SAVE_KEY: &str = "wyrdstone_save_v5";
-/// Backup save key in browser `localStorage` on WASM32 web builds.
-#[cfg(target_arch = "wasm32")]
-const WEB_STORAGE_BACKUP_KEY: &str = "wyrdstone_backup_v5";
 /// Notice shown when the primary save was unreadable and the `.bak` copy was restored.
 #[cfg(not(target_arch = "wasm32"))]
 const NOTICE_RECOVERED_FROM_BACKUP: &str = "save.notice.recovered_from_backup";
@@ -51,6 +45,11 @@ const NOTICE_RECOVERED_FROM_BACKUP: &str = "save.notice.recovered_from_backup";
 pub const NOTICE_SAVE_READ_ONLY: &str = "save.warning.read_only";
 /// Notice shown when the save was written by a newer game version, so saving is suspended.
 pub const NOTICE_SAVE_NEWER_VERSION: &str = "save.warning.newer_version";
+/// Notice shown when another page changed the browser save, so saving is suspended.
+pub const NOTICE_SAVE_OTHER_TAB: &str = "save.warning.other_tab";
+/// Notice shown when the export is refused because another page changed the browser backup.
+#[cfg(any(target_arch = "wasm32", test))]
+pub const NOTICE_BACKUP_OTHER_TAB: &str = "city.panel.backup.other_tab";
 /// Notice shown when an unreadable save was preserved and a fresh city was started.
 #[cfg(not(target_arch = "wasm32"))]
 const NOTICE_UNREADABLE_BACKED_UP: &str = "save.notice.unreadable_backed_up";
@@ -66,7 +65,21 @@ pub enum ReadOnlyCause {
     Unreadable,
     /// The save file was written by a newer game version.
     NewerVersion,
+    /// The browser save was changed by another page since this one last read or wrote it.
+    #[cfg_attr(
+        not(target_arch = "wasm32"),
+        allow(
+            dead_code,
+            reason = "only the browser build shares its save between pages"
+        )
+    )]
+    OtherTab,
 }
+
+#[cfg(any(target_arch = "wasm32", test))]
+mod web_save;
+#[cfg(any(target_arch = "wasm32", test))]
+pub use web_save::watch_web_save;
 
 /// Top-level scene states.
 #[derive(States, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -250,14 +263,19 @@ pub struct GameContext {
     pub energy_regen_timer: Timer,
     /// Wall-clock instant from which the next endurance point is being earned.
     pub energy_regen_anchor_unix_secs: u64,
+    #[cfg_attr(
+        target_arch = "wasm32",
+        allow(dead_code, reason = "the browser build has no save file")
+    )]
     pub save_path: Option<PathBuf>,
-    /// True while an existing save file could not be read or preserved: writing is suspended
-    /// so the unreadable file is never overwritten.
+    /// True while an existing save file could not be read or preserved, or once another page
+    /// changed the browser save: writing is suspended so that save is never overwritten.
     pub save_read_only: bool,
     /// Why `save_read_only` is set (never serialized); `None` while saving is allowed.
     pub save_read_only_cause: Option<ReadOnlyCause>,
-    /// True when the read-only session started from a readable `.bak` (progress was loaded), so
-    /// its state is trustworthy enough to export.
+    /// True when the read-only session holds real progress (it started from a readable `.bak`,
+    /// or could save until another page changed the browser save), so its state is trustworthy
+    /// enough to export.
     save_read_only_has_progress: bool,
     /// True once the primary file is known to be good this session (loaded or written by us),
     /// which is the only time its content may be rotated into the `.bak` copy.
@@ -280,6 +298,9 @@ pub struct GameContext {
     /// True on a copy made to settle a snapshot (a turn played out, then the board recorded),
     /// which never writes anything.
     detached: bool,
+    /// What this page knows of the browser storage.
+    #[cfg(any(target_arch = "wasm32", test))]
+    web: web_save::WebSave,
     pub rng: StdRng,
 }
 
@@ -376,15 +397,27 @@ impl GameContext {
             Some(LoadOutcome::NotFound) | None => None,
         };
 
+        #[cfg(any(target_arch = "wasm32", test))]
+        #[cfg_attr(
+            not(target_arch = "wasm32"),
+            allow(unused_mut, reason = "only the browser build reads its storage here")
+        )]
+        let mut web = web_save::WebSave::default();
         #[cfg(target_arch = "wasm32")]
-        let loaded_save = load_web_save(
-            &mut save_file_verified,
-            &mut save_read_only,
-            &mut save_read_only_cause,
-            &mut save_read_only_has_progress,
-            &mut status_notice_key,
-            &mut has_unreadable_save,
-        );
+        let loaded_save = match web_save::PageStorage::open() {
+            Some(storage) => {
+                let load = web_save::load(&storage);
+                save_file_verified = load.save_file_verified;
+                save_read_only = load.save_read_only;
+                save_read_only_cause = load.save_read_only_cause;
+                save_read_only_has_progress = load.save_read_only_has_progress;
+                status_notice_key = load.status_notice_key;
+                has_unreadable_save = load.has_unreadable_save;
+                web = load.web;
+                load.saved
+            }
+            None => None,
+        };
 
         let now = now_unix_secs();
         let today = today_day_index();
@@ -514,6 +547,8 @@ impl GameContext {
             won_board_unrecorded: false,
             new_sea_record: false,
             detached: false,
+            #[cfg(any(target_arch = "wasm32", test))]
+            web,
             rng: StdRng::from_entropy(),
         };
         ctx.observe_wall_clock(now);
@@ -1199,7 +1234,8 @@ impl GameContext {
     /// Persists current progression and audio settings to disk atomically.
     ///
     /// While the existing save is unreadable (`save_read_only`), nothing is written until the
-    /// unreadable file has been copied aside.
+    /// unreadable file has been copied aside. In the browser, nothing is written either once
+    /// another page has changed the save.
     pub fn persist(&mut self) {
         // Checked first: on the web, a write does not depend on `save_path`.
         if self.detached {
@@ -1219,25 +1255,15 @@ impl GameContext {
     /// the web build does not have.
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     fn write_save(&mut self, rotate_backup: bool) -> Result<(), String> {
+        #[cfg(any(target_arch = "wasm32", test))]
+        if let Some(storage) = self.page_storage() {
+            return self.write_web_save(&storage);
+        }
         #[cfg(target_arch = "wasm32")]
         {
             if self.save_read_only {
                 self.status_notice_key = self.save_read_only_notice().map(str::to_string);
                 return Err("web save is read-only".to_string());
-            }
-            let Some(storage) = web_local_storage() else {
-                return Ok(());
-            };
-            let json = self
-                .build_save_snapshot()
-                .to_json()
-                .map_err(|e| format!("Failed to serialize web save: {e}"))?;
-            storage
-                .set_item(WEB_STORAGE_SAVE_KEY, &json)
-                .map_err(|_| "Failed to write save to browser localStorage".to_string())?;
-            self.save_file_verified = true;
-            if has_saved_progress(&self.city, self.tutorial_step) {
-                self.has_existing_save = true;
             }
             Ok(())
         }
@@ -1327,7 +1353,14 @@ impl GameContext {
     /// is returned as the error) so nothing is overwritten. An unreadable primary is copied
     /// aside on a best-effort basis: an explicit player reset or import proceeds even if that
     /// copy fails (the failure is logged).
+    ///
+    /// In the browser, the replacement is refused, read-only or not, once another page has
+    /// changed the save, and when the save cannot be read.
     fn lift_save_read_only(&mut self) -> Result<(), &'static str> {
+        #[cfg(any(target_arch = "wasm32", test))]
+        if let Some(storage) = self.page_storage() {
+            self.check_web_replace(&storage)?;
+        }
         if !self.save_read_only {
             return Ok(());
         }
@@ -1402,30 +1435,20 @@ impl GameContext {
 
     /// Exports an atomic JSON backup (`wyrdstone_backup.json` on desktop/Android or browser
     /// `localStorage` on WASM32) and returns the destination identifier string.
-    pub fn export_backup(&self) -> Result<String, &'static str> {
+    pub fn export_backup(&mut self) -> Result<String, &'static str> {
         if self.save_read_only && !self.save_read_only_has_progress {
             // Read-only without a readable `.bak`: no saved progress was loaded, so there is
             // nothing trustworthy to export. A session started from a `.bak` may export it.
             return Err(NOTICE_BACKUP_READ_ONLY);
         }
-        let snapshot = self.build_save_snapshot();
+        #[cfg(any(target_arch = "wasm32", test))]
+        if let Some(storage) = self.page_storage() {
+            return self.export_web_backup(&storage);
+        }
         #[cfg(target_arch = "wasm32")]
         {
-            let Some(storage) = web_local_storage() else {
-                warn!("Wyrdstone backup export unavailable: localStorage inaccessible");
-                return Err("city.panel.backup.error");
-            };
-            let json = snapshot.to_json().map_err(|e| {
-                warn!("Wyrdstone backup serialize failed: {e}");
-                "city.panel.backup.error"
-            })?;
-            storage
-                .set_item(WEB_STORAGE_BACKUP_KEY, &json)
-                .map_err(|_| {
-                    warn!("Wyrdstone backup export failed writing localStorage");
-                    "city.panel.backup.error"
-                })?;
-            Ok(format!("localStorage:{WEB_STORAGE_BACKUP_KEY}"))
+            warn!("Wyrdstone backup export unavailable: localStorage inaccessible");
+            Err("city.panel.backup.error")
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1433,6 +1456,7 @@ impl GameContext {
                 warn!("Wyrdstone backup export unavailable: no accessible backup directory");
                 return Err("city.panel.backup.error");
             };
+            let snapshot = self.build_save_snapshot();
             snapshot.save_to_path(&backup_path).map_err(|e| {
                 warn!("Wyrdstone backup export failed: {e}");
                 "city.panel.backup.error"
@@ -1444,8 +1468,20 @@ impl GameContext {
     /// Imports `wyrdstone_backup.json` (or `localStorage` backup on Web), restoring full player
     /// state and persisting to primary save.
     pub fn import_backup(&mut self) -> Result<(), &'static str> {
-        let saved = load_backup_snapshot(self.save_path.as_deref())?;
-        self.apply_imported_save(saved)
+        #[cfg(any(target_arch = "wasm32", test))]
+        if let Some(storage) = self.page_storage() {
+            return self.import_web_backup(&storage);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            warn!("Wyrdstone backup import unavailable: localStorage inaccessible");
+            Err("city.panel.backup.error")
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let saved = load_backup_snapshot(self.save_path.as_deref())?;
+            self.apply_imported_save(saved)
+        }
     }
 
     fn apply_imported_save(&mut self, saved: SaveData) -> Result<(), &'static str> {
@@ -1535,7 +1571,8 @@ impl GameContext {
     /// Resets player progression to a brand-new Saga and persists immediately.
     ///
     /// Returns `false` (nothing changed, notice set) when a newer-version save could not be
-    /// preserved first.
+    /// preserved first, or, in the browser, when another page changed the save or it cannot be
+    /// read.
     pub fn reset_saga(&mut self) -> bool {
         if self.lift_save_read_only().is_err() {
             return false;
@@ -2530,74 +2567,6 @@ fn load_backup_snapshot(save_path: Option<&std::path::Path>) -> Result<SaveData,
     }
 }
 
-#[cfg(target_arch = "wasm32")]
-fn load_backup_snapshot(_save_path: Option<&std::path::Path>) -> Result<SaveData, &'static str> {
-    let Some(storage) = web_local_storage() else {
-        warn!("Wyrdstone backup import unavailable: localStorage inaccessible");
-        return Err("city.panel.backup.error");
-    };
-    let raw = match storage.get_item(WEB_STORAGE_BACKUP_KEY) {
-        Ok(Some(raw)) => raw,
-        Ok(None) => return Err("city.panel.backup.missing"),
-        Err(_) => {
-            warn!("Wyrdstone backup import failed reading localStorage");
-            return Err("city.panel.backup.error");
-        }
-    };
-    SaveData::from_json_validated(&raw).map_err(|e| {
-        warn!("Wyrdstone backup import failed: {e}");
-        "city.panel.backup.error"
-    })
-}
-
-#[cfg(target_arch = "wasm32")]
-fn web_local_storage() -> Option<web_sys::Storage> {
-    web_sys::window().and_then(|w| w.local_storage().ok().flatten())
-}
-
-#[cfg(target_arch = "wasm32")]
-fn load_web_save(
-    save_file_verified: &mut bool,
-    save_read_only: &mut bool,
-    save_read_only_cause: &mut Option<ReadOnlyCause>,
-    save_read_only_has_progress: &mut bool,
-    status_notice_key: &mut Option<String>,
-    has_unreadable_save: &mut bool,
-) -> Option<SaveData> {
-    let storage = web_local_storage()?;
-    if let Ok(Some(raw)) = storage.get_item(WEB_STORAGE_SAVE_KEY) {
-        match SaveData::from_json_validated(&raw) {
-            Ok(saved) => {
-                *save_file_verified = true;
-                return Some(saved);
-            }
-            Err(err) => {
-                *has_unreadable_save = true;
-                if err.contains("newer version") {
-                    warn!("Wyrdstone web save was written by a newer version: {err}");
-                    *save_read_only = true;
-                    *save_read_only_cause = Some(ReadOnlyCause::NewerVersion);
-                    *status_notice_key = Some(NOTICE_SAVE_NEWER_VERSION.to_string());
-                    if let Ok(Some(bak_raw)) = storage.get_item(WEB_STORAGE_BACKUP_KEY) {
-                        if let Ok(bak) = SaveData::from_json_validated(&bak_raw) {
-                            *save_read_only_has_progress = true;
-                            return Some(bak);
-                        }
-                    }
-                    return None;
-                }
-                warn!("Wyrdstone web save could not be parsed: {err}");
-            }
-        }
-    }
-    if let Ok(Some(bak_raw)) = storage.get_item(WEB_STORAGE_BACKUP_KEY) {
-        if let Ok(bak) = SaveData::from_json_validated(&bak_raw) {
-            return Some(bak);
-        }
-    }
-    None
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 fn resolve_backup_path(save_path: Option<&std::path::Path>) -> Option<PathBuf> {
     #[cfg(not(target_os = "android"))]
@@ -2658,6 +2627,7 @@ pub fn today_day_index() -> u64 {
 fn read_only_notice(cause: Option<ReadOnlyCause>) -> &'static str {
     match cause {
         Some(ReadOnlyCause::NewerVersion) => NOTICE_SAVE_NEWER_VERSION,
+        Some(ReadOnlyCause::OtherTab) => NOTICE_SAVE_OTHER_TAB,
         Some(ReadOnlyCause::Unreadable) | None => NOTICE_SAVE_READ_ONLY,
     }
 }
@@ -2860,6 +2830,7 @@ impl GameContext {
             won_board_unrecorded: false,
             new_sea_record: false,
             detached: false,
+            web: web_save::WebSave::default(),
             rng: StdRng::seed_from_u64(42),
         }
     }
@@ -3970,6 +3941,14 @@ mod read_only_notice_tests {
         assert_eq!(read_only_notice(None), NOTICE_SAVE_READ_ONLY);
     }
 
+    #[test]
+    fn a_save_changed_by_another_tab_maps_to_its_notice() {
+        assert_eq!(
+            read_only_notice(Some(ReadOnlyCause::OtherTab)),
+            NOTICE_SAVE_OTHER_TAB
+        );
+    }
+
     pub(super) struct TempSaveDir {
         pub(super) path: PathBuf,
     }
@@ -4078,6 +4057,7 @@ mod read_only_notice_tests {
             won_board_unrecorded: false,
             new_sea_record: false,
             detached: false,
+            web: web_save::WebSave::default(),
             rng: StdRng::seed_from_u64(42),
         };
 

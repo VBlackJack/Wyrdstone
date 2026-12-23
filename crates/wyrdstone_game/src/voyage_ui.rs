@@ -21,7 +21,7 @@ use crate::fjord_art::{decode_image, FjordTextures};
 use crate::platform::{HudLayoutMode, SafeAreaInsets};
 use crate::runes_art::RuneTextures;
 use crate::scroll::{PressArm, UiScrollMemory};
-use crate::state::{AppState, GameContext};
+use crate::state::{AppState, GameContext, NOTICE_SAVE_OTHER_TAB};
 use crate::theme::*;
 use crate::ui_style::{button_shadow, display_font, modal_shadow, sliced_panel_image, CoverImage};
 use crate::ui_style::{NoButtonScale, ScreenFadeOverlay};
@@ -557,8 +557,11 @@ pub fn handle_voyage(
         screen.stale = true;
     }
     if let Some(key) = ctx.status_notice_key.take() {
-        screen.toast = Some((ctx.data.i18n.t(&key).to_string(), TOAST_SECS));
-        screen.stale = true;
+        // The web build draws the other-tab warning itself, over this screen.
+        if key != NOTICE_SAVE_OTHER_TAB {
+            screen.toast = Some((ctx.data.i18n.t(&key).to_string(), TOAST_SECS));
+            screen.stale = true;
+        }
     }
     // A message that is not drawn yet keeps its whole duration.
     if !screen.stale {
@@ -2671,6 +2674,19 @@ mod tests {
         let line = line.to_string();
         assert!(is_drawn(world, &line), "the notice is not drawn");
         line
+    }
+
+    #[test]
+    fn the_voyage_leaves_the_other_tab_warning_to_the_web_build() {
+        let (mut world, _) = drawn_card();
+        world.resource_mut::<GameContext>().status_notice_key = Some(NOTICE_SAVE_OTHER_TAB.into());
+
+        frame(&mut world, 0.0);
+
+        let ctx = world.resource::<GameContext>();
+        assert!(ctx.status_notice_key.is_none(), "the notice stayed pending");
+        let line = ctx.data.i18n.t(NOTICE_SAVE_OTHER_TAB).to_string();
+        assert!(!is_drawn(&mut world, &line));
     }
 
     #[test]
