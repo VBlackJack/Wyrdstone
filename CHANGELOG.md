@@ -2,12 +2,18 @@
 
 All notable changes to Wyrdstone are documented in this file.
 
-## [Unreleased]
+## [0.2.3] - 2026-12-23
 
 ### Fixed
 - **Unwanted Rune Moves**: On the board, a swipe is measured only from the finger that started it, so a second finger landing, moving or lifting no longer moves a rune held by the first.
 - **Ignored Rune Moves**: A finger resting on the bars and buttons around the board, or landing beside the runes, no longer blocks or drops a move made with another finger.
 - **Voyage Swipes**: On the voyage map, two fingers that touch the screen without swiping no longer change the realm, and a second finger landing during a swipe no longer cancels it or turns the page the wrong way.
+- **Tool Aim**: A tool being aimed is kept when the system cancels the touch, instead of striking.
+- **Swipes from a Selected Rune**: A swipe that starts on the selected rune moves it, and a swipe past the edge of the board deselects the rune instead of leaving it ready to swap at the next tap.
+- **Stray Mouse Moves**: A click no longer continues a drag whose release came while the board was busy.
+- **New Saga**: The confirmation of New Saga ignores a tap that comes less than 0.6 seconds after the one before, so a double tap or a burst of taps no longer erases the progress.
+- **Village Shortcuts**: The shortcut line of the village menu says what `C`, `E` and `G` really do: Harvest, Modes and Clan.
+- **French Browser Messages**: The French error messages of the browser page are written with their accents.
 
 ## [0.2.2] - 2026-12-22
 
