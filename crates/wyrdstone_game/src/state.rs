@@ -27,11 +27,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use wyrdstone_core::save::{LoadOutcome, ReadOnlyResolution};
 use wyrdstone_core::save::{DEFAULT_BGM_VOLUME, DEFAULT_SFX_VOLUME};
 use wyrdstone_core::{
-    last_stand_cost, ActiveTool, BalanceConfig, CityState, DailyBlessing, DailyBountyKind,
-    EndlessDecreeKind, ExpeditionRun, GameDataBundle, GauntletRun, Language, LevelOutcome,
-    LevelSession, OfflineVaultSummary, PlayMode, ResourceBundle, SaveData, VoyageRealmDef,
-    HUB_BUILDING_ID, SKALD_XP_BOARD_WIN, SKALD_XP_BOSS_WIN, SKALD_XP_DAILY_WIN,
-    VICTORY_SKIP_MAX_DETONATIONS,
+    last_stand_cost, ActiveTool, BalanceConfig, CityState, ClearPreview, ClearReport,
+    DailyBlessing, DailyBountyKind, EndlessDecreeKind, ExpeditionRun, GameDataBundle, GauntletRun,
+    Language, LevelOutcome, LevelSession, OfflineVaultSummary, PlayMode, ResourceBundle, SaveData,
+    Turn, TurnStep, VoyageRealmDef, HUB_BUILDING_ID, SKALD_XP_BOARD_WIN, SKALD_XP_BOSS_WIN,
+    SKALD_XP_DAILY_WIN, VICTORY_SKIP_MAX_DETONATIONS,
 };
 
 /// File name of the primary save inside the platform data directory.
@@ -153,6 +153,16 @@ pub enum BoardRecord {
     ResultScreen,
 }
 
+/// The turn being resolved on the running board.
+#[derive(Debug, Clone)]
+struct RunningTurn {
+    turn: Turn,
+    /// Fired boosters of the announced clear, not yet counted by the Endless Decree.
+    uncredited_fired: u32,
+    /// True when playing the turn out wins the board.
+    wins: bool,
+}
+
 /// Shared mutable state across all Wyrdstone scenes.
 #[derive(Resource, Clone)]
 pub struct GameContext {
@@ -246,9 +256,13 @@ pub struct GameContext {
     /// True once a newer-version `.bak` was preserved by `prepare_replace` this session.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     newer_backup_preserved: bool,
-    /// True from the start of a victory celebration until the board is recorded.
+    /// The turn being resolved, owned here so that a snapshot can play it out.
+    running_turn: Option<RunningTurn>,
+    /// True from the start of a victory celebration until the board is recorded. A turn still
+    /// running which wins the board is tracked by `running_turn` instead.
     won_board_unrecorded: bool,
-    /// True on a copy made to settle a snapshot, which never writes anything.
+    /// True on a copy made to settle a snapshot (a turn played out, then the board recorded),
+    /// which never writes anything.
     detached: bool,
     pub rng: StdRng,
 }
@@ -480,6 +494,7 @@ impl GameContext {
             save_file_verified,
             primary_copied_aside,
             newer_backup_preserved,
+            running_turn: None,
             won_board_unrecorded: false,
             detached: false,
             rng: StdRng::from_entropy(),
@@ -544,14 +559,155 @@ impl GameContext {
         }
     }
 
+    /// Takes over a turn which has just announced its first clear. Returns true when playing it
+    /// out wins the board, which the caller must then save. Saves nothing itself.
+    #[must_use]
+    pub fn begin_turn(&mut self, turn: Turn, preview: &ClearPreview) -> bool {
+        // Only the turn, the board and the dice decide the outcome: nothing else is copied.
+        let wins = self.active_session.as_ref().is_some_and(|session| {
+            let mut turn = turn.clone();
+            let mut session = session.clone();
+            let mut rng = self.rng.clone();
+            while turn
+                .advance(&mut session, &self.data.balance, &mut rng)
+                .is_some()
+            {}
+            session.outcome == LevelOutcome::Victory
+        });
+        self.running_turn = Some(RunningTurn {
+            turn,
+            uncredited_fired: preview.fired_boosters.len() as u32,
+            wins,
+        });
+        wins
+    }
+
+    /// Counts for the Endless Decree the boosters fired by the announced clear, once.
+    pub fn credit_fired_boosters(&mut self) {
+        let fired = self
+            .running_turn
+            .as_mut()
+            .map_or(0, |running| std::mem::take(&mut running.uncredited_fired));
+        if fired > 0 {
+            self.city.record_endless_decree_progress(
+                &self.data.quests,
+                EndlessDecreeKind::TriggerBoostersOrFury,
+                fired,
+            );
+        }
+    }
+
+    /// Resolves the next step of the running turn and credits what it cleared. `None` when no
+    /// turn is running, as after a retreat confirmed earlier in the same frame.
+    pub fn advance_turn(&mut self) -> Option<TurnStep> {
+        if self.active_session.is_none() {
+            self.running_turn = None;
+            return None;
+        }
+        self.credit_fired_boosters();
+        let mut running = self.running_turn.take()?;
+        let session = self.active_session.as_mut()?;
+        let step = running
+            .turn
+            .advance(session, &self.data.balance, &mut self.rng);
+        match &step {
+            Some(TurnStep::Cleared(report)) => self.credit_clear(report),
+            Some(TurnStep::ClearPending(preview)) => {
+                running.uncredited_fired = preview.fired_boosters.len() as u32;
+            }
+            _ => {}
+        }
+        if !running.turn.is_finished() {
+            self.running_turn = Some(running);
+        }
+        step
+    }
+
+    /// True while a turn has not reported its end.
+    pub fn has_running_turn(&self) -> bool {
+        self.running_turn.is_some()
+    }
+
+    /// True when the running turn is one the player spent a move on.
+    pub fn turn_consumes_move(&self) -> bool {
+        self.running_turn
+            .as_ref()
+            .is_some_and(|running| running.turn.consumes_turn())
+    }
+
+    /// Credits a committed clear to the stats, the bounties and the Endless Decree.
+    fn credit_clear(&mut self, report: &ClearReport) {
+        self.city.stats.record_clear(report.stats);
+        let today = today_day_index();
+        self.roll_daily_bounties(today);
+        self.city.daily_bounties.record_progress(
+            DailyBountyKind::ClearRunes,
+            report.stats.runes_cleared as u32,
+        );
+        let obstacles = report
+            .step
+            .ice_broken
+            .saturating_add(report.step.chains_broken)
+            .saturating_add(report.step.crates_broken);
+        self.city
+            .daily_bounties
+            .record_progress(DailyBountyKind::ClearObstacles, obstacles);
+        self.city
+            .daily_bounties
+            .record_peak(DailyBountyKind::ReachCombo, report.combo);
+        self.city
+            .daily_bounties
+            .record_progress(DailyBountyKind::EarnScore, report.score_awarded);
+        self.city.record_endless_decree_progress(
+            &self.data.quests,
+            EndlessDecreeKind::ClearRunes,
+            report.stats.runes_cleared as u32,
+        );
+        self.city.record_endless_decree_progress(
+            &self.data.quests,
+            EndlessDecreeKind::EarnScore,
+            report.score_awarded,
+        );
+    }
+
+    /// The game as it stands once a decided win has been recorded, `None` when no win is
+    /// decided. The live game is left alone.
+    fn settled_win(&self) -> Option<GameContext> {
+        let turn_wins = self.running_turn.as_ref().is_some_and(|r| r.wins);
+        if !(turn_wins || self.holds_unrecorded_win()) {
+            return None;
+        }
+        let mut settled = self.clone();
+        settled.detached = true;
+        while settled.advance_turn().is_some() {}
+        if settled.active_session.as_ref()?.outcome != LevelOutcome::Victory {
+            return None;
+        }
+        settled.flush_remaining_bonus_boosters();
+        settled.record_finished_board();
+        Some(settled)
+    }
+
+    /// Forgets the running turn and the unrecorded win. Returns true when a win is dropped
+    /// which the save file may already hold.
+    fn drop_unrecorded_win(&mut self) -> bool {
+        let turn_won = self.running_turn.take().is_some_and(|r| r.wins);
+        let celebrating = std::mem::take(&mut self.won_board_unrecorded);
+        turn_won || celebrating
+    }
+
     /// Settles what the previous board left behind before another one is launched.
     fn prepare_launch(&mut self) {
-        self.won_board_unrecorded = false;
+        let dropped_win = self.drop_unrecorded_win();
         self.bank_active_weekly_run();
         self.forfeit_gauntlet();
         self.defeated_expedition = None;
         self.restore_entropy_rng();
         self.weekly_run = None;
+        // Not every launch saves, and the file must not keep a win the player gave up.
+        if dropped_win {
+            self.persist();
+        }
     }
 
     /// Pays and saves a Weekly medal as soon as its score is reached, so that closing the game
@@ -721,7 +877,7 @@ impl GameContext {
 
     /// Retreats from the running board. Returns what a forfeited Gauntlet paid.
     pub fn abandon_active_session(&mut self) -> Option<(ResourceBundle, u32)> {
-        self.won_board_unrecorded = false;
+        self.drop_unrecorded_win();
         if let Some(session) = self.active_session.take() {
             if session.level.building_id == wyrdstone_core::EXPEDITION_BUILDING_ID {
                 self.active_expedition = None;
@@ -969,13 +1125,10 @@ impl GameContext {
     fn build_save_snapshot(&self) -> SaveData {
         // Neither a Gauntlet run nor a board is saved: the file holds the settled result while
         // the live board goes on, and the next save replaces it, so nothing is paid twice. A
-        // board in its victory celebration is saved as recorded. A Gauntlet or Weekly run is
-        // saved with what a retreat would pay, keeping the win streak: closing is not a retreat.
-        if self.holds_unrecorded_win() {
-            let mut settled = self.clone();
-            settled.detached = true;
-            settled.flush_remaining_bonus_boosters();
-            settled.record_finished_board();
+        // board whose win is decided, by the running turn or in its victory celebration, is
+        // saved as recorded. A Gauntlet or Weekly run is saved with what a retreat would pay,
+        // keeping the win streak: closing is not a retreat.
+        if let Some(settled) = self.settled_win() {
             return settled.build_save_snapshot();
         }
         let mut city = self.city.clone();
@@ -1052,7 +1205,7 @@ impl GameContext {
 
     fn apply_imported_save(&mut self, saved: SaveData) -> Result<(), &'static str> {
         self.lift_save_read_only()?;
-        self.won_board_unrecorded = false;
+        self.drop_unrecorded_win();
         self.data.i18n.set_language(saved.language);
         self.audio_muted = saved.muted;
         self.bgm_volume = if saved.bgm_volume.is_finite() {
@@ -1142,7 +1295,7 @@ impl GameContext {
         if self.lift_save_read_only().is_err() {
             return false;
         }
-        self.won_board_unrecorded = false;
+        self.drop_unrecorded_win();
         self.city = CityState::new(&self.data.balance);
         self.selected_building_id = self
             .data
@@ -1778,7 +1931,7 @@ impl GameContext {
     /// sound: the returned value says what is left for the caller to do.
     pub fn record_finished_board(&mut self) -> BoardRecord {
         // First, even with nothing to record: a save made below must see the live state.
-        self.won_board_unrecorded = false;
+        self.drop_unrecorded_win();
         let finished = self.active_session.as_ref().and_then(|s| match s.outcome {
             LevelOutcome::InProgress => None,
             outcome => Some((
@@ -2442,6 +2595,7 @@ impl GameContext {
             save_file_verified: false,
             primary_copied_aside: false,
             newer_backup_preserved: false,
+            running_turn: None,
             won_board_unrecorded: false,
             detached: false,
             rng: StdRng::seed_from_u64(42),
@@ -3385,6 +3539,103 @@ mod won_board_tests {
         }
     }
 
+    /// A village board one move from victory.
+    fn one_move_from_victory(dir: &TempSaveDir) -> GameContext {
+        let mut ctx = saving_context(dir);
+        let level_id = ctx.data.levels[0].id.clone();
+        ctx.start_level(&level_id).expect("level starts");
+        let session = ctx.active_session.as_mut().expect("a board");
+        let goal = wyrdstone_core::Objective::ReachScore { target: 1 };
+        session.level.objectives = vec![goal.clone()];
+        session.objectives = vec![wyrdstone_core::ObjectiveProgress {
+            objective: goal,
+            done: 0,
+            target: 1,
+        }];
+        ctx
+    }
+
+    /// Starts the move which wins the board.
+    fn start_winning_move(ctx: &mut GameContext) {
+        let session = ctx.active_session.as_mut().expect("a board");
+        let (a, b) = session.board.find_hint_move().expect("a move");
+        let Ok((turn, TurnStep::ClearPending(preview))) = session.begin_swap(a, b) else {
+            panic!("the move starts");
+        };
+        assert!(ctx.begin_turn(turn, &preview), "the turn wins");
+    }
+
+    fn winning_turn(dir: &TempSaveDir) -> GameContext {
+        let mut ctx = one_move_from_victory(dir);
+        start_winning_move(&mut ctx);
+        ctx
+    }
+
+    #[test]
+    fn a_snapshot_during_a_winning_turn_leaves_the_running_game_alone() {
+        let dir = TempSaveDir::new("turn_live");
+        let ctx = winning_turn(&dir);
+        let rng = ctx.rng.clone();
+        let session = format!("{:?}", ctx.active_session);
+        let city = format!("{:?}", ctx.city);
+        let running = format!("{:?}", ctx.running_turn);
+
+        let snapshot = ctx.build_save_snapshot();
+
+        assert_eq!(snapshot.city.stats.total_victories, 1);
+        assert_eq!(ctx.rng, rng);
+        assert_eq!(format!("{:?}", ctx.active_session), session);
+        assert_eq!(format!("{:?}", ctx.city), city);
+        assert_eq!(format!("{:?}", ctx.running_turn), running);
+    }
+
+    #[test]
+    fn a_newer_version_save_is_untouched_by_a_winning_turn() {
+        let dir = TempSaveDir::new("turn_newer");
+        let mut ctx = winning_turn(&dir);
+        std::fs::write(save_file(&dir), "from a newer version").expect("write");
+        ctx.save_read_only = true;
+        ctx.save_read_only_cause = Some(ReadOnlyCause::NewerVersion);
+        ctx.persist();
+        let kept = std::fs::read_to_string(save_file(&dir)).expect("read");
+        assert_eq!(kept, "from a newer version");
+    }
+
+    #[test]
+    fn a_dropped_winning_turn_is_not_paid_by_a_later_save() {
+        type Drop = fn(&mut GameContext);
+        let drops: [(&str, Drop); 5] = [
+            ("turn_abandon", |ctx| {
+                ctx.abandon_active_session();
+            }),
+            ("turn_import", |ctx| {
+                ctx.import_backup().expect("import");
+            }),
+            ("turn_reset", |ctx| assert!(ctx.reset_saga())),
+            ("turn_launch", |ctx| {
+                let level_id = ctx.data.levels[0].id.clone();
+                ctx.start_level(&level_id).expect("level starts");
+            }),
+            ("turn_record", |ctx| {
+                ctx.record_finished_board();
+            }),
+        ];
+        for (name, drop_turn) in drops {
+            let dir = TempSaveDir::new(name);
+            let mut ctx = one_move_from_victory(&dir);
+            ctx.export_backup().expect("a backup from before the win");
+            start_winning_move(&mut ctx);
+            ctx.persist();
+            assert_eq!(read_save(&dir).city.stats.total_victories, 1, "{name}");
+
+            drop_turn(&mut ctx);
+
+            assert!(!ctx.has_running_turn(), "{name}");
+            ctx.persist();
+            assert_eq!(read_save(&dir).city.stats.total_victories, 0, "{name}");
+        }
+    }
+
     #[test]
     fn a_newer_version_save_is_untouched_by_a_won_board() {
         let dir = TempSaveDir::new("won_newer");
@@ -3561,6 +3812,7 @@ mod read_only_notice_tests {
             save_file_verified: false,
             primary_copied_aside: false,
             newer_backup_preserved: false,
+            running_turn: None,
             won_board_unrecorded: false,
             detached: false,
             rng: StdRng::seed_from_u64(42),

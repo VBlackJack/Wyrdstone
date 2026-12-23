@@ -53,7 +53,7 @@ use std::collections::{HashMap, HashSet};
 use wyrdstone_core::{
     format_patron_desc, weekly_medal_name_key, weekly_medal_reward, ActiveTool, Booster, Cell,
     CellPos, ClearPreview, DailyBountyKind, I18nCatalog, LevelOutcome, LevelSession,
-    ResourceBundle, Turn, TurnStep,
+    ResourceBundle, TurnStep,
 };
 
 pub(super) const PARTICLES_PER_CLEARED_TILE: usize = 9;
@@ -436,16 +436,15 @@ pub enum BoardAnimPhase {
         elapsed: f32,
         duration: f32,
     },
-    /// The turn is carried by every resolving phase and is never dropped before it reports its end.
+    /// The turn of every resolving phase is held by `GameContext`, which keeps it until it
+    /// reports its end or the board is given up.
     SuperComboCharge {
-        turn: Turn,
         preview: ClearPreview,
         elapsed: f32,
         duration: f32,
         beams_spawned: bool,
     },
     Clearing {
-        turn: Turn,
         preview: ClearPreview,
         cleared_set: HashSet<CellPos>,
         elapsed: f32,
@@ -453,7 +452,6 @@ pub enum BoardAnimPhase {
         particles_spawned: bool,
     },
     Falling {
-        turn: Turn,
         moves: HashMap<CellPos, i32>,
         elapsed: f32,
         duration: f32,
@@ -1450,7 +1448,7 @@ fn start_tool_turn(
     ctx: &mut GameContext,
     tool: ActiveTool,
     cell: CellPos,
-) -> Result<(Turn, ClearPreview), ToolStartError> {
+) -> Result<ClearPreview, ToolStartError> {
     let valid = ctx
         .active_session
         .as_ref()
@@ -1468,7 +1466,11 @@ fn start_tool_turn(
         .as_mut()
         .map(|session| session.begin_tool(tool, cell))
     {
-        Some(Ok((turn, TurnStep::ClearPending(preview)))) => Ok((turn, preview)),
+        Some(Ok((turn, TurnStep::ClearPending(preview)))) => {
+            // Not saved here: the three callers save right after, which sees the turn.
+            let _ = ctx.begin_turn(turn, &preview);
+            Ok(preview)
+        }
         _ => Err(ToolStartError::Invalid),
     }
 }
@@ -1597,8 +1599,11 @@ fn execute_patron_fury(
         let cleared_set: HashSet<CellPos> = preview.prepared.cells.iter().copied().collect();
         let clear_dur = ctx_ref.anim_duration(ctx_ref.data.balance.clear_anim_seconds);
         input_state.selected = None;
+        // After the Fury bounty, Decree and tip above, so that the file holds them too.
+        if ctx_ref.begin_turn(turn, &preview) {
+            ctx_ref.persist();
+        }
         input_state.phase = BoardAnimPhase::Clearing {
-            turn,
             preview,
             cleared_set,
             elapsed: 0.0,
@@ -1797,7 +1802,7 @@ pub fn handle_match3_hud_buttons(
             if let Some(cell) = input_state.kbd_cursor {
                 if let Some(tool) = ctx.armed_tool {
                     match start_tool_turn(&mut ctx, tool, cell) {
-                        Ok((turn, preview)) => {
+                        Ok(preview) => {
                             let (cols, rows) = ctx
                                 .active_session
                                 .as_ref()
@@ -1826,7 +1831,6 @@ pub fn handle_match3_hud_buttons(
                             input_state.dirty_hud = true;
                             haptics.send(HapticEvent(HapticKind::BoosterBlast));
                             input_state.phase = BoardAnimPhase::Clearing {
-                                turn,
                                 preview,
                                 cleared_set,
                                 elapsed: 0.0,
@@ -2787,7 +2791,7 @@ pub fn handle_board_pointer_input(
                     input_state.dirty_hud = true;
                 }
                 match start_tool_turn(&mut ctx, tool, cell) {
-                    Ok((turn, preview)) => {
+                    Ok(preview) => {
                         ctx.armed_tool = None;
                         ctx.persist();
                         input_state.undo_snapshot = None;
@@ -2810,7 +2814,6 @@ pub fn handle_board_pointer_input(
                         input_state.dirty_hud = true;
                         haptics.send(HapticEvent(HapticKind::BoosterBlast));
                         input_state.phase = BoardAnimPhase::Clearing {
-                            turn,
                             preview,
                             cleared_set,
                             elapsed: 0.0,
@@ -2850,7 +2853,7 @@ pub fn handle_board_pointer_input(
                 }
                 if let Some(tool) = ctx.armed_tool {
                     match start_tool_turn(&mut ctx, tool, cell) {
-                        Ok((turn, preview)) => {
+                        Ok(preview) => {
                             ctx.armed_tool = None;
                             ctx.persist();
                             input_state.undo_snapshot = None;
@@ -2873,7 +2876,6 @@ pub fn handle_board_pointer_input(
                             input_state.dirty_hud = true;
                             haptics.send(HapticEvent(HapticKind::BoosterBlast));
                             input_state.phase = BoardAnimPhase::Clearing {
-                                turn,
                                 preview,
                                 cleared_set,
                                 elapsed: 0.0,
