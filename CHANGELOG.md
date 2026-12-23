@@ -2,14 +2,14 @@
 
 All notable changes to Wyrdstone are documented in this file.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-23
 
 ### Added
 - **Calm Sea**: A board with unlimited moves and no defeat, found in the Modes drawer. It pays nothing, remembers your longest cascade and how many runes you cleared, and is kept for later when you leave.
 - **Survival**: Make a few moves last: cascades give some back, up to a maximum that shrinks as you play. Your score decides the spoils and the medal. A run costs Endurance to start; if you leave it, it is kept and resumed for free.
 
 ### Changed
-- **Save Format**: The save format is now version 6. v0.2.3 opens a save written by this version in read-only mode, on an empty village or on a copy kept from before the update, and does not save what you play there. Do not reset, import or export a backup in v0.2.3: a reset or an import replaces your save (the newer one is copied aside first), and an export overwrites your backup file.
+- **Save Format**: The save format is now version 6. v0.2.3 opens a save written by this version in read-only mode, on an empty village or on a copy kept from before the update, and does not save what you play there. Do not reset, import or export a backup in v0.2.3: a reset or an import replaces your save (the newer one is copied aside first), and an export can overwrite your backup file. On Android, going back to v0.2.3 requires uninstalling, which deletes your progress and your backup file.
 
 ### Fixed
 - **Wins Kept on Close**: A win decided by a move is saved as soon as that move lands, so closing the game while the last runes fall no longer loses it. A close during the short slide of the swap itself still loses the move.
