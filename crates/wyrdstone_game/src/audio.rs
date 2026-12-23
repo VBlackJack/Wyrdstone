@@ -629,7 +629,8 @@ fn encode_pcm16_wav(samples: &[f32], sample_rate: u32) -> Vec<u8> {
 /// app comes back. A muted track keeps a zero volume, so resuming it is always safe and keeps a
 /// later unmute audible.
 ///
-/// Known limitation: an in-progress Match-3 board is not persisted, only the city state.
+/// Known limitation: only the Calm Sea and Survival boards are persisted while in progress. Any
+/// other Match-3 board is not; the file holds the city state.
 pub fn handle_app_lifecycle(
     mut events: EventReader<AppLifecycle>,
     mut ctx: ResMut<GameContext>,

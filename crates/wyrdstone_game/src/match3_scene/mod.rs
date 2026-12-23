@@ -41,7 +41,7 @@ use crate::fjord_art::FjordTextures;
 use crate::platform::{HapticEvent, HapticKind, HudLayoutMode, SafeAreaInsets};
 use crate::runes_art::RuneTextures;
 use crate::scroll::{point_inside_node, PressArm, UiScrollMemory};
-use crate::state::{ActiveModal, AppState, GameContext, WeeklyReceipt};
+use crate::state::{ActiveModal, AppState, EndlessExit, GameContext, WeeklyReceipt};
 use crate::theme::*;
 use crate::vfx_art::{VfxTextures, BOARD_FRAME_SLICE_PX};
 use crate::voyage_ui::RealmBackdrops;
@@ -52,8 +52,8 @@ use bevy::window::{MonitorSelection, WindowMode};
 use std::collections::{HashMap, HashSet};
 use wyrdstone_core::{
     format_patron_desc, weekly_medal_name_key, weekly_medal_reward, ActiveTool, Booster, Cell,
-    CellPos, ClearPreview, DailyBountyKind, I18nCatalog, LevelOutcome, LevelSession,
-    ResourceBundle, TurnStep,
+    CellPos, ClearPreview, DailyBountyKind, EndlessMode, I18nCatalog, LevelOutcome, LevelSession,
+    PatronGod, ResourceBundle, TurnStep,
 };
 
 pub(super) const PARTICLES_PER_CLEARED_TILE: usize = 9;
@@ -67,6 +67,8 @@ pub(super) const SANCTUARY_EMBER_HALF_W_RATIO: f32 = 0.48;
 /// Ember rise band half height as a fraction of the window height.
 pub(super) const SANCTUARY_EMBER_HALF_H_RATIO: f32 = 0.52;
 pub(super) const HINT_IDLE_SECS: f32 = 5.0;
+/// Sooner than this, a second tap on "New sea" is not taken for a confirmation.
+const RESTART_CONFIRM_MIN_SECS: f32 = 0.5;
 /// Moves left at or below which the moves counter switches to its warning style.
 pub(super) const LOW_MOVES_THRESHOLD: u32 = 3;
 pub(super) const FLOATING_TEXT_LIFETIME_SECS: f32 = 0.85;
@@ -168,6 +170,18 @@ pub struct Match3BossHpFill;
 /// Marker on the Ragnarok Overdrive gauge / banner text for in-place updates.
 #[derive(Component)]
 pub struct Match3OverdriveText;
+
+/// Small text under the Survival move count.
+#[derive(Component)]
+pub struct Match3SurvivalNoteText;
+
+/// Longest cascade shown on a Calm Sea.
+#[derive(Component)]
+pub struct Match3SeaRecordText;
+
+/// Pill around the longest cascade, hidden while there is none.
+#[derive(Component)]
+pub struct Match3SeaRecordPill;
 
 /// Marker on the bottom HUD tooltip/hint text so hovering tools/Fury updates in-place.
 #[derive(Component)]
@@ -513,6 +527,8 @@ pub struct Match3InputState {
     pub confirm_retreat: bool,
     pub confirm_loki_shuffle: bool,
     pub confirm_restart: bool,
+    /// When the restart was asked for, in seconds since the start of the game.
+    confirm_restart_at: f32,
     pub skip_valhalla: bool,
     /// The end-of-level move bonus popup was already shown.
     pub valhalla_bonus_shown: bool,
@@ -566,7 +582,10 @@ impl Match3InputState {
         self.is_idle()
             && !self.undo_used
             && self.undo_snapshot.is_some()
-            && ctx.active_session.as_ref().map(|s| s.outcome) == Some(LevelOutcome::InProgress)
+            && ctx
+                .active_session
+                .as_ref()
+                .is_some_and(|s| s.outcome == LevelOutcome::InProgress && s.endless.is_none())
     }
 }
 
@@ -688,6 +707,20 @@ pub fn setup_match3_scene(
                 &mut input_state,
             );
             spawn_board_static_sprites(&mut commands, session, &textures, &vfx, &input_state);
+            // A Survival run which starts now is told its one rule.
+            if let Some(run) = session
+                .endless
+                .filter(|run| session.is_survival() && run.moves_played == 0)
+            {
+                anim::spawn_board_toast(
+                    &mut commands,
+                    ctx.data.i18n.t_fmt(
+                        "match3.survival.rule",
+                        &[("every", run.tuning.moves_per_max_loss.to_string())],
+                    ),
+                    &input_state,
+                );
+            }
             spawn_board_sprites(
                 &mut commands,
                 session,
@@ -1452,7 +1485,7 @@ fn start_tool_turn(
     let valid = ctx
         .active_session
         .as_ref()
-        .filter(|s| s.outcome == LevelOutcome::InProgress)
+        .filter(|s| s.outcome == LevelOutcome::InProgress && s.endless.is_none())
         .and_then(|s| s.board.prepare_tool_step(tool, cell))
         .is_some();
     if !valid {
@@ -1511,7 +1544,7 @@ fn execute_loki_shuffle(
     let can_shuffle = ctx
         .active_session
         .as_ref()
-        .is_some_and(|s| s.outcome == LevelOutcome::InProgress);
+        .is_some_and(|s| s.outcome == LevelOutcome::InProgress && s.endless.is_none());
     if !can_shuffle {
         return;
     }
@@ -1568,19 +1601,26 @@ fn execute_patron_fury(
     else {
         return;
     };
-    ctx_ref.roll_daily_bounties(crate::state::today_day_index());
-    ctx_ref
-        .city
-        .daily_bounties
-        .record_progress(DailyBountyKind::TriggerFury, 1);
-    let s = &mut *ctx_ref;
-    s.city.record_endless_decree_progress(
-        &s.data.quests,
-        wyrdstone_core::EndlessDecreeKind::TriggerBoostersOrFury,
-        1,
-    );
+    // A Calm Sea feeds nothing.
+    if !ctx_ref
+        .active_session
+        .as_ref()
+        .is_some_and(LevelSession::is_calm_sea)
+    {
+        ctx_ref.roll_daily_bounties(crate::state::today_day_index());
+        ctx_ref
+            .city
+            .daily_bounties
+            .record_progress(DailyBountyKind::TriggerFury, 1);
+        let s = &mut *ctx_ref;
+        s.city.record_endless_decree_progress(
+            &s.data.quests,
+            wyrdstone_core::EndlessDecreeKind::TriggerBoostersOrFury,
+            1,
+        );
+    }
     // Someone who has cast Fury needs no tip about its button.
-    s.city.seen_fury_tip = true;
+    ctx_ref.city.seen_fury_tip = true;
     input_state.undo_snapshot = None;
     input_state.clear_hint();
     play_sfx(commands, sound_bank, SfxKind::FuryUnleash);
@@ -1601,7 +1641,7 @@ fn execute_patron_fury(
         input_state.selected = None;
         // After the Fury bounty, Decree and tip above, so that the file holds them too.
         if ctx_ref.begin_turn(turn, &preview) {
-            ctx_ref.persist();
+            ctx_ref.save_move();
         }
         input_state.phase = BoardAnimPhase::Clearing {
             preview,
@@ -1627,6 +1667,46 @@ fn execute_patron_fury(
             );
         }
         input_state.dirty_board = true;
+        // No turn lands later to keep it on an endless board.
+        ctx_ref.save_move();
+    }
+}
+
+/// What the Fury of the patron does on this board. An endless board has its own rules: a Calm
+/// Sea pays no spoils and counts no moves, Survival caps both and places its own number of Loki
+/// boosters.
+fn fury_desc(ctx: &GameContext, session: &LevelSession) -> String {
+    let i18n = &ctx.data.i18n;
+    let survival = &ctx.data.balance.survival;
+    let mut tuning = ctx.data.balance.session;
+    if session.is_survival() {
+        tuning.loki_fury_boosters = survival.loki_fury_boosters;
+    }
+    let runes = || ("count", tuning.freya_fury_max_runes.to_string());
+    match (session.endless.map(|run| run.mode), session.patron) {
+        (Some(EndlessMode::CalmSea), PatronGod::Freya) => {
+            i18n.t_fmt("patron.freya.desc_calm_sea", &[runes()])
+        }
+        (Some(EndlessMode::CalmSea), PatronGod::Odin) => {
+            i18n.t("patron.odin.desc_calm_sea").to_string()
+        }
+        (Some(EndlessMode::Survival), PatronGod::Freya) => i18n.t_fmt(
+            "patron.freya.desc_survival",
+            &[
+                runes(),
+                ("pct", tuning.freya_fury_resource_pct.to_string()),
+                ("max", survival.max_fury_resource_bonus_pct.to_string()),
+            ],
+        ),
+        (Some(EndlessMode::Survival), PatronGod::Loki) => i18n.t_fmt(
+            "patron.loki.desc_survival",
+            &[("count", tuning.loki_fury_boosters.to_string())],
+        ),
+        (Some(EndlessMode::Survival), PatronGod::Odin) => i18n.t_fmt(
+            "patron.odin.desc_survival",
+            &[("moves", tuning.odin_fury_extra_moves.to_string())],
+        ),
+        _ => format_patron_desc(i18n, session.patron, &tuning),
     }
 }
 
@@ -1669,7 +1749,7 @@ pub fn handle_match3_hud_buttons(
     selection_markers: Query<Entity, With<SelectionMarker>>,
     kbd_markers: Query<Entity, With<KeyboardCursorMarker>>,
     mut tooltip_q: Query<(&mut Text, &mut Node), With<Match3TooltipText>>,
-    (touches, mut prev_hover_tip): (Res<Touches>, Local<Option<String>>),
+    (touches, mut prev_hover_tip, time): (Res<Touches>, Local<Option<String>>, Res<Time>),
     (buttons, all_buttons): (
         Query<(Entity, &Interaction, &Match3UiAction), Changed<Interaction>>,
         Query<(&Interaction, &Match3UiAction)>,
@@ -1938,7 +2018,10 @@ pub fn handle_match3_hud_buttons(
         if keys.just_pressed(kc)
             && input_state.is_idle()
             && ctx.active_modal != ActiveModal::Help
-            && !ctx.active_session.as_ref().is_some_and(|s| s.is_trial)
+            && !ctx
+                .active_session
+                .as_ref()
+                .is_some_and(|s| !s.offers_tools())
         {
             if ctx.city.tools.count(tool) > 0 {
                 input_state.confirm_retreat = false;
@@ -1989,9 +2072,9 @@ pub fn handle_match3_hud_buttons(
                 Match3UiAction::SelectTool(tool) => {
                     Some(ctx.data.i18n.t(tool_hint_key(tool)).to_string())
                 }
-                Match3UiAction::TriggerFury => ctx.active_session.as_ref().map(|s| {
-                    format_patron_desc(&ctx.data.i18n, s.patron, &ctx.data.balance.session)
-                }),
+                Match3UiAction::TriggerFury => {
+                    ctx.active_session.as_ref().map(|s| fury_desc(&ctx, s))
+                }
                 _ => None,
             }
         });
@@ -2032,6 +2115,41 @@ pub fn handle_match3_hud_buttons(
             Match3UiAction::Retreat => {
                 if matches!(input_state.phase, BoardAnimPhase::VictoryCelebration { .. }) {
                     continue;
+                }
+                // An endless board is kept: one tap leaves it.
+                if ctx
+                    .active_session
+                    .as_ref()
+                    .is_some_and(|s| s.endless.is_some())
+                {
+                    input_state.buffered_swap = None;
+                    input_state.phase = BoardAnimPhase::Idle;
+                    ctx.active_modal = ActiveModal::None;
+                    scroll_mem.modal_offset_y = 0.0;
+                    match ctx.leave_endless_board() {
+                        EndlessExit::Result => {
+                            anim::finalize_level_transition(
+                                &mut commands,
+                                &mut ctx,
+                                &sound_bank,
+                                &mut input_state,
+                                &mut next_state,
+                            );
+                        }
+                        EndlessExit::Village => {
+                            match ctx.save_read_only_notice() {
+                                // Nothing was written: the board is not said to be kept.
+                                Some(key) => ctx.status_notice_key = Some(key.to_string()),
+                                None => {
+                                    ctx.celebration_message =
+                                        Some(ctx.data.i18n.t("match3.endless.kept").to_string());
+                                    ctx.celebration_timer_secs = FORFEIT_NOTICE_SECS;
+                                }
+                            }
+                            next_state.set(AppState::FjordCity);
+                        }
+                    }
+                    return;
                 }
                 if !input_state.confirm_retreat {
                     input_state.confirm_retreat = true;
@@ -2111,6 +2229,14 @@ pub fn handle_match3_hud_buttons(
                 input_state.dirty_hud = true;
             }
             Match3UiAction::ToggleDrawer(drawer) => {
+                if drawer == Match3Drawer::Tools
+                    && ctx
+                        .active_session
+                        .as_ref()
+                        .is_some_and(|s| !s.offers_tools())
+                {
+                    continue;
+                }
                 input_state.confirm_retreat = false;
                 input_state.confirm_loki_shuffle = false;
                 scroll_mem.modal_offset_y = 0.0;
@@ -2200,8 +2326,19 @@ pub fn handle_match3_hud_buttons(
                 let is_trial_now = ctx.active_session.as_ref().is_some_and(|s| s.is_trial);
                 if !is_trial_now && !input_state.confirm_restart {
                     input_state.confirm_restart = true;
+                    input_state.confirm_restart_at = time.elapsed_secs();
                     play_sfx(&mut commands, &sound_bank, SfxKind::Swap);
                     input_state.dirty_hud = true;
+                    continue;
+                }
+                // A sea is meant to be kept: a double tap does not answer the question.
+                let is_calm_sea = ctx.active_session.as_ref().is_some_and(|s| s.is_calm_sea());
+                if is_calm_sea
+                    && time.elapsed_secs() - input_state.confirm_restart_at
+                        < RESTART_CONFIRM_MIN_SECS
+                {
+                    // An early tap restarts the wait, so a burst of taps never replaces it.
+                    input_state.confirm_restart_at = time.elapsed_secs();
                     continue;
                 }
                 input_state.confirm_restart = false;
@@ -2261,9 +2398,7 @@ pub fn handle_match3_hud_buttons(
                     .map(|s| s.can_trigger_fury())
                     .unwrap_or(false);
                 if !ready {
-                    if let Some(patron) = ctx.active_session.as_ref().map(|s| s.patron) {
-                        let txt =
-                            format_patron_desc(&ctx.data.i18n, patron, &ctx.data.balance.session);
+                    if let Some(txt) = ctx.active_session.as_ref().map(|s| fury_desc(&ctx, s)) {
                         answer_in_tooltip(&mut tooltip_q, &mut input_state, txt);
                     }
                     haptics.send(HapticEvent(HapticKind::Error));
@@ -2274,7 +2409,12 @@ pub fn handle_match3_hud_buttons(
                 }
             }
             Match3UiAction::SelectTool(tool) => {
-                if !input_state.is_idle() {
+                if !input_state.is_idle()
+                    || ctx
+                        .active_session
+                        .as_ref()
+                        .is_some_and(|s| !s.offers_tools())
+                {
                     continue;
                 }
                 if ctx.city.tools.count(tool) == 0 {
@@ -4217,4 +4357,6 @@ mod press_tests {
         let mjolnir: Pick = |a| matches!(a, Match3UiAction::SelectTool(ActiveTool::Mjolnir));
         assert_answer_survives_the_redraw(&mut app, mjolnir, &answer);
     }
+
+    mod endless;
 }

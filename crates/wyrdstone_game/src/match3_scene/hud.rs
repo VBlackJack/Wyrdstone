@@ -19,7 +19,8 @@
 use super::{
     FuryReadyPulse, LowMovesPulse, Match3BossHpFill, Match3BossHpText, Match3BottomHudBar,
     Match3Cleanup, Match3ComboText, Match3FuryFill, Match3FuryText, Match3HudBar, Match3HudRoot,
-    Match3MovesText, Match3ObjectiveText, Match3OverdriveText, Match3ScoreText, Match3TimerText,
+    Match3MovesText, Match3ObjectiveText, Match3OverdriveText, Match3ScoreText,
+    Match3SeaRecordPill, Match3SeaRecordText, Match3SurvivalNoteText, Match3TimerText,
     Match3TooltipText, Match3TopHudBar, Match3UiAction, LOW_MOVES_THRESHOLD,
 };
 use crate::audio::SoundBank;
@@ -37,9 +38,9 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::ui::{FocusPolicy, RelativeCursorPosition};
 use wyrdstone_core::{
-    weekly_medal_for_score, weekly_medal_name_key, ActiveTool, BlitzMedal, BossState, I18nCatalog,
-    LevelSession, Objective, ObjectiveProgress, RuneType, WEEKLY_GOLD_MEDAL,
-    WEEKLY_MEDAL_THRESHOLDS,
+    weekly_medal_for_score, weekly_medal_name_key, ActiveTool, BlitzMedal, BossState, EndlessMode,
+    EndlessRun, I18nCatalog, LevelSession, Objective, ObjectiveProgress, RuneType,
+    WEEKLY_GOLD_MEDAL, WEEKLY_MEDAL_THRESHOLDS,
 };
 
 /// Keyboard hints are shown on desktop only, where they may sit below body size.
@@ -57,11 +58,65 @@ fn moves_label(i18n: &I18nCatalog, session: &LevelSession) -> String {
             "match3.blitz.multiplier",
             &[("mult", session.blitz_multiplier.to_string())],
         )
+    } else if session.is_calm_sea() {
+        // A Calm Sea has no move count: the box names the mode.
+        i18n.t("endless.calm_sea.name").to_string()
+    } else if let Some(max) = session.survival_max_moves() {
+        i18n.t_fmt(
+            "match3.hud.moves_max",
+            &[
+                ("moves", session.moves_left.to_string()),
+                ("max", max.to_string()),
+            ],
+        )
     } else {
         i18n.t_fmt(
             "match3.hud.moves",
             &[("moves", session.moves_left.to_string())],
         )
+    }
+}
+
+/// True when the moves left are worth an alarm. A Survival run which holds its maximum is only
+/// alarming at its last move; a Calm Sea and a Blitz run count no moves.
+pub(super) fn low_moves(session: &LevelSession) -> bool {
+    if session.is_blitz || session.is_calm_sea() {
+        return false;
+    }
+    let few = session.moves_left <= LOW_MOVES_THRESHOLD;
+    match session.survival_max_moves() {
+        Some(max) => session.moves_left <= 1 || (few && session.moves_left < max),
+        None => few,
+    }
+}
+
+/// Small text under the Survival move count: when the maximum drops next, or the way out when the
+/// moves are few and the Fury gauge is full.
+fn survival_note(i18n: &I18nCatalog, session: &LevelSession) -> Option<String> {
+    let swaps = session.swaps_until_max_drops()?;
+    Some(
+        if session.moves_left <= LOW_MOVES_THRESHOLD && session.can_trigger_fury() {
+            i18n.t("match3.hud.free_fury").to_string()
+        } else {
+            i18n.t_fmt("match3.hud.max_drops", &[("swaps", swaps.to_string())])
+        },
+    )
+}
+
+/// The record shown in place of an objective on a Calm Sea.
+fn sea_record_label(ctx: &GameContext) -> String {
+    ctx.data.i18n.t_fmt(
+        "match3.hud.best_cascade",
+        &[("combo", ctx.city.endless.best_sea_cascade.to_string())],
+    )
+}
+
+/// The pill keeps its place while there is no record, so that the first one moves nothing.
+fn sea_pill_visibility(ctx: &GameContext) -> Visibility {
+    if ctx.city.endless.best_sea_cascade == 0 {
+        Visibility::Hidden
+    } else {
+        Visibility::Inherited
     }
 }
 
@@ -83,7 +138,7 @@ fn objective_label_for_session(
     prog: &ObjectiveProgress,
     is_compact: bool,
 ) -> String {
-    if session.is_blitz {
+    if session.has_medals() {
         let medal = BlitzMedal::from_score(session.score, &session.blitz_tuning);
         return match medal.next_target(&session.blitz_tuning) {
             Some((next_medal, target)) => i18n.t_fmt(
@@ -254,7 +309,7 @@ pub struct HudShape {
 }
 
 fn ftue_coach_key(total_victories: u32, session: &LevelSession) -> Option<&'static str> {
-    if total_victories > 0 || session.is_trial || session.is_blitz {
+    if total_victories > 0 || session.is_trial || session.is_blitz || session.endless.is_some() {
         return None;
     }
     // A full Fury gauge has its own one-time bubble, see `fury_tip`.
@@ -306,8 +361,13 @@ pub(super) fn hud_shape(
     };
     let boss = session.boss.as_ref();
     HudShape {
-        low_moves: !session.is_blitz && session.moves_left <= LOW_MOVES_THRESHOLD,
-        projected_stars: projected_stars(session, tuning),
+        low_moves: low_moves(session),
+        // No stars are drawn on an endless board, so they never ask for a redraw.
+        projected_stars: if session.endless.is_some() {
+            0
+        } else {
+            projected_stars(session, tuning)
+        },
         has_boss: boss.is_some(),
         boss_phase2: boss.is_some_and(|b| b.is_phase2()),
         boss_hit_flash: boss.is_some_and(|b| b.last_damage_dealt > 0),
@@ -322,7 +382,7 @@ pub(super) fn hud_shape(
         is_trial: session.is_trial,
         blitz_multiplier: session.blitz_multiplier,
         blitz_frozen: session.blitz_freeze_secs > 0.0,
-        blitz_medal: if session.is_blitz {
+        blitz_medal: if session.has_medals() {
             BlitzMedal::from_score(session.score, &session.blitz_tuning)
         } else {
             BlitzMedal::None
@@ -346,6 +406,8 @@ type HudTextItems = (
     Option<&'static Match3FuryText>,
     Option<&'static Match3BossHpText>,
     Option<&'static Match3OverdriveText>,
+    Option<&'static Match3SurvivalNoteText>,
+    Option<&'static Match3SeaRecordText>,
 );
 
 type HudTextFilter = Or<(
@@ -356,6 +418,8 @@ type HudTextFilter = Or<(
     With<Match3FuryText>,
     With<Match3BossHpText>,
     With<Match3OverdriveText>,
+    With<Match3SurvivalNoteText>,
+    With<Match3SeaRecordText>,
 )>;
 
 const FURY_GAUGE_HEIGHT_PX: f32 = 5.0;
@@ -375,6 +439,7 @@ pub struct HudTextQueries<'w, 's> {
     boss_hp_fills:
         Query<'w, 's, &'static mut Node, (With<Match3BossHpFill>, Without<Match3FuryFill>)>,
     fury_fills: Query<'w, 's, &'static mut Node, (With<Match3FuryFill>, Without<Match3BossHpFill>)>,
+    sea_pills: Query<'w, 's, &'static mut Visibility, With<Match3SeaRecordPill>>,
 }
 
 impl HudTextQueries<'_, '_> {
@@ -386,7 +451,8 @@ impl HudTextQueries<'_, '_> {
         };
         let i18n = &ctx.data.i18n;
         let weakness_mult = ctx.data.balance.boss.weakness_multiplier;
-        for (mut text, moves, score, objective, combo, fury, boss_hp, overdrive) in &mut self.texts
+        for (mut text, moves, score, objective, combo, fury, boss_hp, overdrive, note, sea) in
+            &mut self.texts
         {
             let label = if moves.is_some() {
                 moves_label(i18n, session)
@@ -412,11 +478,24 @@ impl HudTextQueries<'_, '_> {
                 }
             } else if overdrive.is_some() {
                 overdrive_label(i18n, session)
+            } else if note.is_some() {
+                match survival_note(i18n, session) {
+                    Some(label) => label,
+                    None => continue,
+                }
+            } else if sea.is_some() {
+                sea_record_label(ctx)
             } else {
                 continue;
             };
             if text.0 != label {
                 text.0 = label;
+            }
+        }
+        let pill_target = sea_pill_visibility(ctx);
+        for mut visibility in &mut self.sea_pills {
+            if *visibility != pill_target {
+                *visibility = pill_target;
             }
         }
         let fury_target = Val::Percent(fury_charge_pct(session));
@@ -469,7 +548,7 @@ fn spawn_moves_score_overdrive(
     let i18n = &ctx.data.i18n;
     let vertical = hud_mode.uses_side_rails();
     let is_mobile = hud_mode.is_mobile();
-    let low_moves = !session.is_blitz && session.moves_left <= LOW_MOVES_THRESHOLD;
+    let low_moves = low_moves(session);
     let hot_blitz = session.is_blitz && session.blitz_multiplier >= 4;
     let mut moves_box = stats.spawn((
         Node {
@@ -551,7 +630,22 @@ fn spawn_moves_score_overdrive(
                     ..default()
                 },
             ));
+        } else if let Some(note) = survival_note(i18n, session) {
+            mbox.spawn((
+                Match3SurvivalNoteText,
+                Text::new(note),
+                TextFont {
+                    font_size: FONT_SMALL,
+                    ..default()
+                },
+                TextColor(COLOR_ACCENT_TEAL_TEXT),
+                Node {
+                    margin: UiRect::left(Val::Px(6.0)),
+                    ..default()
+                },
+            ));
         } else if !session.is_blitz
+            && session.endless.is_none()
             && session.boss.is_none()
             && session.level.building_id != wyrdstone_core::expedition::EXPEDITION_BUILDING_ID
         {
@@ -926,6 +1020,39 @@ fn spawn_objectives_or_boss(
                 }
             });
         });
+    } else if session.is_calm_sea() {
+        objs.spawn((
+            Match3SeaRecordPill,
+            sea_pill_visibility(ctx),
+            Node {
+                width: if uses_rails {
+                    Val::Percent(100.0)
+                } else {
+                    Val::Auto
+                },
+                padding: if is_mobile {
+                    UiRect::axes(Val::Px(7.0), Val::Px(3.0))
+                } else {
+                    UiRect::axes(Val::Px(9.0), Val::Px(6.0))
+                },
+                border: UiRect::all(Val::Px(1.5)),
+                ..default()
+            },
+            BackgroundColor(COLOR_PANEL_CARD),
+            BorderColor(COLOR_PANEL_BORDER),
+            BorderRadius::all(Val::Px(8.0)),
+        ))
+        .with_children(|pill| {
+            pill.spawn((
+                Match3SeaRecordText,
+                Text::new(sea_record_label(ctx)),
+                TextFont {
+                    font_size: if is_compact { FONT_SMALL } else { FONT_BODY },
+                    ..default()
+                },
+                TextColor(COLOR_TEXT_PRIMARY),
+            ));
+        });
     } else {
         for (obj_idx, prog) in session.objectives.iter().enumerate() {
             let icon_opt = match &prog.objective {
@@ -1166,6 +1293,7 @@ fn spawn_utility_buttons(
     undo_used: bool,
     confirm_retreat: bool,
     show_hint_btn: bool,
+    endless: bool,
 ) {
     if show_hint_btn {
         row.spawn((
@@ -1193,46 +1321,49 @@ fn spawn_utility_buttons(
             ));
         });
     }
-    let mut undo_btn = row.spawn((
-        Button,
-        Match3UiAction::Undo,
-        Node {
-            padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
-            min_height: Val::Px(MIN_TOUCH_TARGET_PX),
-            min_width: Val::Px(MIN_TOUCH_TARGET_PX),
-            justify_content: JustifyContent::Center,
-            align_items: AlignItems::Center,
-            ..default()
-        },
-        BackgroundColor(if can_undo {
-            COLOR_ACCENT_TEAL
-        } else {
-            COLOR_BUTTON_DISABLED
-        }),
-        BorderRadius::all(Val::Px(6.0)),
-    ));
-    if !can_undo {
-        undo_btn.insert(NoButtonScale);
-    }
-    undo_btn.with_children(|btn| {
-        let undo_lbl = if undo_used {
-            i18n.t("match3.hud.undo_used")
-        } else {
-            i18n.t("match3.hud.undo_ready")
-        };
-        btn.spawn((
-            Text::new(undo_lbl),
-            TextFont {
-                font_size: FONT_SMALL,
+    // An endless board offers no Undo.
+    if !endless {
+        let mut undo_btn = row.spawn((
+            Button,
+            Match3UiAction::Undo,
+            Node {
+                padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
+                min_height: Val::Px(MIN_TOUCH_TARGET_PX),
+                min_width: Val::Px(MIN_TOUCH_TARGET_PX),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
                 ..default()
             },
-            TextColor(if can_undo {
-                COLOR_TEXT_ON_ACCENT
+            BackgroundColor(if can_undo {
+                COLOR_ACCENT_TEAL
             } else {
-                COLOR_TEXT_MUTED
+                COLOR_BUTTON_DISABLED
             }),
+            BorderRadius::all(Val::Px(6.0)),
         ));
-    });
+        if !can_undo {
+            undo_btn.insert(NoButtonScale);
+        }
+        undo_btn.with_children(|btn| {
+            let undo_lbl = if undo_used {
+                i18n.t("match3.hud.undo_used")
+            } else {
+                i18n.t("match3.hud.undo_ready")
+            };
+            btn.spawn((
+                Text::new(undo_lbl),
+                TextFont {
+                    font_size: FONT_SMALL,
+                    ..default()
+                },
+                TextColor(if can_undo {
+                    COLOR_TEXT_ON_ACCENT
+                } else {
+                    COLOR_TEXT_MUTED
+                }),
+            ));
+        });
+    }
 
     row.spawn((
         Button,
@@ -1263,6 +1394,12 @@ fn spawn_utility_buttons(
         Button,
         Match3UiAction::Retreat,
         Node {
+            // Without Undo this button would sit alone in a grid row: it takes the whole row.
+            grid_column: if endless {
+                GridPlacement::span(2)
+            } else {
+                GridPlacement::default()
+            },
             padding: UiRect::axes(Val::Px(12.0), Val::Px(6.0)),
             min_height: Val::Px(MIN_TOUCH_TARGET_PX),
             min_width: Val::Px(MIN_TOUCH_TARGET_PX),
@@ -1271,7 +1408,10 @@ fn spawn_utility_buttons(
             border: UiRect::all(Val::Px(if confirm_retreat { 1.5 } else { 0.0 })),
             ..default()
         },
-        BackgroundColor(if confirm_retreat {
+        BackgroundColor(if endless {
+            // Leaving keeps the board: nothing is at stake.
+            COLOR_PANEL_CARD
+        } else if confirm_retreat {
             Color::srgb(0.92, 0.20, 0.22)
         } else {
             COLOR_ACCENT_CRIMSON
@@ -1281,7 +1421,9 @@ fn spawn_utility_buttons(
     ))
     .with_children(|btn| {
         btn.spawn((
-            Text::new(if confirm_retreat {
+            Text::new(if endless {
+                i18n.t("match3.hud.leave")
+            } else if confirm_retreat {
                 i18n.t("match3.hud.retreat_confirm")
             } else {
                 i18n.t("match3.hud.back")
@@ -1485,6 +1627,53 @@ fn spawn_fury_card(
     });
 }
 
+/// What an endless board is played for and how it ends, in the pause window.
+fn spawn_endless_rules_card(body: &mut ChildBuilder, i18n: &I18nCatalog, run: EndlessRun) {
+    let (name_key, rules) = match run.mode {
+        EndlessMode::CalmSea => (
+            "endless.calm_sea.name",
+            i18n.t("match3.pause.rules_calm_sea").to_string(),
+        ),
+        EndlessMode::Survival => (
+            "endless.survival.name",
+            i18n.t_fmt(
+                "match3.pause.rules_survival",
+                &[("every", run.tuning.moves_per_max_loss.to_string())],
+            ),
+        ),
+    };
+    body.spawn((
+        Node {
+            flex_direction: FlexDirection::Column,
+            row_gap: Val::Px(4.0),
+            padding: UiRect::all(Val::Px(10.0)),
+            border: UiRect::all(Val::Px(1.0)),
+            ..default()
+        },
+        BackgroundColor(COLOR_PANEL_CARD),
+        BorderColor(COLOR_PANEL_BORDER),
+        BorderRadius::all(Val::Px(RADIUS_MD)),
+    ))
+    .with_children(|card| {
+        card.spawn((
+            Text::new(i18n.t(name_key)),
+            TextFont {
+                font_size: FONT_BODY,
+                ..default()
+            },
+            TextColor(COLOR_ACCENT_GOLD),
+        ));
+        card.spawn((
+            Text::new(rules),
+            TextFont {
+                font_size: FONT_SMALL,
+                ..default()
+            },
+            TextColor(COLOR_TEXT_PRIMARY),
+        ));
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_tools_section(
     row: &mut ChildBuilder,
@@ -1555,6 +1744,9 @@ fn spawn_tools_section(
             hud_mode,
             ctx.colorblind_mode,
         );
+    }
+    if !session.offers_tools() {
+        return;
     }
 
     let tools = [
@@ -1715,6 +1907,8 @@ fn spawn_tooltip_section(
             } else {
                 AlignItems::Center
             },
+            // A long description wraps inside its rail instead of running out on both sides.
+            max_width: Val::Percent(100.0),
             ..default()
         })
         .with_children(|tip_row| {
@@ -1737,6 +1931,7 @@ fn spawn_tooltip_section(
                     } else {
                         Display::None
                     },
+                    max_width: Val::Percent(100.0),
                     ..default()
                 },
             ));
@@ -1922,7 +2117,10 @@ pub(super) fn spawn_match3_hud(
                                 } else {
                                     "match3.hud.section.objectives"
                                 };
-                                spawn_section_header(top_sec, fjord_art, i18n.t(sec_key));
+                                // A Calm Sea has no objective, and its record names itself.
+                                if !session.is_calm_sea() {
+                                    spawn_section_header(top_sec, fjord_art, i18n.t(sec_key));
+                                }
                                 top_sec
                                     .spawn(Node {
                                         flex_direction: FlexDirection::Column,
@@ -2004,6 +2202,7 @@ pub(super) fn spawn_match3_hud(
                                     undo_used,
                                     confirm_retreat,
                                     !in_valhalla,
+                                    session.endless.is_some(),
                                 );
                             });
                             spawn_hud_divider(hdr);
@@ -2052,31 +2251,36 @@ pub(super) fn spawn_match3_hud(
                                             hud_mode,
                                             ctx.colorblind_mode,
                                         );
-                                        spawn_hud_divider(top_sec);
+                                        if session.offers_tools() {
+                                            spawn_hud_divider(top_sec);
+                                        }
                                     }
-                                    spawn_section_header(
-                                        top_sec,
-                                        fjord_art,
-                                        i18n.t("match3.hud.section.arsenal"),
-                                    );
-                                    top_sec
-                                        .spawn(Node {
-                                            flex_direction: FlexDirection::Column,
-                                            row_gap: Val::Px(6.0),
-                                            align_items: AlignItems::Stretch,
-                                            ..default()
-                                        })
-                                        .with_children(|tools_col| {
-                                            spawn_tools_section(
-                                                tools_col,
-                                                ctx,
-                                                session,
-                                                fjord_art,
-                                                textures,
-                                                hud_mode,
-                                                confirm_loki_shuffle,
-                                            );
-                                        });
+                                    // A Trial has its hint and restart there.
+                                    if session.endless.is_none() {
+                                        spawn_section_header(
+                                            top_sec,
+                                            fjord_art,
+                                            i18n.t("match3.hud.section.arsenal"),
+                                        );
+                                        top_sec
+                                            .spawn(Node {
+                                                flex_direction: FlexDirection::Column,
+                                                row_gap: Val::Px(6.0),
+                                                align_items: AlignItems::Stretch,
+                                                ..default()
+                                            })
+                                            .with_children(|tools_col| {
+                                                spawn_tools_section(
+                                                    tools_col,
+                                                    ctx,
+                                                    session,
+                                                    fjord_art,
+                                                    textures,
+                                                    hud_mode,
+                                                    confirm_loki_shuffle,
+                                                );
+                                            });
+                                    }
                                 });
                             spawn_scrollbar_track(scroll_row, ScrollPanelKind::RightRail);
                         });
@@ -2098,7 +2302,11 @@ pub(super) fn spawn_match3_hud(
                                 false,
                             );
                             foot.spawn((
-                                Text::new(i18n.t("match3.hud.shortcuts_hint")),
+                                Text::new(i18n.t(if session.endless.is_some() {
+                                    "match3.hud.shortcuts_hint_endless"
+                                } else {
+                                    "match3.hud.shortcuts_hint"
+                                })),
                                 TextFont {
                                     font_size: FONT_SMALL - KEYCAP_SHRINK_PX,
                                     ..default()
@@ -2307,53 +2515,55 @@ pub(super) fn spawn_match3_hud(
                                     hud_mode,
                                     ctx.colorblind_mode,
                                 );
-                                let tools_bg = if tool_armed {
-                                    COLOR_ACCENT_GOLD
-                                } else if tools_open {
-                                    COLOR_ACCENT_TEAL
-                                } else {
-                                    COLOR_PANEL_CARD
-                                };
-                                let tools_fg = if tool_armed {
-                                    COLOR_TEXT_DARK
-                                } else if tools_open {
-                                    COLOR_TEXT_ON_ACCENT
-                                } else {
-                                    COLOR_TEXT_PRIMARY
-                                };
-                                col.spawn((
-                                    Button,
-                                    Match3UiAction::ToggleDrawer(super::Match3Drawer::Tools),
-                                    Node {
-                                        width: Val::Percent(100.0),
-                                        padding: UiRect::axes(Val::Px(8.0), Val::Px(6.0)),
-                                        min_height: Val::Px(MIN_TOUCH_TARGET_PX),
-                                        justify_content: JustifyContent::Center,
-                                        align_items: AlignItems::Center,
-                                        border: UiRect::all(Val::Px(1.5)),
-                                        ..default()
-                                    },
-                                    BackgroundColor(tools_bg),
-                                    BorderColor(if tool_armed || tools_open {
+                                if session.offers_tools() {
+                                    let tools_bg = if tool_armed {
                                         COLOR_ACCENT_GOLD
+                                    } else if tools_open {
+                                        COLOR_ACCENT_TEAL
                                     } else {
-                                        COLOR_PANEL_BORDER
-                                    }),
-                                    BorderRadius::all(Val::Px(8.0)),
-                                ))
-                                .with_children(|btn| {
-                                    btn.spawn((
-                                        Text::new(i18n.t_fmt(
-                                            "match3.hud.tools_drawer",
-                                            &[("count", total_tools.to_string())],
-                                        )),
-                                        TextFont {
-                                            font_size: FONT_SMALL,
+                                        COLOR_PANEL_CARD
+                                    };
+                                    let tools_fg = if tool_armed {
+                                        COLOR_TEXT_DARK
+                                    } else if tools_open {
+                                        COLOR_TEXT_ON_ACCENT
+                                    } else {
+                                        COLOR_TEXT_PRIMARY
+                                    };
+                                    col.spawn((
+                                        Button,
+                                        Match3UiAction::ToggleDrawer(super::Match3Drawer::Tools),
+                                        Node {
+                                            width: Val::Percent(100.0),
+                                            padding: UiRect::axes(Val::Px(8.0), Val::Px(6.0)),
+                                            min_height: Val::Px(MIN_TOUCH_TARGET_PX),
+                                            justify_content: JustifyContent::Center,
+                                            align_items: AlignItems::Center,
+                                            border: UiRect::all(Val::Px(1.5)),
                                             ..default()
                                         },
-                                        TextColor(tools_fg),
-                                    ));
-                                });
+                                        BackgroundColor(tools_bg),
+                                        BorderColor(if tool_armed || tools_open {
+                                            COLOR_ACCENT_GOLD
+                                        } else {
+                                            COLOR_PANEL_BORDER
+                                        }),
+                                        BorderRadius::all(Val::Px(8.0)),
+                                    ))
+                                    .with_children(|btn| {
+                                        btn.spawn((
+                                            Text::new(i18n.t_fmt(
+                                                "match3.hud.tools_drawer",
+                                                &[("count", total_tools.to_string())],
+                                            )),
+                                            TextFont {
+                                                font_size: FONT_SMALL,
+                                                ..default()
+                                            },
+                                            TextColor(tools_fg),
+                                        ));
+                                    });
+                                }
                             }
 
                             col.spawn((
@@ -2542,6 +2752,7 @@ pub(super) fn spawn_match3_hud(
                             undo_used,
                             confirm_retreat,
                             !in_valhalla,
+                            session.endless.is_some(),
                         );
                     });
 
@@ -2683,7 +2894,11 @@ pub(super) fn spawn_match3_hud(
                             })
                             .with_children(|tbox| {
                                 tbox.spawn((
-                                    Text::new(i18n.t("match3.pause.title")),
+                                    Text::new(i18n.t(if session.endless.is_some() {
+                                        "match3.pause.title_endless"
+                                    } else {
+                                        "match3.pause.title"
+                                    })),
                                     display_font(
                                         fjord_art,
                                         if is_mobile {
@@ -2760,13 +2975,18 @@ pub(super) fn spawn_match3_hud(
                                         == wyrdstone_core::GAUNTLET_BUILDING_ID;
                                     let has_energy =
                                         ctx.city.energy >= ctx.data.balance.energy_cost_per_level;
-                                    let blocked_key = if is_daily {
+                                    let blocked_key = if session.is_survival() {
+                                        None
+                                    } else if is_daily {
                                         Some("match3.pause.restart_blocked.daily")
                                     } else if is_exp {
                                         Some("match3.pause.restart_blocked.expedition")
                                     } else if is_gauntlet {
                                         Some("match3.pause.restart_blocked.gauntlet")
-                                    } else if !session.is_trial && !has_energy {
+                                    } else if !session.is_trial
+                                        && !session.is_calm_sea()
+                                        && !has_energy
+                                    {
                                         Some("match3.pause.restart_blocked.energy")
                                     } else {
                                         None
@@ -2801,7 +3021,13 @@ pub(super) fn spawn_match3_hud(
                                                 ))
                                                 .with_children(|btn| {
                                                     btn.spawn((
-                                                        Text::new(i18n.t("match3.pause.resume")),
+                                                        Text::new(i18n.t(
+                                                            if session.endless.is_some() {
+                                                                "match3.pause.resume_endless"
+                                                            } else {
+                                                                "match3.pause.resume"
+                                                            },
+                                                        )),
                                                         TextFont {
                                                             font_size: FONT_SMALL,
                                                             ..default()
@@ -2809,7 +3035,9 @@ pub(super) fn spawn_match3_hud(
                                                         TextColor(COLOR_TEXT_ON_ACCENT),
                                                     ));
                                                 });
-                                            if blocked_key.is_some() {
+                                            if session.is_survival() {
+                                                // A run cannot be restarted: it is left or ends.
+                                            } else if blocked_key.is_some() {
                                                 // Not a button: the reason is spelled out below.
                                                 act_row
                                                     .spawn((
@@ -2836,7 +3064,14 @@ pub(super) fn spawn_match3_hud(
                                                         ));
                                                     });
                                             } else {
-                                                let r_lbl = if confirm_restart {
+                                                let r_lbl = if session.is_calm_sea() {
+                                                    i18n.t(if confirm_restart {
+                                                        "match3.pause.new_sea_confirm"
+                                                    } else {
+                                                        "match3.pause.new_sea"
+                                                    })
+                                                    .to_string()
+                                                } else if confirm_restart {
                                                     i18n.t("match3.hud.restart_confirm").to_string()
                                                 } else if session.is_trial {
                                                     i18n.t("match3.hud.restart").to_string()
@@ -2901,6 +3136,10 @@ pub(super) fn spawn_match3_hud(
                                             },
                                             TextColor(COLOR_TEXT_MUTED),
                                         ));
+                                    }
+
+                                    if let Some(run) = session.endless {
+                                        spawn_endless_rules_card(body, i18n, run);
                                     }
 
                                     spawn_active_buffs_card(body, i18n, session);
@@ -3101,7 +3340,11 @@ pub(super) fn spawn_match3_hud(
                                     });
 
                                     crate::city_ui::modals::spawn_help_topic_cards(
-                                        body, i18n, fjord_art, vfx,
+                                        body,
+                                        i18n,
+                                        fjord_art,
+                                        vfx,
+                                        session.endless.is_some(),
                                     );
                                 });
                             spawn_scrollbar_track(scroll_row, ScrollPanelKind::Modal);
@@ -3307,53 +3550,55 @@ fn spawn_portrait_bottom_dock(
                         );
                     });
 
-                    let tools_bg = if tool_armed {
-                        COLOR_ACCENT_GOLD
-                    } else if tools_open {
-                        COLOR_ACCENT_TEAL
-                    } else {
-                        COLOR_PANEL_CARD
-                    };
-                    let tools_fg = if tool_armed {
-                        COLOR_TEXT_DARK
-                    } else if tools_open {
-                        COLOR_TEXT_ON_ACCENT
-                    } else {
-                        COLOR_TEXT_PRIMARY
-                    };
-                    row.spawn((
-                        Button,
-                        Match3UiAction::ToggleDrawer(super::Match3Drawer::Tools),
-                        Node {
-                            padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
-                            min_height: Val::Px(MIN_TOUCH_TARGET_PX),
-                            min_width: Val::Px(MIN_TOUCH_TARGET_PX),
-                            justify_content: JustifyContent::Center,
-                            align_items: AlignItems::Center,
-                            border: UiRect::all(Val::Px(1.5)),
-                            ..default()
-                        },
-                        BackgroundColor(tools_bg),
-                        BorderColor(if tool_armed || tools_open {
+                    if session.offers_tools() {
+                        let tools_bg = if tool_armed {
                             COLOR_ACCENT_GOLD
+                        } else if tools_open {
+                            COLOR_ACCENT_TEAL
                         } else {
-                            COLOR_PANEL_BORDER
-                        }),
-                        BorderRadius::all(Val::Px(8.0)),
-                    ))
-                    .with_children(|btn| {
-                        btn.spawn((
-                            Text::new(i18n.t_fmt(
-                                "match3.hud.tools_drawer",
-                                &[("count", total_tools.to_string())],
-                            )),
-                            TextFont {
-                                font_size: FONT_SMALL,
+                            COLOR_PANEL_CARD
+                        };
+                        let tools_fg = if tool_armed {
+                            COLOR_TEXT_DARK
+                        } else if tools_open {
+                            COLOR_TEXT_ON_ACCENT
+                        } else {
+                            COLOR_TEXT_PRIMARY
+                        };
+                        row.spawn((
+                            Button,
+                            Match3UiAction::ToggleDrawer(super::Match3Drawer::Tools),
+                            Node {
+                                padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
+                                min_height: Val::Px(MIN_TOUCH_TARGET_PX),
+                                min_width: Val::Px(MIN_TOUCH_TARGET_PX),
+                                justify_content: JustifyContent::Center,
+                                align_items: AlignItems::Center,
+                                border: UiRect::all(Val::Px(1.5)),
                                 ..default()
                             },
-                            TextColor(tools_fg),
-                        ));
-                    });
+                            BackgroundColor(tools_bg),
+                            BorderColor(if tool_armed || tools_open {
+                                COLOR_ACCENT_GOLD
+                            } else {
+                                COLOR_PANEL_BORDER
+                            }),
+                            BorderRadius::all(Val::Px(8.0)),
+                        ))
+                        .with_children(|btn| {
+                            btn.spawn((
+                                Text::new(i18n.t_fmt(
+                                    "match3.hud.tools_drawer",
+                                    &[("count", total_tools.to_string())],
+                                )),
+                                TextFont {
+                                    font_size: FONT_SMALL,
+                                    ..default()
+                                },
+                                TextColor(tools_fg),
+                            ));
+                        });
+                    }
                 }
 
                 row.spawn((
@@ -3424,6 +3669,10 @@ fn spawn_mobile_drawer_overlay(
 
     let title_key = match active_drawer {
         super::Match3Drawer::Tools => "match3.hud.drawer_tools_title",
+        // An endless board is no raid.
+        super::Match3Drawer::Actions | super::Match3Drawer::None if session.endless.is_some() => {
+            "match3.hud.menu_drawer"
+        }
         super::Match3Drawer::Actions | super::Match3Drawer::None => {
             "match3.hud.drawer_actions_title"
         }
@@ -3635,26 +3884,28 @@ fn spawn_mobile_drawer_overlay(
                                     false,
                                 ));
                             }
-                            let undo_lbl = if undo_used {
-                                i18n.t("match3.hud.undo_used")
-                            } else {
-                                i18n.t("match3.hud.undo_short")
-                            };
-                            action_btns.push((
-                                undo_lbl.to_string(),
-                                Match3UiAction::Undo,
-                                if can_undo {
-                                    COLOR_ACCENT_TEAL
+                            if session.endless.is_none() {
+                                let undo_lbl = if undo_used {
+                                    i18n.t("match3.hud.undo_used")
                                 } else {
-                                    COLOR_BUTTON_DISABLED
-                                },
-                                if can_undo {
-                                    COLOR_TEXT_ON_ACCENT
-                                } else {
-                                    COLOR_TEXT_MUTED
-                                },
-                                !can_undo,
-                            ));
+                                    i18n.t("match3.hud.undo_short")
+                                };
+                                action_btns.push((
+                                    undo_lbl.to_string(),
+                                    Match3UiAction::Undo,
+                                    if can_undo {
+                                        COLOR_ACCENT_TEAL
+                                    } else {
+                                        COLOR_BUTTON_DISABLED
+                                    },
+                                    if can_undo {
+                                        COLOR_TEXT_ON_ACCENT
+                                    } else {
+                                        COLOR_TEXT_MUTED
+                                    },
+                                    !can_undo,
+                                ));
+                            }
                             action_btns.push((
                                 i18n.t("match3.hud.pause_short").to_string(),
                                 Match3UiAction::ToggleHelp,
@@ -3752,13 +4003,17 @@ fn spawn_mobile_drawer_overlay(
                                 ));
                             }
                             action_btns.push((
-                                if confirm_retreat {
+                                if session.endless.is_some() {
+                                    i18n.t("match3.hud.leave").to_string()
+                                } else if confirm_retreat {
                                     i18n.t("match3.hud.retreat_confirm").to_string()
                                 } else {
                                     i18n.t("match3.hud.back").to_string()
                                 },
                                 Match3UiAction::Retreat,
-                                if confirm_retreat {
+                                if session.endless.is_some() {
+                                    COLOR_PANEL_CARD
+                                } else if confirm_retreat {
                                     Color::srgb(0.92, 0.20, 0.22)
                                 } else {
                                     COLOR_ACCENT_CRIMSON

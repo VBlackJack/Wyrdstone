@@ -22,23 +22,26 @@
 //! never moved: the window cursor position is set for the duration of one frame and cleared
 //! before the window backend looks at it.
 //!
-//! One scenario also judges the save file. `dev-capture` gives the game no save path, so that
-//! scenario alone points it at a scratch directory under the system temporary directory, on a
-//! board whose objective any legal move meets. The path is cleared and the directory removed
-//! when it ends, and every other scenario fails if it finds a path or that directory.
+//! Three scenarios also judge the save file: a winning swipe on a board whose objective any
+//! legal move meets, a swipe on a Calm Sea, and a Survival run left for the village and resumed
+//! from there. `dev-capture` gives the game no save path, so each of them alone points it at a
+//! scratch directory under the system temporary directory. The path is cleared and the
+//! directory removed when it ends, and every other scenario fails if it finds a path or that
+//! directory.
 
 use super::{
     cell_to_world, world_to_cell, BoardAnimPhase, Match3BottomHudBar, Match3Drawer, Match3HudBar,
     Match3InputState, Match3TopHudBar, Match3UiAction,
 };
 use crate::capture::{install_profile, start_level, voyage_progress, Profile};
+use crate::city_ui::{CityAction, CityDrawer};
 use crate::state::{ActiveModal, AppState, GameContext};
 use bevy::input::mouse::MouseButtonInput;
 use bevy::input::touch::{TouchInput, TouchPhase};
 use bevy::input::{ButtonState, InputSystem};
 use bevy::math::DVec2;
 use bevy::prelude::*;
-use bevy::ui::UiStack;
+use bevy::ui::{CalculatedClip, UiStack};
 use bevy::window::{PrimaryWindow, WindowResizeConstraints};
 use bevy::winit::{UpdateMode, WinitSettings};
 use rand::rngs::StdRng;
@@ -48,7 +51,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 use wyrdstone_core::save::SaveData;
-use wyrdstone_core::{ActiveTool, CellPos, Objective, ObjectiveProgress};
+use wyrdstone_core::{ActiveTool, CellPos, EndlessMode, Objective, ObjectiveProgress, SavedBoard};
 
 /// The village board every touch scenario is played on: enough moves for ten swipes.
 const LEVEL_ID: &str = "forge_1";
@@ -72,6 +75,14 @@ const SCRATCH_SAVE_FILE: &str = "save.json";
 const CASCADE_WAIT_LIMIT_SECS: f32 = 5.0;
 /// A wait of no extra frame: the next step runs on the very next frame.
 const NEXT_FRAME: u32 = 0;
+/// Drags tried to bring a button of a scrolled panel into view.
+const SCROLL_TRIES: u32 = 6;
+/// Share of the height of a scrolled panel crossed by one drag.
+const SCROLL_DRAG_SHARE: f32 = 0.5;
+/// Windows or drawers which may have to be opened, one after the other, to reach Leave.
+const LEAVE_DEPTH: u32 = 2;
+/// Finger used to reach the buttons which leave a board and resume it.
+const BUTTON_FINGER: u64 = 20;
 
 /// Frames spent in `Boot` so every scenario starts from a clean scene.
 const BOOT_FRAMES: u32 = 4;
@@ -146,9 +157,11 @@ enum Scenario {
     SwipeChain,
     Voyage,
     SavedWin,
+    SavedSea,
+    ResumedRun,
 }
 
-const SCENARIOS: [Scenario; 16] = [
+const SCENARIOS: [Scenario; 18] = [
     Scenario::Swipe,
     Scenario::TapTap,
     Scenario::TapThenSwipe,
@@ -165,6 +178,8 @@ const SCENARIOS: [Scenario; 16] = [
     Scenario::SwipeChain,
     Scenario::Voyage,
     Scenario::SavedWin,
+    Scenario::SavedSea,
+    Scenario::ResumedRun,
 ];
 
 impl Scenario {
@@ -186,6 +201,8 @@ impl Scenario {
             Self::SwipeChain => "11 ten swipes in a row",
             Self::Voyage => "12 voyage swipe and two resting fingers",
             Self::SavedWin => "13 a winning swipe is in the save while the runes fall",
+            Self::SavedSea => "14 a Calm Sea swipe is in the save while the runes fall",
+            Self::ResumedRun => "15 a Survival run left and resumed is unchanged",
         }
     }
 }
@@ -341,7 +358,11 @@ fn can_write_a_save(world: &World) -> bool {
 
 /// Ends the current scenario and forgets what it left queued.
 fn close(run: &mut PlayRun, world: &mut World, mut verdict: Verdict) {
-    if run.sized && matches!(SCENARIOS[run.scenario], Scenario::SavedWin) {
+    let saves = matches!(
+        SCENARIOS[run.scenario],
+        Scenario::SavedWin | Scenario::SavedSea | Scenario::ResumedRun
+    );
+    if run.sized && saves {
         drop_scratch_save(world);
         if can_write_a_save(world) {
             verdict = Verdict::Fail("the scratch save outlived its scenario".into());
@@ -592,7 +613,7 @@ fn opening(scenario: Scenario) -> Vec<Step> {
                 } else {
                     start_board(&mut ctx, scenario);
                     if ctx.active_session.is_none() {
-                        return Next::End(Verdict::Fail(format!("{LEVEL_ID} did not start")));
+                        return Next::End(Verdict::Fail("the board did not start".into()));
                     }
                     AppState::Match3
                 }
@@ -621,7 +642,12 @@ fn start_board(ctx: &mut GameContext, scenario: Scenario) {
                 ctx.city.tools.grant_one(ARMED_TOOL);
             }
         }
-        start_level(ctx, LEVEL_ID);
+        match scenario {
+            // A refused start leaves no session, which the caller reports.
+            Scenario::SavedSea => drop(ctx.start_endless(EndlessMode::CalmSea)),
+            Scenario::ResumedRun => drop(ctx.start_endless(EndlessMode::Survival)),
+            _ => start_level(ctx, LEVEL_ID),
+        }
         if matches!(scenario, Scenario::SavedWin) {
             win_on_the_next_move(ctx);
         }
@@ -729,7 +755,7 @@ fn cell_point(world: &mut World, cell: CellPos) -> Option<Vec2> {
     camera.world_to_viewport(transform, at.extend(0.0)).ok()
 }
 
-fn move_points(world: &mut World) -> Option<((CellPos, CellPos), Vec2, Vec2)> {
+pub(crate) fn move_points(world: &mut World) -> Option<((CellPos, CellPos), Vec2, Vec2)> {
     let (a, b) = legal_move(world)?;
     Some(((a, b), cell_point(world, a)?, cell_point(world, b)?))
 }
@@ -975,6 +1001,8 @@ fn plan(world: &mut World, scenario: Scenario) -> Next {
         Scenario::SwipeChain => chain(world, 0),
         Scenario::Voyage => voyage(world),
         Scenario::SavedWin => saved_win(world),
+        Scenario::SavedSea => saved_sea(world),
+        Scenario::ResumedRun => resumed_run(world),
     }
 }
 
@@ -1266,13 +1294,16 @@ fn live_victories(world: &World) -> u32 {
     world.resource::<GameContext>().city.stats.total_victories
 }
 
-/// Victories held by the scratch save file.
-fn saved_victories() -> Result<u32, String> {
+/// What the scratch save file holds.
+fn read_save() -> Result<SaveData, String> {
     let json = std::fs::read_to_string(scratch_dir().join(SCRATCH_SAVE_FILE))
         .map_err(|e| format!("no readable save: {e}"))?;
-    SaveData::from_json(&json)
-        .map(|save| save.city.stats.total_victories)
-        .map_err(|e| format!("bad save: {e}"))
+    SaveData::from_json(&json).map_err(|e| format!("bad save: {e}"))
+}
+
+/// Victories held by the scratch save file.
+fn saved_victories() -> Result<u32, String> {
+    read_save().map(|save| save.city.stats.total_victories)
 }
 
 /// Gives the game a save file in an empty scratch directory and writes it once, so that it
@@ -1310,18 +1341,46 @@ fn saved_win(world: &mut World) -> Next {
         }
         Err(why) => return Next::End(Verdict::Fail(why)),
     }
+    swipe_into_cascade(from, to, move |world, phase| {
+        let file = match saved_victories() {
+            Ok(file) => file,
+            Err(why) => return Next::End(Verdict::Fail(why)),
+        };
+        let reading = CascadeReading {
+            before,
+            phase,
+            live: live_victories(world),
+            file,
+        };
+        Next::Play(vec![
+            Step::Settle(INPUT_SETTLE_SECS),
+            then(move |world| judge_saved_win(world, reading)),
+        ])
+    })
+}
+
+/// What reads the game in the first frame which shows the runes clearing or falling.
+type CascadeCheck = Box<dyn FnOnce(&mut World, &'static str) -> Next + Send>;
+
+/// Swipes from `from` to `to`, then hands the first frame of the cascade to `check`.
+fn swipe_into_cascade(
+    from: Vec2,
+    to: Vec2,
+    check: impl FnOnce(&mut World, &'static str) -> Next + Send + 'static,
+) -> Next {
     // No settling after the lift: it would wait past the moment to be read.
     let mut steps = swipe(1, from, to);
     steps.pop();
+    let check: CascadeCheck = Box::new(check);
     steps.push(then(move |world| {
         let started = world.resource::<Time<Real>>().elapsed_secs();
-        await_cascade(world, before, started)
+        await_cascade(world, started, check)
     }));
     Next::Play(steps)
 }
 
 /// Looks at the board once per frame until it clears or falls.
-fn await_cascade(world: &mut World, before: u32, started: f32) -> Next {
+fn await_cascade(world: &mut World, started: f32, check: CascadeCheck) -> Next {
     let phase = match world.get_resource::<Match3InputState>().map(|i| &i.phase) {
         Some(BoardAnimPhase::Clearing { .. }) => Some("Clearing"),
         Some(BoardAnimPhase::Falling { .. }) => Some("Falling"),
@@ -1334,23 +1393,10 @@ fn await_cascade(world: &mut World, before: u32, started: f32) -> Next {
         }
         return Next::Play(vec![
             Step::Frames(NEXT_FRAME),
-            then(move |world| await_cascade(world, before, started)),
+            then(move |world| await_cascade(world, started, check)),
         ]);
     };
-    let file = match saved_victories() {
-        Ok(file) => file,
-        Err(why) => return Next::End(Verdict::Fail(why)),
-    };
-    let reading = CascadeReading {
-        before,
-        phase,
-        live: live_victories(world),
-        file,
-    };
-    Next::Play(vec![
-        Step::Settle(INPUT_SETTLE_SECS),
-        then(move |world| judge_saved_win(world, reading)),
-    ])
+    check(world, phase)
 }
 
 /// Passes when the file held the win during the cascade and the city records it once, later.
@@ -1374,6 +1420,330 @@ fn judge_saved_win(world: &mut World, reading: CascadeReading) -> Next {
     let early = live == before && file == live + 1;
     let once = on_result && live_after == before + 1 && file_after == before + 1;
     Next::End(if early && once {
+        Verdict::Pass(detail)
+    } else {
+        Verdict::Fail(detail)
+    })
+}
+
+/// The endless board of the running session, as a save would keep it.
+fn live_board(world: &World) -> Option<SavedBoard> {
+    world
+        .resource::<GameContext>()
+        .active_session
+        .as_ref()
+        .and_then(SavedBoard::from_session)
+}
+
+/// The board a save holds for `mode`, and the runes cleared over all seas.
+fn saved_board(mode: EndlessMode) -> Result<(Option<SavedBoard>, u64), String> {
+    read_save().map(|save| {
+        let endless = save.city.endless;
+        (endless.slot(mode).cloned(), endless.sea_runes_cleared)
+    })
+}
+
+fn shown_board(board: Option<&SavedBoard>) -> String {
+    board.map_or_else(
+        || "none".into(),
+        |b| {
+            format!(
+                "[{} swaps, {} moves, score {}, top row {}]",
+                b.moves_played,
+                b.moves_left,
+                b.score,
+                b.grid.first().map_or("", String::as_str)
+            )
+        },
+    )
+}
+
+/// What the file and the city say while the runes of a Calm Sea resolve.
+struct SeaReading {
+    phase: &'static str,
+    before: SavedBoard,
+    file: Option<SavedBoard>,
+    file_runes: u64,
+}
+
+/// Swipes on a Calm Sea and reads the save file while the runes resolve.
+fn saved_sea(world: &mut World) -> Next {
+    let Some((_, from, to)) = move_points(world) else {
+        return no_move();
+    };
+    if let Err(why) = start_scratch_save(world) {
+        return Next::End(Verdict::Fail(why));
+    }
+    let before = match saved_board(EndlessMode::CalmSea) {
+        Ok((Some(board), 0))
+            if board.moves_played == 0 && live_board(world) == Some(board.clone()) =>
+        {
+            board
+        }
+        Ok((file, runes)) => {
+            let why = format!(
+                "the save starts with {} and {runes} sea runes",
+                shown_board(file.as_ref())
+            );
+            return Next::End(Verdict::Fail(why));
+        }
+        Err(why) => return Next::End(Verdict::Fail(why)),
+    };
+    swipe_into_cascade(from, to, move |_, phase| {
+        let (file, file_runes) = match saved_board(EndlessMode::CalmSea) {
+            Ok(saved) => saved,
+            Err(why) => return Next::End(Verdict::Fail(why)),
+        };
+        let reading = SeaReading {
+            phase,
+            before,
+            file,
+            file_runes,
+        };
+        Next::Play(vec![
+            Step::Settle(INPUT_SETTLE_SECS),
+            then(move |world| judge_saved_sea(world, reading)),
+        ])
+    })
+}
+
+/// Passes when the file held, during the cascade, the board and the record the move ends on.
+fn judge_saved_sea(world: &mut World, reading: SeaReading) -> Next {
+    let SeaReading {
+        phase,
+        before,
+        file,
+        file_runes,
+    } = reading;
+    let live = live_board(world);
+    let live_runes = world
+        .resource::<GameContext>()
+        .city
+        .endless
+        .sea_runes_cleared;
+    let detail = format!(
+        "before {}; file read while {phase} {} with {file_runes} sea runes; \
+         board at rest {} with {live_runes} sea runes",
+        shown_board(Some(&before)),
+        shown_board(file.as_ref()),
+        shown_board(live.as_ref())
+    );
+    let landed = live
+        .as_ref()
+        .is_some_and(|b| b.moves_played == 1 && b.grid != before.grid);
+    let early = file == live && file_runes == live_runes && file_runes > 0;
+    Next::End(if landed && early {
+        Verdict::Pass(detail)
+    } else {
+        Verdict::Fail(detail)
+    })
+}
+
+/// The middle of the topmost drawn button answering `wanted`, and the area which clips it.
+fn button_spot<A: Component>(world: &mut World, wanted: fn(&A) -> bool) -> Option<(Vec2, Rect)> {
+    let window = Rect::from_corners(Vec2::ZERO, window_size(world));
+    let found: Vec<(Entity, Vec2, Rect)> = world
+        .query::<(
+            Entity,
+            &A,
+            &ComputedNode,
+            &GlobalTransform,
+            &ViewVisibility,
+            Option<&CalculatedClip>,
+        )>()
+        .iter(world)
+        .filter(|(_, action, node, _, visible, _)| {
+            wanted(action) && visible.get() && !node.is_empty()
+        })
+        .map(|(entity, _, node, transform, _, clip)| {
+            let scale = node.inverse_scale_factor();
+            let area = clip.map_or(window, |c| {
+                Rect::from_corners(c.clip.min * scale, c.clip.max * scale).intersect(window)
+            });
+            (entity, node_rect(node, transform).center(), area)
+        })
+        .collect();
+    let stack = &world.resource::<UiStack>().uinodes;
+    found
+        .into_iter()
+        .max_by_key(|(entity, ..)| stack.iter().position(|e| e == entity))
+        .map(|(_, center, area)| (center, area))
+}
+
+/// Taps the button answering `wanted`, dragging its panel first while it is out of view, then
+/// goes on with `after`.
+fn press<A: Component>(
+    world: &mut World,
+    name: &'static str,
+    wanted: fn(&A) -> bool,
+    drags: u32,
+    after: Box<dyn FnOnce(&mut World) -> Next + Send>,
+) -> Next {
+    let Some((at, area)) = button_spot(world, wanted) else {
+        return Next::End(Verdict::Fail(format!("no {name} button on screen")));
+    };
+    if area.contains(at) {
+        let mut steps = tap(BUTTON_FINGER, at);
+        steps.push(Step::Then(after));
+        return Next::Play(steps);
+    }
+    if drags == SCROLL_TRIES || area.is_empty() {
+        let why = format!("the {name} button stays out of view after {drags} drags");
+        return Next::End(Verdict::Fail(why));
+    }
+    // A finger moving up brings what is below into view.
+    let way = if at.y > area.max.y { -1.0 } else { 1.0 };
+    let reach = Vec2::Y * area.height() * SCROLL_DRAG_SHARE * 0.5 * way;
+    let from = area.center() - reach;
+    let mut steps = swipe(BUTTON_FINGER, from, area.center() + reach);
+    steps.push(then(move |world| {
+        press(world, name, wanted, drags + 1, after)
+    }));
+    Next::Play(steps)
+}
+
+/// Plays one move of a Survival run, leaves it for the village and resumes it from there.
+fn resumed_run(world: &mut World) -> Next {
+    let Some((_, from, to)) = move_points(world) else {
+        return no_move();
+    };
+    if let Err(why) = start_scratch_save(world) {
+        return Next::End(Verdict::Fail(why));
+    }
+    let Some(fresh) = live_board(world) else {
+        return Next::End(Verdict::Fail("no Survival board".into()));
+    };
+    let mut steps = swipe(1, from, to);
+    steps.push(Step::Settle(SCREEN_SETTLE_SECS));
+    steps.push(then(move |world| {
+        let played = live_board(world);
+        let Some(left) = played.filter(|b| b.moves_played == 1 && b.grid != fresh.grid) else {
+            return Next::End(Verdict::Fail(format!(
+                "the swipe did not land: {}",
+                shown_board(live_board(world).as_ref())
+            )));
+        };
+        leave_run(world, left)
+    }));
+    Next::Play(steps)
+}
+
+fn is_leave(action: &Match3UiAction) -> bool {
+    matches!(action, Match3UiAction::Retreat)
+}
+
+/// Taps Leave, first opening the actions drawer or the pause window on the layouts which show
+/// no such button on the board.
+fn leave_run(world: &mut World, left: SavedBoard) -> Next {
+    reach_leave(world, left, LEAVE_DEPTH)
+}
+
+fn reach_leave(world: &mut World, left: SavedBoard, openers: u32) -> Next {
+    if button_spot(world, is_leave).is_some() {
+        return press(
+            world,
+            "Leave",
+            is_leave,
+            0,
+            Box::new(move |_| {
+                Next::Play(vec![
+                    Step::Frames(BOOT_FRAMES),
+                    Step::Settle(SCREEN_SETTLE_SECS),
+                    then(move |world| open_modes(world, left)),
+                ])
+            }),
+        );
+    }
+    let pause: fn(&Match3UiAction) -> bool = |a| matches!(a, Match3UiAction::ToggleHelp);
+    let actions: fn(&Match3UiAction) -> bool =
+        |a| matches!(a, Match3UiAction::ToggleDrawer(Match3Drawer::Actions));
+    let opener = if button_spot(world, pause).is_some() {
+        pause
+    } else {
+        actions
+    };
+    if openers == 0 {
+        return Next::End(Verdict::Fail("no Leave button on the board".into()));
+    }
+    press(
+        world,
+        "actions drawer or pause",
+        opener,
+        0,
+        Box::new(move |_| {
+            Next::Play(vec![
+                Step::Settle(SCREEN_SETTLE_SECS),
+                then(move |world| reach_leave(world, left, openers - 1)),
+            ])
+        }),
+    )
+}
+
+/// Checks what leaving kept, then opens the Modes drawer of the village.
+fn open_modes(world: &mut World, left: SavedBoard) -> Next {
+    let state = *world.resource::<State<AppState>>().get();
+    let ctx = world.resource::<GameContext>();
+    let kept = ctx.city.endless.slot(EndlessMode::Survival);
+    let file = match saved_board(EndlessMode::Survival) {
+        Ok((file, _)) => file,
+        Err(why) => return Next::End(Verdict::Fail(why)),
+    };
+    if state != AppState::FjordCity
+        || ctx.active_session.is_some()
+        || kept != Some(&left)
+        || file.as_ref() != Some(&left)
+    {
+        return Next::End(Verdict::Fail(format!(
+            "after Leave: state {state:?}, left {}, village {}, file {}",
+            shown_board(Some(&left)),
+            shown_board(kept),
+            shown_board(file.as_ref())
+        )));
+    }
+    let energy = ctx.city.energy;
+    press::<CityAction>(
+        world,
+        "Modes",
+        |a| matches!(a, CityAction::ToggleDrawer(CityDrawer::Modes)),
+        0,
+        Box::new(move |_| {
+            Next::Play(vec![
+                Step::Settle(SCREEN_SETTLE_SECS),
+                then(move |world| resume_run(world, left, energy)),
+            ])
+        }),
+    )
+}
+
+/// Taps the Survival card of the Modes drawer.
+fn resume_run(world: &mut World, left: SavedBoard, energy: u32) -> Next {
+    press::<CityAction>(
+        world,
+        "Survival card",
+        |a| matches!(a, CityAction::StartEndless(EndlessMode::Survival)),
+        0,
+        Box::new(move |_| {
+            Next::Play(vec![
+                Step::Frames(BOOT_FRAMES),
+                Step::Settle(SCREEN_SETTLE_SECS),
+                then(move |world| judge_resumed_run(world, &left, energy)),
+            ])
+        }),
+    )
+}
+
+/// Passes when the board on screen is the one which was left, resumed for free.
+fn judge_resumed_run(world: &mut World, left: &SavedBoard, energy: u32) -> Next {
+    let state = *world.resource::<State<AppState>>().get();
+    let resumed = live_board(world);
+    let energy_after = world.resource::<GameContext>().city.energy;
+    let detail = format!(
+        "left {}; state {state:?}, resumed {}, Endurance {energy}->{energy_after}",
+        shown_board(Some(left)),
+        shown_board(resumed.as_ref())
+    );
+    let same = state == AppState::Match3 && resumed.as_ref() == Some(left);
+    Next::End(if same && energy_after == energy {
         Verdict::Pass(detail)
     } else {
         Verdict::Fail(detail)

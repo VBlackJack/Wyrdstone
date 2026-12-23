@@ -799,6 +799,42 @@ fn check_balance(bal: &BalanceConfig, b: &GameDataBundle, problems: &mut Vec<Str
         ));
     }
 
+    // Survival: a run can start, always ends, and its medals are all reachable in order.
+    let v = &bal.survival;
+    for (name, value) in [
+        ("start_moves", v.start_moves),
+        ("moves_per_max_loss", v.moves_per_max_loss),
+        ("moves_per_cascade_step", v.moves_per_cascade_step),
+        ("valkyrie_score", v.valkyrie_score),
+    ] {
+        if value < 1 {
+            problems.push(format!("balance.survival.{name}: must be at least 1"));
+        }
+    }
+    if v.start_max < v.start_moves {
+        problems.push(format!(
+            "balance.survival.start_max: {} is below start_moves {}",
+            v.start_max, v.start_moves
+        ));
+    }
+    if v.max_fury_resource_bonus_pct > MAX_PERCENT {
+        problems.push(format!(
+            "balance.survival.max_fury_resource_bonus_pct: {} exceeds {MAX_PERCENT}",
+            v.max_fury_resource_bonus_pct
+        ));
+    }
+    let medals = [
+        v.bronze_score,
+        v.silver_score,
+        v.gold_score,
+        v.valkyrie_score,
+    ];
+    if medals.windows(2).any(|w| w[0] >= w[1]) {
+        problems.push(format!(
+            "balance.survival.*_score: medal scores must be strictly ascending, got {medals:?}"
+        ));
+    }
+
     // Ranges.
     let d = &bal.daily;
     check_range(

@@ -20,18 +20,23 @@
 //! writes one PNG per screen. The player's save is never read nor written: with this feature
 //! the save path resolves to `None`, so all progress stays in memory.
 
+use crate::match3_scene::play_check::move_points;
+use crate::match3_scene::{Match3Drawer, Match3UiAction};
+use crate::scroll::UiScrollMemory;
 use crate::state::{now_unix_secs, today_day_index, ActiveModal, AppState, GameContext};
+use bevy::input::touch::{TouchInput, TouchPhase};
 use bevy::input::InputSystem;
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{save_to_disk, Screenshot, ScreenshotCaptured};
+use bevy::ui::UiSystem;
 use bevy::window::PrimaryWindow;
 use bevy::winit::{UpdateMode, WinitSettings};
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 use std::path::PathBuf;
 use wyrdstone_core::{
-    voyage_chest_id, voyage_stage_id, CityState, Language, LevelOutcome, ResourceBundle,
-    HUB_BUILDING_ID,
+    voyage_chest_id, voyage_stage_id, CityState, EndlessMode, Language, LevelOutcome, PatronGod,
+    ResourceBundle, HUB_BUILDING_ID,
 };
 
 /// Directory receiving the PNG files (created when missing).
@@ -46,6 +51,14 @@ const DEFAULT_CAPTURE_DIR: &str = "local/captures";
 const CAPTURE_SEED: u64 = 0x5EED;
 /// Frames spent in `Boot` so every shot starts from a clean scene.
 const BOOT_FRAMES: u32 = 4;
+/// Finger which plays the moves of a shot.
+const SWIPE_FINGER: u64 = 1;
+/// Seconds between two moves of a shot, for the cascades to end.
+const SWIPE_EVERY_SECS: f32 = 2.5;
+/// Moves a shot plays before giving up on its line.
+const PLAY_SWIPES: u32 = 24;
+/// Seconds between the line floating and the picture.
+const MOMENT_SECS: f32 = 0.35;
 /// Seconds left for fades and entrance animations before keys are injected.
 const SETTLE_SECS: f32 = 0.9;
 /// Seconds left after the last injected key before the picture is taken.
@@ -62,6 +75,7 @@ const HD720: Viewport = Viewport("hd720", 1280.0, 720.0);
 const WXGA: Viewport = Viewport("wxga", 1366.0, 768.0);
 const HDPLUS: Viewport = Viewport("hdplus", 1600.0, 900.0);
 const NARROW: Viewport = Viewport("narrow", 360.0, 780.0);
+const PHONE_16_9: Viewport = Viewport("phone667", 667.0, 375.0);
 
 /// Adjusts the freshly installed profile right before a shot.
 type Prepare = fn(&mut GameContext);
@@ -87,7 +101,27 @@ struct Shot {
     state: AppState,
     prepare: Prepare,
     keys: &'static [KeyCode],
+    /// Pointer move on a board button once the keys are done.
+    pointer: Option<Pointer>,
 }
+
+/// What a shot does with the pointer on a board button.
+#[derive(Clone, Copy)]
+enum Pointer {
+    Tap(TapPick),
+    /// Rests on the button until the picture is taken, which shows its description.
+    Hover(TapPick),
+    /// Scrolls the panels down, to show what a short window leaves below.
+    Scroll(f32),
+    /// Swipes legal moves until the board floats the awaited line, for the passing moments.
+    Play(Moment),
+}
+
+/// The start of a line floating over the board, in the language of the shot.
+type Moment = fn(&GameContext) -> String;
+
+/// Picks the board button of a shot.
+type TapPick = fn(&Match3UiAction) -> bool;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -96,6 +130,15 @@ enum Phase {
     Boot,
     Settle,
     Keys,
+    /// A board button is held down.
+    Held(Entity),
+    /// Moves are being played. `step` counts the frames of the swipe under way, 0 between two.
+    Playing {
+        swipes: u32,
+        step: u32,
+        from: IVec2,
+        to: IVec2,
+    },
     Saving,
 }
 
@@ -108,6 +151,8 @@ struct CaptureRun {
     frames: u32,
     deadline: f32,
     key_index: usize,
+    pointed: bool,
+    hovered: Option<Entity>,
     held_key: Option<KeyCode>,
 }
 
@@ -147,10 +192,16 @@ pub fn install(app: &mut App) {
         frames: 0,
         deadline: 0.0,
         key_index: 0,
+        pointed: false,
+        hovered: None,
         held_key: None,
     })
     .init_resource::<ShotSaved>()
-    .add_systems(PreUpdate, drive_capture.after(InputSystem));
+    // After the UI focus, which would otherwise undo the tap of a shot.
+    .add_systems(
+        PreUpdate,
+        drive_capture.after(InputSystem).after(UiSystem::Focus),
+    );
 }
 
 fn shot_file_stem(shot: &Shot) -> String {
@@ -170,6 +221,7 @@ fn all_shots() -> Vec<Shot> {
                 state,
                 prepare,
                 keys,
+                pointer: None,
             });
         }
     };
@@ -451,7 +503,286 @@ fn all_shots() -> Vec<Shot> {
         },
         &[],
     );
+    endless_shots(&mut shots);
     shots
+}
+
+/// Score of the Blitz and Survival boards shown in a shot.
+const ENDLESS_SCORE: u32 = 48_250;
+/// Longest cascade and best Survival score of a village which has played both modes.
+const SEA_RECORD: u32 = 7;
+const SURVIVAL_RECORD: u32 = 196_450;
+/// Runes cleared over all seas in a village which has played Calm Sea.
+const SEA_RUNES: u64 = 12_480;
+/// How far the Modes drawer of a short window is scrolled to show each endless card.
+const SCROLL_TO_SEA_PX: f32 = 180.0;
+const SCROLL_TO_SURVIVAL_PX: f32 = 320.0;
+/// Moves played by the Survival runs shown under way or over.
+const RUN_MOVES_PLAYED: u32 = 26;
+
+/// The two endless modes, and a Blitz board to compare them with.
+fn endless_shots(shots: &mut Vec<Shot>) {
+    const FURY: Pointer = Pointer::Hover(|a| matches!(a, Match3UiAction::TriggerFury));
+    const RESTART: Pointer = Pointer::Tap(|a| matches!(a, Match3UiAction::RestartBoard));
+    const VIEWS: [Viewport; 4] = [SMALL_PHONE, PHONE_16_9, TALL, DESKTOP];
+    let mut add = |name, state, prepare: Prepare, keys: &'static [KeyCode], pointer| {
+        for viewport in VIEWS {
+            shots.push(Shot {
+                name,
+                viewport,
+                profile: Profile::Late,
+                state,
+                prepare,
+                keys,
+                pointer,
+            });
+        }
+    };
+    let hub = AppState::FjordCity;
+    let board = AppState::Match3;
+    let result = AppState::LevelResult;
+    let drawer: &[KeyCode] = &[KeyCode::KeyE];
+    let pause: &[KeyCode] = &[KeyCode::Escape];
+
+    add("endless_cards_new", hub, |_| {}, drawer, None);
+    let to_sea = Some(Pointer::Scroll(SCROLL_TO_SEA_PX));
+    let to_survival = Some(Pointer::Scroll(SCROLL_TO_SURVIVAL_PX));
+    add("endless_scrolled_sea", hub, stored_boards, drawer, to_sea);
+    add(
+        "endless_scrolled_survival",
+        hub,
+        stored_boards,
+        drawer,
+        to_survival,
+    );
+    add("endless_scrolled_new", hub, |_| {}, drawer, to_survival);
+    add("endless_cards_stored", hub, stored_boards, drawer, None);
+    add(
+        "endless_sea_board",
+        board,
+        |c| sea_board(c, PatronGod::Freya, SEA_RECORD),
+        &[],
+        None,
+    );
+    add(
+        "endless_sea_norecord",
+        board,
+        |c| sea_board(c, PatronGod::Thor, 0),
+        &[],
+        None,
+    );
+    add(
+        "endless_sea_furydesc",
+        board,
+        |c| sea_board(c, PatronGod::Freya, SEA_RECORD),
+        &[],
+        Some(FURY),
+    );
+    add(
+        "endless_sea_pause",
+        board,
+        |c| sea_board(c, PatronGod::Freya, SEA_RECORD),
+        pause,
+        None,
+    );
+    add(
+        "endless_sea_newsea",
+        board,
+        |c| sea_board(c, PatronGod::Freya, SEA_RECORD),
+        pause,
+        Some(RESTART),
+    );
+    add(
+        "endless_survival_start",
+        board,
+        |c| start_board(c, EndlessMode::Survival, PatronGod::Thor),
+        &[],
+        None,
+    );
+    add(
+        "endless_survival_furydesc",
+        board,
+        |c| survival_run(c, PatronGod::Freya, 9, 0),
+        &[],
+        Some(FURY),
+    );
+    add(
+        "endless_survival_free",
+        board,
+        |c| {
+            survival_run(c, PatronGod::Odin, 2, RUN_MOVES_PLAYED);
+            if let Some(session) = c.active_session.as_mut() {
+                session.fury = session.fury_max;
+            }
+        },
+        &[],
+        None,
+    );
+    add(
+        "endless_survival_twoline",
+        board,
+        |c| {
+            let most = c.data.balance.survival.start_max;
+            survival_run(c, PatronGod::Loki, most, 1);
+        },
+        &[],
+        None,
+    );
+    add(
+        "endless_survival_pause",
+        board,
+        |c| survival_run(c, PatronGod::Thor, 9, RUN_MOVES_PLAYED),
+        pause,
+        None,
+    );
+    add(
+        "endless_result_medal",
+        result,
+        |c| {
+            let score = c.data.balance.survival.gold_score + 1_250;
+            survival_over(c, score);
+        },
+        &[],
+        None,
+    );
+    add(
+        "endless_result_low",
+        result,
+        |c| {
+            let score = c.data.balance.survival.bronze_score / 2;
+            survival_over(c, score);
+        },
+        &[],
+        None,
+    );
+    add(
+        "endless_village_kept",
+        hub,
+        |c| {
+            start_board(c, EndlessMode::CalmSea, PatronGod::Thor);
+            c.leave_endless_board();
+            c.celebration_message = Some(c.data.i18n.t("match3.endless.kept").to_string());
+            c.celebration_timer_secs = 60.0;
+        },
+        &[],
+        None,
+    );
+    add("endless_blitz_board", board, blitz_board, &[], None);
+    add("endless_blitz_pause", board, blitz_board, pause, None);
+    // Passing moments and the two other Survival Fury descriptions, on the phones.
+    for viewport in [SMALL_PHONE, TALL] {
+        let mut add = |name, prepare: Prepare, pointer| {
+            shots.push(Shot {
+                name,
+                viewport,
+                profile: Profile::Late,
+                state: board,
+                prepare,
+                keys: &[],
+                pointer: Some(pointer),
+            });
+        };
+        add(
+            "endless_survival_odindesc",
+            |c| survival_run(c, PatronGod::Odin, 9, 0),
+            FURY,
+        );
+        add(
+            "endless_survival_lokidesc",
+            |c| survival_run(c, PatronGod::Loki, 9, 0),
+            FURY,
+        );
+        add(
+            "endless_survival_movesback",
+            |c| survival_run(c, PatronGod::Thor, 9, 0),
+            Pointer::Play(|c| {
+                let line = c.data.i18n.t("match3.hud.moves_back");
+                line.split('{').next().unwrap_or(line).to_string()
+            }),
+        );
+        add(
+            "endless_survival_over",
+            |c| survival_run(c, PatronGod::Thor, 1, RUN_MOVES_PLAYED),
+            Pointer::Play(|c| c.data.i18n.t("result.survival.title").to_string()),
+        );
+    }
+    // The only way to Leave and Hint on a phone.
+    for viewport in [SMALL_PHONE, TALL] {
+        shots.push(Shot {
+            name: "endless_survival_menu",
+            viewport,
+            profile: Profile::Late,
+            state: board,
+            prepare: |c| survival_run(c, PatronGod::Thor, 9, RUN_MOVES_PLAYED),
+            keys: &[],
+            pointer: Some(Pointer::Tap(|a| {
+                matches!(a, Match3UiAction::ToggleDrawer(Match3Drawer::Actions))
+            })),
+        });
+    }
+}
+
+fn start_board(ctx: &mut GameContext, mode: EndlessMode, patron: PatronGod) {
+    ctx.city.selected_patron = patron;
+    ctx.city.seen_fury_tip = true;
+    if let Err(key) = ctx.start_endless(mode) {
+        error!("Capture could not start {}: {key}", mode.id());
+    }
+}
+
+fn sea_board(ctx: &mut GameContext, patron: PatronGod, record: u32) {
+    ctx.city.endless.best_sea_cascade = record;
+    start_board(ctx, EndlessMode::CalmSea, patron);
+    if let Some(session) = ctx.active_session.as_mut() {
+        session.score = ENDLESS_SCORE;
+    }
+}
+
+/// A Survival run with `moves` left after `played` moves.
+fn survival_run(ctx: &mut GameContext, patron: PatronGod, moves: u32, played: u32) {
+    start_board(ctx, EndlessMode::Survival, patron);
+    if let Some(session) = ctx.active_session.as_mut() {
+        session.score = ENDLESS_SCORE;
+        session.moves_left = moves;
+        if let Some(run) = session.endless.as_mut() {
+            run.moves_played = played;
+        }
+    }
+}
+
+/// A Survival run which has just ended with `score`, recorded as the board would.
+fn survival_over(ctx: &mut GameContext, score: u32) {
+    survival_run(ctx, PatronGod::Thor, 0, RUN_MOVES_PLAYED);
+    if let Some(session) = ctx.active_session.as_mut() {
+        session.score = score;
+        session.outcome = LevelOutcome::Victory;
+    }
+    ctx.record_finished_board();
+}
+
+/// A village which keeps one board of each mode and has a record in both.
+fn stored_boards(ctx: &mut GameContext) {
+    for mode in [EndlessMode::CalmSea, EndlessMode::Survival] {
+        start_board(ctx, mode, PatronGod::Thor);
+        ctx.leave_endless_board();
+    }
+    if let Some(board) = ctx.city.endless.survival.as_mut() {
+        board.moves_left = 7;
+    }
+    ctx.city.endless.best_sea_cascade = SEA_RECORD;
+    ctx.city.endless.sea_runes_cleared = SEA_RUNES;
+    ctx.city.endless.best_survival_score = SURVIVAL_RECORD;
+}
+
+fn blitz_board(ctx: &mut GameContext) {
+    ctx.city.seen_fury_tip = true;
+    if let Err(key) = ctx.start_valhalla_blitz() {
+        error!("Capture could not start the Blitz: {key}");
+        return;
+    }
+    if let Some(session) = ctx.active_session.as_mut() {
+        session.score = ENDLESS_SCORE;
+    }
 }
 
 /// Opens the voyage with `realms` realms conquered and `stages` stages of the next one.
@@ -627,6 +958,83 @@ fn mark_saved(_trigger: Trigger<ScreenshotCaptured>, mut saved: ResMut<ShotSaved
     saved.0 = true;
 }
 
+fn scroll_panels(world: &mut World, offset: f32) {
+    // Kept in the memory too, so that a redraw does not jump back to the top.
+    world.resource_mut::<UiScrollMemory>().inspector_offset_y = offset;
+    let mut panels = world.query::<&mut ScrollPosition>();
+    for mut panel in panels.iter_mut(world) {
+        panel.offset_y = offset;
+    }
+}
+
+/// One frame of [`Pointer::Play`]: leaves for the picture once the awaited line floats, else
+/// carries on with the swipe under way or starts the next one.
+#[allow(clippy::too_many_arguments)]
+fn play(
+    world: &mut World,
+    deadline: &mut f32,
+    now: f32,
+    moment: Moment,
+    swipes: u32,
+    step: u32,
+    from: IVec2,
+    to: IVec2,
+) -> Phase {
+    let (mut swipes, mut step, mut from, mut to) = (swipes, step, from, to);
+    if step == 0 {
+        let wanted = moment(world.resource::<GameContext>());
+        let floats = world
+            .query::<&Text2d>()
+            .iter(world)
+            .any(|text| text.0.starts_with(&wanted));
+        if floats || swipes == PLAY_SWIPES {
+            if !floats {
+                error!("Capture never saw the line {wanted:?}");
+            }
+            *deadline = now + MOMENT_SECS;
+            return Phase::Keys;
+        }
+        if now >= *deadline {
+            // Nothing to swipe while the runes fall: the next frame tries again.
+            if let Some((_, a, b)) = move_points(world) {
+                (from, to) = (a.as_ivec2(), b.as_ivec2());
+                send_touch(world, TouchPhase::Started, from);
+                step = 1;
+            }
+        }
+    } else if step == 1 {
+        send_touch(world, TouchPhase::Moved, to);
+        step = 2;
+    } else {
+        send_touch(world, TouchPhase::Ended, to);
+        swipes += 1;
+        step = 0;
+        *deadline = now + SWIPE_EVERY_SECS;
+    }
+    Phase::Playing {
+        swipes,
+        step,
+        from,
+        to,
+    }
+}
+
+fn send_touch(world: &mut World, phase: TouchPhase, at: IVec2) {
+    let Ok(window) = world
+        .query_filtered::<Entity, With<PrimaryWindow>>()
+        .get_single(world)
+    else {
+        return;
+    };
+    world.send_event(TouchInput {
+        phase,
+        position: at.as_vec2(),
+        window,
+        force: None,
+        id: SWIPE_FINGER,
+    });
+}
+
 /// Exclusive system advancing the shot list one phase at a time.
 fn drive_capture(world: &mut World) {
     let now = world.resource::<Time<Real>>().elapsed_secs();
@@ -640,6 +1048,13 @@ fn drive_capture(world: &mut World) {
         world.send_event(AppExit::Success);
         return;
     };
+
+    // Set again each frame: the UI focus clears it, there being no cursor over a hidden window.
+    if let Some(button) = run.hovered {
+        if let Ok(mut entity) = world.get_entity_mut(button) {
+            entity.insert(Interaction::Hovered);
+        }
+    }
 
     match run.phase {
         Phase::Begin => {
@@ -668,6 +1083,8 @@ fn drive_capture(world: &mut World) {
                 world.resource_mut::<NextState<AppState>>().set(shot.state);
                 run.deadline = now + SETTLE_SECS;
                 run.key_index = 0;
+                run.pointed = false;
+                run.hovered = None;
                 run.phase = Phase::Settle;
             }
         }
@@ -678,6 +1095,44 @@ fn drive_capture(world: &mut World) {
                 run.held_key = Some(key);
                 run.key_index += 1;
                 run.deadline = now + KEY_SETTLE_SECS;
+            } else if let Some(pointer) = shot.pointer.filter(|_| !run.pointed) {
+                run.pointed = true;
+                let button = match pointer {
+                    Pointer::Tap(pick) | Pointer::Hover(pick) => world
+                        .query::<(Entity, &Match3UiAction)>()
+                        .iter(world)
+                        .find(|(_, action)| pick(action))
+                        .map(|(entity, _)| entity),
+                    Pointer::Scroll(offset) => {
+                        scroll_panels(world, offset);
+                        run.deadline = now + KEY_SETTLE_SECS;
+                        None
+                    }
+                    Pointer::Play(_) => None,
+                };
+                match (button, pointer) {
+                    (Some(button), Pointer::Tap(_)) => {
+                        world.entity_mut(button).insert(Interaction::Pressed);
+                        world
+                            .resource_mut::<ButtonInput<MouseButton>>()
+                            .press(MouseButton::Left);
+                        run.phase = Phase::Held(button);
+                    }
+                    (Some(button), Pointer::Hover(_)) => {
+                        run.hovered = Some(button);
+                        run.deadline = now + KEY_SETTLE_SECS;
+                    }
+                    (_, Pointer::Scroll(_)) => {}
+                    (_, Pointer::Play(_)) => {
+                        run.phase = Phase::Playing {
+                            swipes: 0,
+                            step: 0,
+                            from: IVec2::ZERO,
+                            to: IVec2::ZERO,
+                        };
+                    }
+                    (None, _) => error!("Capture found no button to point at for {}", shot.name),
+                }
             } else {
                 let path = run.dir.join(format!("{}.png", shot_file_stem(shot)));
                 world.resource_mut::<ShotSaved>().0 = false;
@@ -686,6 +1141,35 @@ fn drive_capture(world: &mut World) {
                     .observe(save_to_disk(path))
                     .observe(mark_saved);
                 run.phase = Phase::Saving;
+            }
+        }
+        Phase::Held(button) => {
+            if let Ok(mut entity) = world.get_entity_mut(button) {
+                entity.insert(Interaction::Hovered);
+            }
+            world
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .release(MouseButton::Left);
+            run.deadline = now + KEY_SETTLE_SECS;
+            run.phase = Phase::Keys;
+        }
+        Phase::Playing {
+            swipes,
+            step,
+            from,
+            to,
+        } => {
+            if let Some(Pointer::Play(moment)) = shot.pointer {
+                run.phase = play(
+                    world,
+                    &mut run.deadline,
+                    now,
+                    moment,
+                    swipes,
+                    step,
+                    from,
+                    to,
+                );
             }
         }
         Phase::Saving if world.resource::<ShotSaved>().0 => {

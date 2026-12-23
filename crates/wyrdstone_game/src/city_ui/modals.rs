@@ -1686,11 +1686,18 @@ pub(crate) fn spawn_help_topic_cards(
     i18n: &I18nCatalog,
     fjord_art: &FjordTextures,
     vfx: &VfxTextures,
+    endless_board: bool,
 ) {
+    // An endless board has no tool, no Undo, no obstacle, no fog and no cursed rune.
+    let controls_body = if endless_board {
+        "match3.pause.controls_endless"
+    } else {
+        "city.panel.help.controls_body"
+    };
     let topics: [(&str, &str, Option<Handle<Image>>); 5] = [
         (
             "city.panel.help.controls_title",
-            "city.panel.help.controls_body",
+            controls_body,
             Some(vfx.icon_energy.clone()),
         ),
         (
@@ -1715,6 +1722,14 @@ pub(crate) fn spawn_help_topic_cards(
         ),
     ];
     for (t_key, b_key, icon_opt) in topics {
+        if endless_board
+            && matches!(
+                t_key,
+                "city.panel.help.obstacles_title" | "city.panel.help.fog_curse_title"
+            )
+        {
+            continue;
+        }
         body.spawn((
             Node {
                 flex_direction: FlexDirection::Column,
@@ -1791,7 +1806,7 @@ pub(super) fn spawn_help_modal(
         scroll_offset_y,
         is_mobile,
         |card| {
-            spawn_help_topic_cards(card, i18n, fjord_art, vfx);
+            spawn_help_topic_cards(card, i18n, fjord_art, vfx, false);
         },
     );
 }

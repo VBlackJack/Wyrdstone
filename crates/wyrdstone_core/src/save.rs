@@ -32,7 +32,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Current save format version for forward-safe migrations.
-pub const SAVE_SCHEMA_VERSION: u32 = 5;
+pub const SAVE_SCHEMA_VERSION: u32 = 6;
 
 /// Default background music volume (0.0..=1.0).
 pub const DEFAULT_BGM_VOLUME: f32 = 0.22;
@@ -488,9 +488,9 @@ impl SaveData {
     /// [`Self::normalized`], which stamps the current schema version.
     pub fn migrate(self) -> Self {
         match self.schema_version {
-            // Versions 0 to 4 only differ from the current layout by fields that are all
+            // Versions 0 to 5 only differ from the current layout by fields that are all
             // `#[serde(default)]`, so deserialization already fills them: nothing to rewrite.
-            0..=4 => self,
+            0..=5 => self,
             // Current version, or a newer one that never reaches this point on load: unchanged.
             _ => self,
         }

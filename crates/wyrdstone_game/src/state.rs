@@ -28,10 +28,11 @@ use wyrdstone_core::save::{LoadOutcome, ReadOnlyResolution};
 use wyrdstone_core::save::{DEFAULT_BGM_VOLUME, DEFAULT_SFX_VOLUME};
 use wyrdstone_core::{
     last_stand_cost, ActiveTool, BalanceConfig, CityState, ClearPreview, ClearReport,
-    DailyBlessing, DailyBountyKind, EndlessDecreeKind, ExpeditionRun, GameDataBundle, GauntletRun,
-    Language, LevelOutcome, LevelSession, OfflineVaultSummary, PlayMode, ResourceBundle, SaveData,
-    Turn, TurnStep, VoyageRealmDef, HUB_BUILDING_ID, SKALD_XP_BOARD_WIN, SKALD_XP_BOSS_WIN,
-    SKALD_XP_DAILY_WIN, VICTORY_SKIP_MAX_DETONATIONS,
+    DailyBlessing, DailyBountyKind, EndlessDecreeKind, EndlessMode, EndlessProgress, ExpeditionRun,
+    GameDataBundle, GauntletRun, Language, LevelOutcome, LevelSession, OfflineVaultSummary,
+    PlayMode, ResourceBundle, SaveData, SavedBoard, Turn, TurnStep, VoyageRealmDef, CALM_SEA_ID,
+    HUB_BUILDING_ID, SKALD_XP_BOARD_WIN, SKALD_XP_BOSS_WIN, SKALD_XP_DAILY_WIN, SURVIVAL_ID,
+    VICTORY_SKIP_MAX_DETONATIONS,
 };
 
 /// File name of the primary save inside the platform data directory.
@@ -153,6 +154,15 @@ pub enum BoardRecord {
     ResultScreen,
 }
 
+/// What leaving an endless board leaves the scene to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndlessExit {
+    /// The board is kept: go back to the village.
+    Village,
+    /// The Survival run is over: record the finished board and show its result.
+    Result,
+}
+
 /// The turn being resolved on the running board.
 #[derive(Debug, Clone)]
 struct RunningTurn {
@@ -161,6 +171,9 @@ struct RunningTurn {
     uncredited_fired: u32,
     /// True when playing the turn out wins the board.
     wins: bool,
+    /// Endless boards: the boards and records as they stand once the turn ends. `None` on any
+    /// other board, and when the turn ends a Survival run.
+    endless_after: Option<EndlessProgress>,
 }
 
 /// Shared mutable state across all Wyrdstone scenes.
@@ -261,6 +274,9 @@ pub struct GameContext {
     /// True from the start of a victory celebration until the board is recorded. A turn still
     /// running which wins the board is tracked by `running_turn` instead.
     won_board_unrecorded: bool,
+    /// The turn of a Calm Sea beat the longest cascade. The scene takes it when the turn ends
+    /// (never serialized).
+    pub new_sea_record: bool,
     /// True on a copy made to settle a snapshot (a turn played out, then the board recorded),
     /// which never writes anything.
     detached: bool,
@@ -496,6 +512,7 @@ impl GameContext {
             newer_backup_preserved,
             running_turn: None,
             won_board_unrecorded: false,
+            new_sea_record: false,
             detached: false,
             rng: StdRng::from_entropy(),
         };
@@ -559,27 +576,68 @@ impl GameContext {
         }
     }
 
-    /// Takes over a turn which has just announced its first clear. Returns true when playing it
-    /// out wins the board, which the caller must then save. Saves nothing itself.
+    /// Takes over a turn which has just announced its first clear. Returns true when the file
+    /// must be written now with [`Self::save_move`]: playing the turn out wins the board, or
+    /// the board is endless, where each move is kept as it lands. Saves nothing itself.
     #[must_use]
     pub fn begin_turn(&mut self, turn: Turn, preview: &ClearPreview) -> bool {
-        // Only the turn, the board and the dice decide the outcome: nothing else is copied.
-        let wins = self.active_session.as_ref().is_some_and(|session| {
-            let mut turn = turn.clone();
-            let mut session = session.clone();
-            let mut rng = self.rng.clone();
-            while turn
-                .advance(&mut session, &self.data.balance, &mut rng)
-                .is_some()
-            {}
-            session.outcome == LevelOutcome::Victory
-        });
+        // Only the turn, the board and the dice decide the outcome: nothing else is copied,
+        // but for the city of a Calm Sea, whose records the turn moves.
+        let (wins, endless_after) = self
+            .active_session
+            .as_ref()
+            .map_or((false, None), |session| {
+                let mut turn = turn.clone();
+                let mut session = session.clone();
+                let mut rng = self.rng.clone();
+                let mut sea = session.is_calm_sea().then(|| self.city.clone());
+                while let Some(step) = turn.advance(&mut session, &self.data.balance, &mut rng) {
+                    if let (Some(city), TurnStep::Cleared(report)) = (sea.as_mut(), &step) {
+                        city.record_sea_clear(report.stats);
+                    }
+                }
+                let after = session
+                    .endless
+                    .filter(|_| session.outcome == LevelOutcome::InProgress)
+                    .map(|run| {
+                        let mut endless =
+                            sea.map_or_else(|| self.city.endless.clone(), |city| city.endless);
+                        *endless.slot_mut(run.mode) = SavedBoard::from_session(&session);
+                        endless
+                    });
+                (session.outcome == LevelOutcome::Victory, after)
+            });
+        let keep = wins || endless_after.is_some();
+        self.new_sea_record = false;
         self.running_turn = Some(RunningTurn {
             turn,
             uncredited_fired: preview.fired_boosters.len() as u32,
             wins,
+            endless_after,
         });
-        wins
+        keep
+    }
+
+    /// Writes the file after a move which [`Self::begin_turn`] asked to keep, or after a Fury
+    /// which creates no turn. A win takes the usual path. A plain move of an endless board
+    /// leaves the `.bak` copy alone, and a read-only session writes nothing for it: trying
+    /// again at each move would stall the board. Any other board is left unsaved.
+    pub fn save_move(&mut self) {
+        if self.running_turn.as_ref().is_some_and(|r| r.wins) {
+            self.persist();
+            return;
+        }
+        let endless = self
+            .active_session
+            .as_ref()
+            .is_some_and(|s| s.endless.is_some() && s.outcome == LevelOutcome::InProgress);
+        if !endless || self.detached || self.save_read_only {
+            return;
+        }
+        self.observe_wall_clock(now_unix_secs());
+        if let Err(err) = self.write_save(false) {
+            warn!("Wyrdstone save write skipped or failed: {err}");
+        }
     }
 
     /// Counts for the Endless Decree the boosters fired by the announced clear, once.
@@ -588,7 +646,12 @@ impl GameContext {
             .running_turn
             .as_mut()
             .map_or(0, |running| std::mem::take(&mut running.uncredited_fired));
-        if fired > 0 {
+        // A Calm Sea feeds nothing.
+        let calm = self
+            .active_session
+            .as_ref()
+            .is_some_and(LevelSession::is_calm_sea);
+        if fired > 0 && !calm {
             self.city.record_endless_decree_progress(
                 &self.data.quests,
                 EndlessDecreeKind::TriggerBoostersOrFury,
@@ -637,6 +700,14 @@ impl GameContext {
 
     /// Credits a committed clear to the stats, the bounties and the Endless Decree.
     fn credit_clear(&mut self, report: &ClearReport) {
+        if self
+            .active_session
+            .as_ref()
+            .is_some_and(LevelSession::is_calm_sea)
+        {
+            self.new_sea_record |= self.city.record_sea_clear(report.stats);
+            return;
+        }
         self.city.stats.record_clear(report.stats);
         let today = today_day_index();
         self.roll_daily_bounties(today);
@@ -696,8 +767,58 @@ impl GameContext {
         turn_won || celebrating
     }
 
+    /// The boards and records to keep while an endless board is under way: its live board in
+    /// its slot, or what the running turn leaves. `None` on any other board, and once a
+    /// Survival run is decided.
+    fn endless_in_progress(&self) -> Option<EndlessProgress> {
+        let session = self.active_session.as_ref()?;
+        let mode = session.endless?.mode;
+        if let Some(running) = &self.running_turn {
+            // The live board is in the middle of the turn: it cannot be stored.
+            return running.endless_after.clone();
+        }
+        if session.outcome != LevelOutcome::InProgress {
+            return None;
+        }
+        let mut endless = self.city.endless.clone();
+        *endless.slot_mut(mode) = SavedBoard::from_session(session);
+        Some(endless)
+    }
+
+    /// Puts the endless board under way back in its slot and drops its session. Does nothing
+    /// on any other board.
+    fn keep_endless_board(&mut self) {
+        if let Some(endless) = self.endless_in_progress() {
+            self.city.endless = endless;
+            self.active_session = None;
+            self.active_level_id = None;
+            self.running_turn = None;
+            self.armed_tool = None;
+        }
+    }
+
+    /// Records a Survival run whose last move has landed but which is not recorded yet: it
+    /// has no board left to keep. Does nothing otherwise.
+    fn settle_decided_run(&mut self) {
+        if !self
+            .active_session
+            .as_ref()
+            .is_some_and(|s| s.endless.is_some())
+        {
+            return;
+        }
+        let turn_wins = self.running_turn.as_ref().is_some_and(|r| r.wins);
+        if turn_wins || self.holds_unrecorded_win() {
+            self.abandon_active_session();
+        }
+    }
+
     /// Settles what the previous board left behind before another one is launched.
     fn prepare_launch(&mut self) {
+        self.settle_decided_run();
+        // Before anything below can save: an endless board is kept, not dropped.
+        self.keep_endless_board();
+        self.new_sea_record = false;
         let dropped_win = self.drop_unrecorded_win();
         self.bank_active_weekly_run();
         self.forfeit_gauntlet();
@@ -770,11 +891,19 @@ impl GameContext {
             return Err("match3.hud.restart_unavailable");
         }
         self.banked_weekly = None;
+        if let Some(session) = &self.active_session {
+            if session.is_calm_sea() {
+                return self.start_new_sea().map(|()| None);
+            }
+            if session.is_survival() && session.outcome == LevelOutcome::InProgress {
+                return Err("match3.hud.restart_unavailable");
+            }
+        }
         let streak = self.city.stats.win_streak;
         if self
             .active_session
             .as_ref()
-            .is_some_and(|s| !s.is_trial && !s.can_bank_weekly_run())
+            .is_some_and(|s| !s.is_trial && s.endless.is_none() && !s.can_bank_weekly_run())
         {
             self.city.reset_win_streak();
         }
@@ -877,6 +1006,19 @@ impl GameContext {
 
     /// Retreats from the running board. Returns what a forfeited Gauntlet paid.
     pub fn abandon_active_session(&mut self) -> Option<(ResourceBundle, u32)> {
+        if self
+            .active_session
+            .as_ref()
+            .is_some_and(|s| s.endless.is_some())
+        {
+            // An endless board is left, not given up: the win streak stays.
+            if self.leave_endless_board() == EndlessExit::Result {
+                self.record_finished_board();
+                self.active_session = None;
+                self.active_level_id = None;
+            }
+            return None;
+        }
         self.drop_unrecorded_win();
         if let Some(session) = self.active_session.take() {
             if session.level.building_id == wyrdstone_core::EXPEDITION_BUILDING_ID {
@@ -891,6 +1033,98 @@ impl GameContext {
         self.armed_tool = None;
         self.persist();
         paid
+    }
+
+    /// Starts or resumes the board of an endless mode. A new Survival run costs Endurance;
+    /// resuming one, and the Calm Sea, are free. Only the chosen patron applies to the board.
+    pub fn start_endless(&mut self, mode: EndlessMode) -> Result<(), &'static str> {
+        // Recorded before Endurance is spent, so that no save holds the cost without a board.
+        self.settle_decided_run();
+        // A run under way is either in its slot or on the board.
+        let resumes = self.city.endless.slot(mode).is_some()
+            || self
+                .endless_in_progress()
+                .is_some_and(|endless| endless.slot(mode).is_some());
+        if mode == EndlessMode::Survival
+            && !resumes
+            && !self.city.try_spend_energy(&self.data.balance)
+        {
+            return Err("city.error.not_enough_energy");
+        }
+        self.prepare_launch();
+        let city_bonuses = self.city.compute_bonuses(&self.data.balance);
+        // Nothing may save between taking the board out of its slot and owning its session.
+        let stored = self.city.endless.slot_mut(mode).take();
+        let session = match stored
+            .and_then(|board| board.restore(mode, city_bonuses, &self.data.balance, &mut self.rng))
+        {
+            Some(session) => session,
+            None => LevelSession::start_endless(
+                mode,
+                self.city.selected_patron,
+                self.city.compute_bonuses(&self.data.balance),
+                &self.data.balance,
+                &mut self.rng,
+            ),
+        };
+        self.shortage_guidance = None;
+        self.last_unlocked_modes.clear();
+        self.last_mastery_rank_up = None;
+        self.active_gauntlet = None;
+        self.active_level_id = Some(mode.id().to_string());
+        self.active_session = Some(session);
+        self.active_modal = ActiveModal::None;
+        self.armed_tool = None;
+        self.status_notice_key = None;
+        self.persist();
+        Ok(())
+    }
+
+    /// Forgets the sea under way or stored and starts a fresh Calm Sea. The records stay.
+    pub fn start_new_sea(&mut self) -> Result<(), &'static str> {
+        if self
+            .active_session
+            .as_ref()
+            .is_some_and(LevelSession::is_calm_sea)
+        {
+            // A turn under way has already saved what it reaches: the records must not go back.
+            if let Some(endless) = self.endless_in_progress() {
+                self.city.endless = endless;
+            }
+            self.running_turn = None;
+            self.active_session = None;
+            self.active_level_id = None;
+        }
+        self.city.endless.calm_sea = None;
+        self.start_endless(EndlessMode::CalmSea)
+    }
+
+    /// Leaves the endless board under way, playing its running turn to the end first. The
+    /// board is kept, unless the turn ended a Survival run: its leftover boosters are then
+    /// swept and the scene records it. The win streak stays. To be called only on a board
+    /// which has not been recorded; does nothing on any other board.
+    pub fn leave_endless_board(&mut self) -> EndlessExit {
+        if !self
+            .active_session
+            .as_ref()
+            .is_some_and(|s| s.endless.is_some())
+        {
+            return EndlessExit::Village;
+        }
+        while self.advance_turn().is_some() {}
+        if self
+            .active_session
+            .as_ref()
+            .is_some_and(|s| s.outcome == LevelOutcome::Victory)
+        {
+            self.flush_remaining_bonus_boosters();
+            // A save made before the run is recorded must hold it.
+            self.won_board_unrecorded = true;
+            return EndlessExit::Result;
+        }
+        self.keep_endless_board();
+        self.persist();
+        EndlessExit::Village
     }
 
     /// Ends the Expedition after a lost wave. The run leaves the save immediately.
@@ -978,6 +1212,13 @@ impl GameContext {
     }
 
     fn persist_checked(&mut self) -> Result<(), String> {
+        self.write_save(true)
+    }
+
+    /// Writes the save. `rotate_backup` keeps the previous good file as the `.bak` copy, which
+    /// the web build does not have.
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+    fn write_save(&mut self, rotate_backup: bool) -> Result<(), String> {
         #[cfg(target_arch = "wasm32")]
         {
             if self.save_read_only {
@@ -1059,7 +1300,7 @@ impl GameContext {
                 }
             }
             let snapshot = self.build_save_snapshot();
-            match snapshot.save_with_options(&path, self.save_file_verified) {
+            match snapshot.save_with_options(&path, rotate_backup && self.save_file_verified) {
                 Ok(report) => {
                     self.save_file_verified = true;
                     if has_saved_progress(&self.city, self.tutorial_step) {
@@ -1123,8 +1364,9 @@ impl GameContext {
     }
 
     fn build_save_snapshot(&self) -> SaveData {
-        // Neither a Gauntlet run nor a board is saved: the file holds the settled result while
-        // the live board goes on, and the next save replaces it, so nothing is paid twice. A
+        // An endless board is saved in its slot of the city, as it stands or as the running
+        // turn leaves it. Neither a Gauntlet run nor any other board is saved: the file holds
+        // the settled result while the live board goes on, and the next save replaces it, so nothing is paid twice. A
         // board whose win is decided, by the running turn or in its victory celebration, is
         // saved as recorded. A Gauntlet or Weekly run is saved with what a retreat would pay,
         // keeping the win streak: closing is not a retreat.
@@ -1137,6 +1379,9 @@ impl GameContext {
         }
         if let Some(session) = &self.active_session {
             settle_medalled_weekly(&mut city, &self.data, session);
+        }
+        if let Some(endless) = self.endless_in_progress() {
+            city.endless = endless;
         }
         SaveData {
             schema_version: wyrdstone_core::save::SAVE_SCHEMA_VERSION,
@@ -1847,6 +2092,10 @@ impl GameContext {
             self.start_boss_raid(&level_id)
         } else if level_id.starts_with("expedition_") {
             self.start_expedition()
+        } else if level_id == CALM_SEA_ID {
+            self.start_new_sea()
+        } else if level_id == SURVIVAL_ID {
+            self.start_endless(EndlessMode::Survival)
         } else if level_id == wyrdstone_core::BLITZ_BUILDING_ID {
             self.start_valhalla_blitz()
         } else {
@@ -1990,8 +2239,10 @@ impl GameContext {
             if outcome == LevelOutcome::Victory {
                 let before_modes_mask = self.city.unlocked_modes_mask();
                 let mut glory_before = self.city.glory;
-                // A solved Trial replayed for nothing new earns its consolation and no progression.
-                let mut trial_replay = false;
+                // A solved Trial replayed for nothing new, or a Survival run below Bronze,
+                // earns no progression.
+                let mut no_progress = false;
+                let tutorial_before = self.tutorial_step;
                 if self.tutorial_step == 1 {
                     self.tutorial_step = 2;
                 }
@@ -2037,7 +2288,7 @@ impl GameContext {
                         let victory =
                             s.city
                                 .record_trial_victory(&trial, trial_moves_used, &s.data.balance);
-                        trial_replay = !victory.first_clear && !victory.first_par;
+                        no_progress = !victory.first_clear && !victory.first_par;
                         self.last_rewards = victory.resources;
                         self.last_trial_par = Some(victory.hit_par);
                         self.last_trial_first_clear = victory.first_clear;
@@ -2064,6 +2315,16 @@ impl GameContext {
                             .record_blitz_run(score, &rewards, &self.data.balance);
                     self.last_blitz_medal = Some(medal);
                     self.last_blitz_new_best = is_new_best;
+                } else if building_id == SURVIVAL_ID {
+                    let receipt =
+                        self.city
+                            .record_survival_run(score, &rewards, &self.data.balance);
+                    self.last_blitz_medal = Some(receipt.medal);
+                    self.last_blitz_new_best = receipt.is_new_best;
+                    if !receipt.counts_as_win {
+                        no_progress = true;
+                        self.tutorial_step = tutorial_before;
+                    }
                 } else if building_id == wyrdstone_core::WEEKLY_CHALLENGE_BUILDING_ID {
                     let receipt = self.record_weekly_run(&level_id, score, &rewards);
                     self.last_weekly_medal = Some(receipt.medal);
@@ -2102,7 +2363,7 @@ impl GameContext {
                 }
                 self.last_discovered_relic_key = None;
                 self.last_skald_xp_gained = 0;
-                if !trial_replay {
+                if !no_progress {
                     let beats_boss =
                         boss_def.is_some() || building_id == wyrdstone_core::GAUNTLET_BUILDING_ID;
                     let skald_xp = if building_id == wyrdstone_core::GAUNTLET_BUILDING_ID
@@ -2597,6 +2858,7 @@ impl GameContext {
             newer_backup_preserved: false,
             running_turn: None,
             won_board_unrecorded: false,
+            new_sea_record: false,
             detached: false,
             rng: StdRng::seed_from_u64(42),
         }
@@ -3814,6 +4076,7 @@ mod read_only_notice_tests {
             newer_backup_preserved: false,
             running_turn: None,
             won_board_unrecorded: false,
+            new_sea_record: false,
             detached: false,
             rng: StdRng::seed_from_u64(42),
         };
@@ -3869,5 +4132,739 @@ mod energy_regen_tests {
         assert_eq!(gained_to_cap, cap - 12);
         assert_eq!(city.energy, cap);
         assert_eq!(anchor, now);
+    }
+}
+
+#[cfg(test)]
+mod endless_state_tests {
+    use super::read_only_notice_tests::TempSaveDir;
+    use super::*;
+    use wyrdstone_core::{Booster, CellPos, PatronGod};
+
+    const MODES: [EndlessMode; 2] = [EndlessMode::CalmSea, EndlessMode::Survival];
+    /// Endurance held by the test context.
+    const ENERGY: u32 = 40;
+
+    fn context(dir: &TempSaveDir) -> GameContext {
+        let mut ctx = GameContext::for_tests();
+        ctx.save_path = Some(dir.path.join("save.json"));
+        let hub = ctx.data.buildings[0].id.clone();
+        ctx.city.building_tiers.insert(hub, 1);
+        ctx.city.energy = ENERGY;
+        ctx.persist();
+        ctx
+    }
+
+    fn started(dir: &TempSaveDir, mode: EndlessMode) -> GameContext {
+        let mut ctx = context(dir);
+        ctx.start_endless(mode).expect("the board starts");
+        ctx
+    }
+
+    fn save_file(dir: &TempSaveDir) -> PathBuf {
+        dir.path.join("save.json")
+    }
+
+    fn read(path: &std::path::Path) -> SaveData {
+        let json = std::fs::read_to_string(path).expect("saved");
+        SaveData::from_json(&json).expect("readable")
+    }
+
+    fn saved(dir: &TempSaveDir) -> CityState {
+        read(&save_file(dir)).city
+    }
+
+    fn session(ctx: &GameContext) -> &LevelSession {
+        ctx.active_session.as_ref().expect("a board")
+    }
+
+    fn session_mut(ctx: &mut GameContext) -> &mut LevelSession {
+        ctx.active_session.as_mut().expect("a board")
+    }
+
+    fn live_board(ctx: &GameContext) -> Option<SavedBoard> {
+        SavedBoard::from_session(session(ctx))
+    }
+
+    fn hint(ctx: &GameContext) -> (CellPos, CellPos) {
+        session(ctx).board.find_hint_move().expect("a move")
+    }
+
+    /// Starts a move as the scene does. True when the file must be written.
+    fn start_swap(ctx: &mut GameContext, (a, b): (CellPos, CellPos)) -> bool {
+        let Ok((turn, TurnStep::ClearPending(preview))) = session_mut(ctx).begin_swap(a, b) else {
+            panic!("the move starts");
+        };
+        ctx.begin_turn(turn, &preview)
+    }
+
+    /// Starts a move and writes it, as the scene does.
+    fn land(ctx: &mut GameContext, swap: (CellPos, CellPos)) {
+        assert!(start_swap(ctx, swap), "the move is kept");
+        ctx.save_move();
+    }
+
+    fn finish(ctx: &mut GameContext) {
+        while ctx.advance_turn().is_some() {}
+    }
+
+    fn play(ctx: &mut GameContext) {
+        let swap = hint(ctx);
+        land(ctx, swap);
+        finish(ctx);
+    }
+
+    fn set_booster(ctx: &mut GameContext, pos: CellPos, booster: Booster) {
+        let cell = session_mut(ctx).board.get_mut(pos).expect("a cell");
+        cell.booster = booster;
+    }
+
+    /// Two boosters side by side, whose swap fuses them.
+    fn super_combo(ctx: &mut GameContext) -> (CellPos, CellPos) {
+        let (a, b) = (CellPos::new(3, 3), CellPos::new(4, 3));
+        set_booster(ctx, a, Booster::Bomb);
+        set_booster(ctx, b, Booster::LineHorizontal);
+        (a, b)
+    }
+
+    /// Leaves a Survival run one swap from its end, with boosters left to sweep.
+    fn on_the_last_move(ctx: &mut GameContext, score: u32) {
+        set_booster(ctx, CellPos::new(0, 0), Booster::Bomb);
+        set_booster(ctx, CellPos::new(7, 0), Booster::Bomb);
+        let bound = ctx.data.balance.survival.swap_bound();
+        let session = session_mut(ctx);
+        session.moves_left = 1;
+        session.score = score;
+        session.endless.as_mut().expect("endless").moves_played = bound - 1;
+    }
+
+    fn json(city: &CityState) -> String {
+        serde_json::to_string(city).expect("serializes")
+    }
+
+    /// The fired-booster Decree of a late cycle, as in the board tests.
+    const DECREE_BOOSTERS_INDEX: u32 = 38;
+
+    /// Opens the Endless Decrees on the one which counts fired boosters.
+    fn open_booster_decree(ctx: &mut GameContext) {
+        let quests: Vec<String> = ctx.data.quests.iter().map(|q| q.id.clone()).collect();
+        ctx.city.claimed_quests.extend(quests);
+        ctx.city.endless_decree.index = DECREE_BOOSTERS_INDEX;
+        ctx.city.endless_decree.progress = 0;
+        assert!(ctx.city.is_endless_decree_active(&ctx.data.quests));
+    }
+
+    #[test]
+    fn a_calm_sea_turn_feeds_only_its_records() {
+        let dir = TempSaveDir::new("calm_nothing");
+        let mut ctx = started(&dir, EndlessMode::CalmSea);
+        ctx.city.stats.win_streak = 4;
+        ctx.roll_daily_bounties(today_day_index());
+        open_booster_decree(&mut ctx);
+        let before = ctx.city.clone();
+        let swap = super_combo(&mut ctx);
+        land(&mut ctx, swap);
+        finish(&mut ctx);
+        for _ in 0..30 {
+            play(&mut ctx);
+        }
+
+        let mut expected = before;
+        expected.endless = ctx.city.endless.clone();
+        assert_eq!(json(&ctx.city), json(&expected));
+        assert!(ctx.city.endless.sea_runes_cleared > 0);
+        assert!(ctx.city.endless.best_sea_cascade > 1);
+        assert_eq!(ctx.city.endless.best_survival_score, 0);
+    }
+
+    #[test]
+    fn a_beaten_cascade_is_flagged_by_the_turn_which_beats_it() {
+        let dir = TempSaveDir::new("calm_flag");
+        let mut ctx = started(&dir, EndlessMode::CalmSea);
+        let mut flagged = 0;
+        for _ in 0..60 {
+            let before = ctx.city.endless.best_sea_cascade;
+            play(&mut ctx);
+            let beaten = ctx.city.endless.best_sea_cascade > before;
+            assert_eq!(std::mem::take(&mut ctx.new_sea_record), beaten);
+            flagged += u32::from(beaten);
+        }
+        assert!(flagged > 0, "no cascade in sixty moves");
+    }
+
+    #[test]
+    fn every_snapshot_of_a_turn_holds_the_board_the_turn_reaches() {
+        for mode in MODES {
+            for fused in [false, true] {
+                let dir = TempSaveDir::new(&format!("steps_{}_{fused}", mode.id()));
+                let mut ctx = started(&dir, mode);
+                for _ in 0..if fused { 1 } else { 8 } {
+                    let swap = if fused {
+                        super_combo(&mut ctx)
+                    } else {
+                        hint(&ctx)
+                    };
+                    assert!(start_swap(&mut ctx, swap));
+                    let mut snapshots = vec![ctx.build_save_snapshot().city.endless];
+                    while ctx.advance_turn().is_some() {
+                        snapshots.push(ctx.build_save_snapshot().city.endless);
+                    }
+                    let mut reached = ctx.city.endless.clone();
+                    *reached.slot_mut(mode) = live_board(&ctx);
+                    assert!(reached.slot(mode).is_some());
+                    for (step, snapshot) in snapshots.iter().enumerate() {
+                        assert_eq!(*snapshot, reached, "{mode:?} step {step}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn closing_during_a_move_reloads_the_board_after_it() {
+        for mode in MODES {
+            let dir = TempSaveDir::new(&format!("reload_{}", mode.id()));
+            let mut ctx = started(&dir, mode);
+            let swap = hint(&ctx);
+            land(&mut ctx, swap);
+            let file = saved(&dir);
+            finish(&mut ctx);
+            assert_eq!(
+                file.endless.slot(mode).cloned(),
+                live_board(&ctx),
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_energy_point_earned_during_a_turn_saves_the_board_after_it() {
+        let dir = TempSaveDir::new("regen_turn");
+        let mut ctx = started(&dir, EndlessMode::Survival);
+        let swap = hint(&ctx);
+        assert!(start_swap(&mut ctx, swap));
+        let energy = ctx.city.energy;
+        ctx.energy_regen_anchor_unix_secs =
+            now_unix_secs() - 2 * ctx.data.balance.energy_regen_seconds;
+        let mut app = App::new();
+        app.insert_resource(ctx);
+        app.add_systems(Update, tick_energy_regen);
+        app.update();
+
+        let mut ctx = app.world().resource::<GameContext>().clone();
+        assert!(ctx.city.energy > energy, "no point was earned");
+        let file = saved(&dir);
+        assert_eq!(file.energy, ctx.city.energy);
+        finish(&mut ctx);
+        assert_eq!(file.endless.survival, live_board(&ctx));
+    }
+
+    /// Plays the last move of a run and ends it as `how` says. Returns the saved city.
+    fn end_the_run(how: &str, score: u32) -> CityState {
+        let dir = TempSaveDir::new(&format!("end_{how}_{score}"));
+        let mut ctx = started(&dir, EndlessMode::Survival);
+        on_the_last_move(&mut ctx, score);
+        let swap = hint(&ctx);
+        land(&mut ctx, swap);
+        match how {
+            "close" => {}
+            "leave" => {
+                assert_eq!(ctx.leave_endless_board(), EndlessExit::Result);
+                // A save made before the result screen holds the run too.
+                ctx.persist();
+                assert_eq!(saved(&dir).endless.survival, None);
+                assert!(matches!(
+                    ctx.record_finished_board(),
+                    BoardRecord::ResultScreen
+                ));
+            }
+            _ => {
+                finish(&mut ctx);
+                assert_eq!(session(&ctx).outcome, LevelOutcome::Victory);
+                ctx.save_won_board();
+                let mut swept = 0;
+                while let Some(blast) = {
+                    let ctx = &mut ctx;
+                    let session = ctx.active_session.as_mut().expect("a board");
+                    session.detonate_next_bonus_booster(&ctx.data.balance, &mut ctx.rng)
+                } {
+                    ctx.city.stats.record_clear(blast.stats);
+                    swept += 1;
+                }
+                assert!(swept > 0, "nothing left to sweep");
+                ctx.record_finished_board();
+            }
+        }
+        let city = saved(&dir);
+        if how != "close" {
+            assert_eq!(city.endless.best_survival_score, ctx.last_score);
+            // Nothing more is paid by a later save.
+            ctx.persist();
+            assert_eq!(saved(&dir).resources, city.resources);
+            assert_eq!(saved(&dir).glory, city.glory);
+        }
+        city
+    }
+
+    #[test]
+    fn the_last_move_is_recorded_once_and_alike_however_the_run_is_left() {
+        let bronze = GameContext::for_tests().data.balance.survival.bronze_score;
+        let closed = end_the_run("close", bronze);
+        assert_eq!(closed.endless.survival, None);
+        assert!(closed.endless.best_survival_score > bronze);
+        assert_eq!(closed.stats.total_victories, 1);
+        for how in ["leave", "celebrate"] {
+            let other = end_the_run(how, bronze);
+            assert_eq!(other.endless, closed.endless, "{how}");
+            assert_eq!(other.resources, closed.resources, "{how}");
+            assert_eq!(other.glory, closed.glory, "{how}");
+            assert_eq!(other.stats.total_victories, 1, "{how}");
+            assert_eq!(other.skald_pass.xp, closed.skald_pass.xp, "{how}");
+        }
+    }
+
+    #[test]
+    fn a_run_below_bronze_keeps_the_streak_and_feeds_no_won_board() {
+        let dir = TempSaveDir::new("below_bronze");
+        let mut ctx = started(&dir, EndlessMode::Survival);
+        ctx.city.stats.win_streak = 3;
+        ctx.tutorial_step = 1;
+        let xp = ctx.city.skald_pass.xp;
+        on_the_last_move(&mut ctx, 0);
+        let swap = hint(&ctx);
+        land(&mut ctx, swap);
+        finish(&mut ctx);
+        ctx.flush_remaining_bonus_boosters();
+        ctx.record_finished_board();
+
+        assert_eq!(ctx.last_blitz_medal, Some(wyrdstone_core::BlitzMedal::None));
+        assert!(ctx.last_blitz_new_best);
+        assert_eq!(ctx.city.endless.best_survival_score, ctx.last_score);
+        assert_eq!(ctx.city.stats.win_streak, 3);
+        assert_eq!(ctx.city.stats.total_victories, 0);
+        assert_eq!(ctx.city.skald_pass.xp, xp);
+        assert_eq!(ctx.last_skald_xp_gained, 0);
+        assert_eq!(ctx.tutorial_step, 1);
+    }
+
+    #[test]
+    fn leaving_an_endless_board_keeps_it_and_the_streak() {
+        type Leave = fn(&mut GameContext);
+        let ways: [(&str, Leave); 2] = [
+            ("leave", |ctx| {
+                assert_eq!(ctx.leave_endless_board(), EndlessExit::Village);
+            }),
+            ("abandon", |ctx| {
+                ctx.abandon_active_session();
+            }),
+        ];
+        for mode in MODES {
+            for (how, leave) in ways {
+                for mid_turn in [false, true] {
+                    let name = format!("{how}_{}_{mid_turn}", mode.id());
+                    let dir = TempSaveDir::new(&name);
+                    let mut ctx = started(&dir, mode);
+                    ctx.city.stats.win_streak = 5;
+                    let swap = hint(&ctx);
+                    land(&mut ctx, swap);
+                    if !mid_turn {
+                        finish(&mut ctx);
+                    }
+                    let mut expected = ctx.clone();
+                    expected.save_path = None;
+                    finish(&mut expected);
+
+                    leave(&mut ctx);
+
+                    assert!(ctx.active_session.is_none(), "{name}");
+                    assert!(ctx.active_level_id.is_none(), "{name}");
+                    assert!(!ctx.has_running_turn(), "{name}");
+                    assert_eq!(ctx.city.stats.win_streak, 5, "{name}");
+                    assert_eq!(
+                        ctx.city.endless.slot(mode).cloned(),
+                        live_board(&expected),
+                        "{name}"
+                    );
+                    assert_eq!(saved(&dir).endless, ctx.city.endless, "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn survival_costs_endurance_once_and_resumes_for_free() {
+        let dir = TempSaveDir::new("survival_cost");
+        let mut ctx = context(&dir);
+        let cost = ctx.data.balance.energy_cost_per_level;
+        ctx.city.energy = cost - 1;
+        assert_eq!(
+            ctx.start_endless(EndlessMode::Survival),
+            Err("city.error.not_enough_energy")
+        );
+        assert!(ctx.active_session.is_none());
+        assert_eq!(ctx.city.energy, cost - 1);
+
+        ctx.city.energy = cost;
+        ctx.start_endless(EndlessMode::Survival).expect("starts");
+        assert_eq!(saved(&dir).energy, 0);
+        play(&mut ctx);
+        let board = live_board(&ctx);
+        // Asked again while the board is under way, then from the village.
+        ctx.start_endless(EndlessMode::Survival).expect("resumes");
+        assert_eq!(live_board(&ctx), board);
+        ctx.leave_endless_board();
+        ctx.start_endless(EndlessMode::Survival).expect("resumes");
+        assert_eq!(live_board(&ctx), board);
+        assert_eq!(ctx.city.energy, 0);
+        assert_eq!(saved(&dir).energy, 0);
+        assert_eq!(saved(&dir).endless.survival, board);
+        assert_eq!(ctx.active_level_id.as_deref(), Some(SURVIVAL_ID));
+    }
+
+    #[test]
+    fn a_save_made_while_an_endless_board_starts_loses_nothing() {
+        type Before = fn(&mut GameContext);
+        // Both make the launch write the file before the board is taken.
+        let befores: [(&str, Before); 2] = [
+            ("weekly", |ctx| {
+                ctx.start_weekly_challenge().expect("weekly starts");
+                ctx.active_session.as_mut().expect("a board").score =
+                    wyrdstone_core::WEEKLY_MEDAL_THRESHOLDS[0];
+            }),
+            ("won", |ctx| {
+                let level_id = ctx.data.levels[0].id.clone();
+                ctx.start_level(&level_id).expect("level starts");
+                ctx.active_session.as_mut().expect("a board").outcome = LevelOutcome::Victory;
+                ctx.save_won_board();
+            }),
+        ];
+        for mode in MODES {
+            for (name, before) in befores {
+                let dir = TempSaveDir::new(&format!("kill_{name}_{}", mode.id()));
+                let mut ctx = started(&dir, mode);
+                play(&mut ctx);
+                let board = live_board(&ctx);
+                ctx.leave_endless_board();
+                before(&mut ctx);
+                let energy = ctx.city.energy;
+
+                ctx.start_endless(mode).expect("resumes");
+
+                // The rotated copy is the file as the launch left it midway.
+                let midway = read(&SaveData::backup_path(&save_file(&dir))).city;
+                assert_eq!(midway.endless.slot(mode).cloned(), board, "{name}");
+                assert_eq!(midway.energy, energy, "{name}");
+                assert_eq!(saved(&dir).endless.slot(mode).cloned(), board, "{name}");
+                assert_eq!(saved(&dir).energy, energy, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn another_launch_keeps_the_endless_board() {
+        for mode in MODES {
+            for mid_turn in [false, true] {
+                let dir = TempSaveDir::new(&format!("launch_{}_{mid_turn}", mode.id()));
+                let mut ctx = started(&dir, mode);
+                let swap = hint(&ctx);
+                land(&mut ctx, swap);
+                if !mid_turn {
+                    finish(&mut ctx);
+                }
+                let mut expected = ctx.clone();
+                expected.save_path = None;
+                finish(&mut expected);
+                let level_id = ctx.data.levels[0].id.clone();
+
+                ctx.start_level(&level_id).expect("level starts");
+
+                assert_eq!(ctx.city.endless.slot(mode).cloned(), live_board(&expected));
+                assert_eq!(saved(&dir).endless, ctx.city.endless);
+            }
+        }
+    }
+
+    #[test]
+    fn a_fury_without_a_turn_is_saved_at_once() {
+        for patron in [PatronGod::Loki, PatronGod::Odin] {
+            for mode in MODES {
+                let dir = TempSaveDir::new(&format!("fury_{patron:?}_{}", mode.id()));
+                let mut ctx = context(&dir);
+                ctx.city.selected_patron = patron;
+                ctx.start_endless(mode).expect("starts");
+                let tuning = ctx.data.balance.session;
+                let session = session_mut(&mut ctx);
+                session.fury = session.fury_max;
+                let ctx_ref = &mut ctx;
+                let outcome = ctx_ref
+                    .active_session
+                    .as_mut()
+                    .and_then(|s| s.trigger_fury(&tuning, &mut ctx_ref.rng))
+                    .expect("the Fury fires");
+                assert!(outcome.turn.is_none());
+
+                ctx.save_move();
+
+                let slot = saved(&dir).endless.slot(mode).cloned();
+                assert_eq!(slot, live_board(&ctx), "{patron:?} {mode:?}");
+                assert_eq!(slot.map(|board| board.fury), Some(0));
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_sea_replaces_the_old_one_and_keeps_the_records() {
+        type Again = fn(&mut GameContext);
+        let ways: [(&str, Again); 4] = [
+            ("new_sea", |ctx| ctx.start_new_sea().expect("starts")),
+            ("restart_board", |ctx| {
+                assert!(ctx.restart_board().expect("restarts").is_none());
+            }),
+            ("restart_level", |ctx| {
+                ctx.restart_active_level().expect("restarts");
+            }),
+            ("stored", |ctx| {
+                ctx.leave_endless_board();
+                ctx.start_new_sea().expect("starts");
+            }),
+        ];
+        for (name, again) in ways {
+            let dir = TempSaveDir::new(name);
+            let mut ctx = started(&dir, EndlessMode::CalmSea);
+            ctx.city.stats.win_streak = 2;
+            play(&mut ctx);
+            let old = live_board(&ctx);
+            let runes = ctx.city.endless.sea_runes_cleared;
+            let energy = ctx.city.energy;
+
+            again(&mut ctx);
+
+            assert_ne!(live_board(&ctx), old, "{name}");
+            assert_eq!(session(&ctx).score, 0, "{name}");
+            assert_eq!(ctx.city.endless.sea_runes_cleared, runes, "{name}");
+            assert_eq!(ctx.city.stats.win_streak, 2, "{name}");
+            assert_eq!(ctx.city.energy, energy, "{name}");
+            assert_eq!(saved(&dir).endless.calm_sea, live_board(&ctx), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_new_sea_in_mid_cascade_keeps_what_the_move_saved() {
+        let dir = TempSaveDir::new("new_sea_mid_turn");
+        let mut ctx = started(&dir, EndlessMode::CalmSea);
+        let swap = super_combo(&mut ctx);
+        land(&mut ctx, swap);
+        let landed = saved(&dir).endless;
+        assert!(landed.sea_runes_cleared > ctx.city.endless.sea_runes_cleared);
+
+        ctx.start_new_sea().expect("starts");
+
+        for endless in [ctx.city.endless.clone(), saved(&dir).endless] {
+            assert_eq!(endless.sea_runes_cleared, landed.sea_runes_cleared);
+            assert_eq!(endless.best_sea_cascade, landed.best_sea_cascade);
+        }
+    }
+
+    #[test]
+    fn another_launch_records_a_run_decided_by_its_last_move() {
+        type Launch = fn(&mut GameContext);
+        // What each launch spends.
+        let launches: [(&str, Launch); 3] = [
+            ("village", |ctx| {
+                let level_id = ctx.data.levels[0].id.clone();
+                ctx.start_level(&level_id).expect("level starts");
+            }),
+            ("sea", |ctx| {
+                ctx.start_endless(EndlessMode::CalmSea).expect("starts")
+            }),
+            ("run", |ctx| {
+                ctx.start_endless(EndlessMode::Survival).expect("starts")
+            }),
+        ];
+        let score = GameContext::for_tests().data.balance.survival.bronze_score;
+        for (name, launch) in launches {
+            for celebrating in [false, true] {
+                let dir = TempSaveDir::new(&format!("decided_{name}_{celebrating}"));
+                let mut ctx = started(&dir, EndlessMode::Survival);
+                on_the_last_move(&mut ctx, score);
+                let swap = hint(&ctx);
+                land(&mut ctx, swap);
+                if celebrating {
+                    finish(&mut ctx);
+                    ctx.save_won_board();
+                }
+                let energy = ctx.city.energy;
+                let cost = ctx.data.balance.energy_cost_per_level;
+
+                launch(&mut ctx);
+
+                let spent = if name == "sea" { 0 } else { cost };
+                for city in [ctx.city.clone(), saved(&dir)] {
+                    assert!(city.endless.best_survival_score > score, "{name}");
+                    assert_eq!(city.stats.total_victories, 1, "{name}");
+                    assert_eq!(city.energy, energy - spent, "{name}");
+                }
+                if name == "run" {
+                    assert_eq!(session(&ctx).score, 0);
+                    assert_eq!(saved(&dir).endless.survival, live_board(&ctx));
+                } else {
+                    assert_eq!(saved(&dir).endless.survival, None, "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_endless_board_takes_nothing_from_the_loadout_but_its_patron() {
+        for mode in MODES {
+            let dir = TempSaveDir::new(&format!("loadout_{}", mode.id()));
+            let mut ctx = context(&dir);
+            let amulet = ctx.data.amulets[0].id.clone();
+            ctx.city.crafted_amulets.insert(amulet.clone());
+            ctx.city.equipped_amulet = Some(amulet);
+            ctx.city.stats.win_streak = 20;
+            ctx.city.selected_patron = PatronGod::Thor;
+            ctx.city.patron_devotion.insert(PatronGod::Thor, 3);
+            ctx.city.active_war_draught = Some(wyrdstone_core::WarDraught::MeadOfPoetry);
+            assert!(ctx.city.active_amulet_effect(&ctx.data.amulets).is_some());
+            let mut dice = ctx.rng.clone();
+            let plain = LevelSession::start_endless(
+                mode,
+                PatronGod::Thor,
+                ctx.city.compute_bonuses(&ctx.data.balance),
+                &ctx.data.balance,
+                &mut dice,
+            );
+
+            ctx.start_endless(mode).expect("starts");
+
+            assert_eq!(format!("{:?}", session(&ctx)), format!("{plain:?}"));
+            assert!(ctx.city.active_war_draught.is_some(), "{mode:?}");
+
+            let board = live_board(&ctx);
+            ctx.leave_endless_board();
+            ctx.city.selected_patron = PatronGod::Loki;
+            ctx.start_endless(mode).expect("resumes");
+            assert_eq!(session(&ctx).patron, PatronGod::Thor, "{mode:?}");
+            assert_eq!(live_board(&ctx), board, "{mode:?}");
+            assert!(ctx.city.active_war_draught.is_some(), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_survival_run_under_way_cannot_be_restarted_and_a_finished_one_can() {
+        let dir = TempSaveDir::new("survival_restart");
+        let mut ctx = started(&dir, EndlessMode::Survival);
+        ctx.city.stats.win_streak = 2;
+        let board = live_board(&ctx);
+        assert_eq!(
+            ctx.restart_board().map(|_| ()),
+            Err("match3.hud.restart_unavailable")
+        );
+        assert_eq!(live_board(&ctx), board);
+
+        on_the_last_move(&mut ctx, 0);
+        let swap = hint(&ctx);
+        land(&mut ctx, swap);
+        finish(&mut ctx);
+        ctx.record_finished_board();
+        let energy = ctx.city.energy;
+        ctx.restart_board().expect("a new run");
+        assert_eq!(session(&ctx).outcome, LevelOutcome::InProgress);
+        assert_eq!(session(&ctx).score, 0);
+        assert_eq!(
+            ctx.city.energy,
+            energy - ctx.data.balance.energy_cost_per_level
+        );
+        assert_eq!(ctx.city.stats.win_streak, 2);
+    }
+
+    #[test]
+    fn new_saga_erases_the_boards_and_an_import_brings_its_own() {
+        let dir = TempSaveDir::new("saga_import");
+        let mut ctx = started(&dir, EndlessMode::CalmSea);
+        play(&mut ctx);
+        ctx.start_endless(EndlessMode::Survival).expect("starts");
+        let backup = ctx.build_save_snapshot().city.endless;
+        assert!(backup.calm_sea.is_some() && backup.survival.is_some());
+        ctx.export_backup().expect("export");
+
+        let swap = hint(&ctx);
+        land(&mut ctx, swap);
+        ctx.import_backup().expect("import");
+        assert!(ctx.active_session.is_none() && !ctx.has_running_turn());
+        assert_eq!(ctx.city.endless, backup);
+        assert_eq!(saved(&dir).endless, backup);
+
+        ctx.city.energy = ENERGY;
+        ctx.start_endless(EndlessMode::Survival).expect("resumes");
+        let swap = hint(&ctx);
+        land(&mut ctx, swap);
+        assert!(ctx.reset_saga());
+        assert_eq!(ctx.city.endless, EndlessProgress::default());
+        assert_eq!(saved(&dir).endless, EndlessProgress::default());
+    }
+
+    #[test]
+    fn a_read_only_session_writes_nothing_at_a_move() {
+        let dir = TempSaveDir::new("endless_read_only");
+        let mut ctx = started(&dir, EndlessMode::CalmSea);
+        std::fs::write(save_file(&dir), "from a newer version").expect("write");
+        ctx.save_read_only = true;
+        ctx.save_read_only_cause = Some(ReadOnlyCause::NewerVersion);
+        play(&mut ctx);
+        let kept = std::fs::read_to_string(save_file(&dir)).expect("read");
+        assert_eq!(kept, "from a newer version");
+        assert_eq!(ctx.status_notice_key, None);
+    }
+
+    #[test]
+    fn a_move_leaves_the_backup_copy_and_the_end_of_a_run_rotates_it() {
+        let dir = TempSaveDir::new("endless_bak");
+        let mut ctx = started(&dir, EndlessMode::Survival);
+        let backup = SaveData::backup_path(&save_file(&dir));
+        std::fs::write(&backup, "untouched").expect("write");
+        play(&mut ctx);
+        assert_eq!(std::fs::read_to_string(&backup).expect("read"), "untouched");
+        assert!(saved(&dir).endless.survival.is_some());
+
+        on_the_last_move(&mut ctx, 0);
+        let swap = hint(&ctx);
+        land(&mut ctx, swap);
+        assert_ne!(std::fs::read_to_string(&backup).expect("read"), "untouched");
+    }
+
+    #[test]
+    fn other_boards_are_saved_as_before() {
+        type Launch = fn(&mut GameContext);
+        let launches: [(&str, Launch); 3] = [
+            ("village", |ctx| {
+                let level_id = ctx.data.levels[0].id.clone();
+                ctx.start_level(&level_id).expect("level starts");
+            }),
+            ("blitz", |ctx| ctx.start_valhalla_blitz().expect("starts")),
+            ("daily", |ctx| ctx.start_daily_trial().expect("starts")),
+        ];
+        for (name, launch) in launches {
+            let dir = TempSaveDir::new(name);
+            let mut ctx = started(&dir, EndlessMode::CalmSea);
+            ctx.leave_endless_board();
+            launch(&mut ctx);
+            let unchanged = |ctx: &GameContext| {
+                assert_eq!(
+                    json(&ctx.build_save_snapshot().city),
+                    json(&ctx.city),
+                    "{name}"
+                );
+            };
+            unchanged(&ctx);
+            std::fs::remove_file(save_file(&dir)).expect("delete the save");
+            ctx.save_move();
+            let swap = hint(&ctx);
+            assert!(!start_swap(&mut ctx, swap), "{name}");
+            unchanged(&ctx);
+            ctx.save_move();
+            assert!(!save_file(&dir).exists(), "{name}");
+        }
     }
 }

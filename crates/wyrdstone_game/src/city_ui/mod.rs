@@ -46,7 +46,7 @@ use bevy::window::{MonitorSelection, PrimaryWindow, WindowMode, WindowResized};
 #[cfg(any(target_os = "android", target_arch = "wasm32"))]
 use bevy::window::{PrimaryWindow, WindowResized};
 use wyrdstone_core::{
-    ActiveTool, EndlessDecreeKind, GameDataBundle, I18nCatalog, PatronGod, PlayMode,
+    ActiveTool, EndlessDecreeKind, EndlessMode, GameDataBundle, I18nCatalog, PatronGod, PlayMode,
     QuestCondition, RealmTheme,
 };
 
@@ -630,6 +630,8 @@ pub enum CityAction {
     PlayDailyTrial,
     StartExpedition,
     StartValhallaBlitz,
+    /// Starts an endless board, or resumes the stored one.
+    StartEndless(EndlessMode),
     StartWeeklyChallenge,
     StartTrial(String),
     StartGauntlet,
@@ -3684,6 +3686,17 @@ pub fn handle_city_buttons(
                     }
                 }
             }
+            CityAction::StartEndless(mode) => match ctx.start_endless(*mode) {
+                Ok(()) => {
+                    next_state.set(AppState::Match3);
+                    return;
+                }
+                Err(err_key) => {
+                    ctx.status_notice_key = Some(err_key.to_string());
+                    play_sfx(&mut commands, &sound_bank, SfxKind::Invalid);
+                    rebuild = true;
+                }
+            },
             CityAction::StartWeeklyChallenge => {
                 if !ctx.city.is_mode_unlocked(PlayMode::WeeklyChallenge) {
                     ctx.status_notice_key =
@@ -5952,6 +5965,202 @@ mod tests {
             after.is_some() && ctx(&mut app).pending_bounty_payout.is_zero(),
             "the payout message was overwritten: {after:?}"
         );
+    }
+
+    const ENDLESS_MODES: [EndlessMode; 2] = [EndlessMode::CalmSea, EndlessMode::Survival];
+
+    /// Leaves a board of `mode` stored in the village, with `moves` left.
+    fn store_board(ctx: &mut GameContext, mode: EndlessMode, moves: u32) {
+        ctx.start_endless(mode).expect("the board starts");
+        ctx.leave_endless_board();
+        let board = ctx.city.endless.slot_mut(mode).as_mut().expect("stored");
+        board.moves_left = moves;
+    }
+
+    fn tap(app: &mut App, button: Entity) {
+        set(app, button, Interaction::Pressed);
+        frame(app, 0.0);
+        set(app, button, Interaction::Hovered);
+        frame(app, 0.0);
+    }
+
+    /// Visits the village and opens the Modes drawer, with the first modes unlocked.
+    fn visit_modes(app: &mut App, arrange: impl FnOnce(&mut GameContext)) {
+        app.world_mut()
+            .insert_resource(NextState::<AppState>::default());
+        visit(app, |ctx| {
+            arrange(ctx);
+            hub_tier_one(ctx);
+        });
+        let modes = button(app, |a| {
+            matches!(a, CityAction::ToggleDrawer(CityDrawer::Modes))
+        });
+        tap(app, modes);
+    }
+
+    fn endless_button(app: &mut App, mode: EndlessMode) -> Entity {
+        let world = app.world_mut();
+        world
+            .query::<(Entity, &CityAction)>()
+            .iter(world)
+            .find(|(_, action)| matches!(action, CityAction::StartEndless(m) if *m == mode))
+            .map(|(entity, _)| entity)
+            .expect("the card is in the drawer")
+    }
+
+    fn starts_a_board(app: &App) -> bool {
+        matches!(
+            app.world().resource::<NextState<AppState>>(),
+            NextState::Pending(AppState::Match3)
+        )
+    }
+
+    #[test]
+    fn the_modes_drawer_starts_and_resumes_both_endless_boards() {
+        let mut app = village_app();
+        for mode in ENDLESS_MODES {
+            for stored in [false, true] {
+                visit_modes(&mut app, |ctx| {
+                    if stored {
+                        store_board(ctx, mode, 7);
+                    }
+                });
+                let energy = ctx(&mut app).city.energy;
+                let cost = ctx(&mut app).data.balance.energy_cost_per_level;
+                let card = endless_button(&mut app, mode);
+                tap(&mut app, card);
+
+                let case = format!("{mode:?}, stored: {stored}");
+                assert!(starts_a_board(&app), "{case}");
+                let ctx = ctx(&mut app);
+                let session = ctx.active_session.as_ref().expect("a board");
+                assert_eq!(session.endless.map(|run| run.mode), Some(mode), "{case}");
+                if stored && mode == EndlessMode::Survival {
+                    assert_eq!(session.moves_left, 7, "{case}");
+                }
+                let spent = if mode == EndlessMode::Survival && !stored {
+                    cost
+                } else {
+                    0
+                };
+                assert_eq!(energy - ctx.city.energy, spent, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn survival_without_endurance_starts_nothing_but_resumes() {
+        let mut app = village_app();
+        let mode = EndlessMode::Survival;
+        visit_modes(&mut app, |ctx| ctx.city.energy = 0);
+        let card = endless_button(&mut app, mode);
+        tap(&mut app, card);
+        assert!(!starts_a_board(&app));
+        let line = {
+            let ctx = ctx(&mut app);
+            assert!(ctx.active_session.is_none());
+            assert_eq!(ctx.city.energy, 0);
+            assert_eq!(ctx.city.endless.slot(mode), None);
+            assert_eq!(
+                ctx.status_notice_key.as_deref(),
+                Some("city.error.not_enough_energy")
+            );
+            ctx.data.i18n.t("city.error.not_enough_energy").to_string()
+        };
+        assert!(is_drawn(&mut app, &line));
+
+        visit_modes(&mut app, |ctx| {
+            store_board(ctx, mode, 3);
+            ctx.city.energy = 0;
+        });
+        let card = endless_button(&mut app, mode);
+        tap(&mut app, card);
+        assert!(starts_a_board(&app));
+        assert_eq!(ctx(&mut app).city.energy, 0);
+    }
+
+    #[test]
+    fn the_endless_cards_show_their_state_and_record_in_both_languages() {
+        let mut app = village_app();
+        for language in [Language::En, Language::Fr] {
+            for stored in [false, true] {
+                for (record, runes) in [(0, 0), (12, 0), (0, 340), (12, 340)] {
+                    visit_modes(&mut app, |ctx| {
+                        ctx.data =
+                            GameDataBundle::load_bundled(language).expect("bundled data loads");
+                        ctx.city.endless.best_sea_cascade = record;
+                        ctx.city.endless.best_survival_score = record;
+                        ctx.city.endless.sea_runes_cleared = runes;
+                        if stored {
+                            for mode in ENDLESS_MODES {
+                                store_board(ctx, mode, 1);
+                            }
+                        }
+                    });
+                    let lines =
+                        {
+                            let ctx = ctx(&mut app);
+                            let i18n = &ctx.data.i18n;
+                            let cost = ctx.data.balance.energy_cost_per_level.to_string();
+                            let desc = |mode: &str, arg: &str| {
+                                let mut desc = i18n.t(&format!("endless.{mode}.desc")).to_string();
+                                if record > 0 {
+                                    desc.push('\n');
+                                    desc.push_str(&i18n.t_fmt(
+                                        &format!("endless.{mode}.record"),
+                                        &[(arg, record.to_string())],
+                                    ));
+                                }
+                                desc
+                            };
+                            let mut sea_desc = desc("calm_sea", "cascade");
+                            if runes > 0 {
+                                sea_desc.push('\n');
+                                sea_desc.push_str(&i18n.t_fmt(
+                                    "endless.calm_sea.runes",
+                                    &[("runes", runes.to_string())],
+                                ));
+                            }
+                            let buttons = if stored {
+                                [
+                                    i18n.t("endless.button.resume").to_string(),
+                                    i18n.t_fmt("endless.survival.resume", &[("moves", "1".into())]),
+                                ]
+                            } else {
+                                let start = i18n.t("endless.button.start").to_string();
+                                [
+                                    start.clone(),
+                                    i18n.t_fmt(
+                                        "city.button.play_cost",
+                                        &[("label", start), ("cost", cost)],
+                                    ),
+                                ]
+                            };
+                            let [sea_button, survival_button] = buttons;
+                            [
+                                i18n.t("endless.calm_sea.name").to_string(),
+                                sea_desc,
+                                sea_button,
+                                i18n.t("endless.survival.name").to_string(),
+                                desc("survival", "score"),
+                                survival_button,
+                            ]
+                        };
+                    let world = app.world_mut();
+                    let drawn: Vec<String> = world
+                        .query::<&Text>()
+                        .iter(world)
+                        .map(|text| text.0.clone())
+                        .collect();
+                    for line in lines {
+                        assert!(
+                            drawn.contains(&line),
+                            "{language:?}, stored: {stored}, record: {record}, runes: {runes}: {line}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

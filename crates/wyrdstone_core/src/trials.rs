@@ -121,7 +121,40 @@ impl TrialDef {
     }
 }
 
-/// Parses one board token; shared by the Trials grids and the voyage boards.
+/// Writes a cell of an open board in the grid notation: runes, line boosters, bombs and Bifrost
+/// shards. `None` for any other content.
+pub(crate) fn cell_token(cell: &Cell) -> Option<String> {
+    if cell.blocked
+        || cell.relic
+        || cell.chained
+        || cell.fog
+        || cell.ice_layers > 0
+        || cell.crate_layers > 0
+        || cell.curse_turns > 0
+    {
+        return None;
+    }
+    if cell.booster == Booster::BifrostShard {
+        return Some("X".to_string());
+    }
+    let base = match cell.rune? {
+        RuneType::Fire => 'F',
+        RuneType::Ice => 'I',
+        RuneType::Wood => 'W',
+        RuneType::Stone => 'S',
+        RuneType::Gold => 'G',
+        RuneType::Water => 'A',
+    };
+    let modifier = match cell.booster {
+        Booster::LineHorizontal => "h",
+        Booster::LineVertical => "v",
+        Booster::Bomb => "b",
+        Booster::None | Booster::BifrostShard => "",
+    };
+    Some(format!("{base}{modifier}"))
+}
+
+/// Parses one board token; shared by the Trials grids, the voyage boards and the endless boards.
 pub(crate) fn parse_cell_token(token: &str) -> Result<Cell, String> {
     let mut chars = token.chars();
     let Some(base) = chars.next() else {
