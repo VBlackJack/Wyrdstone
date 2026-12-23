@@ -342,6 +342,10 @@ impl GameContext {
             self.status_notice_key = Some(NOTICE_SAVE_WRITE_FAILED.to_string());
             return Err(err);
         }
+        if self.status_notice_key.as_deref() == Some(NOTICE_SAVE_WRITE_FAILED) {
+            // Some screens do not draw it: it must not be told once the save is written.
+            self.status_notice_key = None;
+        }
         self.web.seen_save = Some(json);
         self.save_file_verified = true;
         if has_saved_progress(&self.city, self.tutorial_step) {
@@ -1058,6 +1062,20 @@ mod tests {
         storage.set_fail_writes(WEB_STORAGE_SAVE_KEY, false);
         ctx.persist();
         assert_ne!(stored_save(&storage), kept);
+        assert_eq!(ctx.status_notice_key, None, "the save is no longer refused");
+    }
+
+    #[test]
+    fn a_save_leaves_the_other_notices_pending() {
+        let mut ctx = open_tab(&saved_storage());
+        ctx.status_notice_key = Some(NOTICE_BACKUP_OTHER_TAB.to_string());
+
+        ctx.persist();
+
+        assert_eq!(
+            ctx.status_notice_key.as_deref(),
+            Some(NOTICE_BACKUP_OTHER_TAB)
+        );
     }
 
     #[test]
