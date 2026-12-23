@@ -60,6 +60,8 @@ const BOSS_DISC: (f32, f32, f32) = (0.5, 0.525, 0.68);
 const BOSS_ASPECT: f32 = 208.0 / 196.0;
 
 const SWIPE_MIN_PX: f32 = 70.0;
+/// How many times wider than tall a travel must be to count as a swipe.
+const SWIPE_FLATNESS: f32 = 1.5;
 const TOAST_SECS: f32 = 2.8;
 const PULSE_SPEED: f32 = 2.6;
 const PULSE_AMOUNT: f32 = 0.05;
@@ -273,8 +275,55 @@ pub struct VoyageScreen {
     toast: Option<(String, f32)>,
     /// Chest just opened, shown until dismissed.
     opened_chest: Option<String>,
+    /// Where the mouse was pressed.
     press_at: Option<Vec2>,
+    /// The fingers that landed on this screen and may still swipe.
+    swipers: Vec<u64>,
     press_arm: PressArm,
+}
+
+impl VoyageScreen {
+    /// Returns the swipe of a finger lifted this frame and updates who may still swipe.
+    fn follow_swipers(&mut self, touches: &Touches) -> Option<VoyageAction> {
+        // The smallest id wins: the release order comes from a hash and varies.
+        let swipe = touches
+            .iter_just_released()
+            .filter(|t| {
+                let id = t.id();
+                // A finger that landed and lifted within this frame is not listed yet.
+                self.swipers.contains(&id)
+                    || (touches.just_pressed(id) && touches.get_pressed(id).is_none())
+            })
+            .filter_map(|t| swipe_action(t.distance()).map(|action| (t.id(), action)))
+            .min_by_key(|&(id, _)| id)
+            .map(|(_, action)| action);
+        // One page per gesture: the other fingers of a swipe must lift and land again.
+        if swipe.is_some() {
+            self.swipers.clear();
+        }
+        // Drops lifted and cancelled fingers. An id that landed again is a new finger.
+        self.swipers
+            .retain(|&id| touches.get_pressed(id).is_some() && !touches.just_pressed(id));
+        self.swipers.extend(
+            touches
+                .iter_just_pressed()
+                .map(|t| t.id())
+                .filter(|&id| touches.get_pressed(id).is_some()),
+        );
+        swipe
+    }
+}
+
+/// The realm change asked for by a press that travelled `delta` before its release.
+fn swipe_action(delta: Vec2) -> Option<VoyageAction> {
+    if delta.x.abs() < SWIPE_MIN_PX || delta.x.abs() <= delta.y.abs() * SWIPE_FLATNESS {
+        return None;
+    }
+    Some(if delta.x < 0.0 {
+        VoyageAction::NextRealm
+    } else {
+        VoyageAction::PreviousRealm
+    })
 }
 
 #[derive(Component)]
@@ -531,39 +580,22 @@ pub fn handle_voyage(
         .find(|(e, _, _)| tapped.contains(e))
         .map(|(_, _, a)| a.clone());
 
-    let pointer = touches
-        .iter_just_released()
-        .next()
-        .map(|t| t.position())
-        .or_else(|| window.cursor_position());
-    let pressed = touches
-        .iter_just_pressed()
-        .next()
-        .map(|t| t.position())
-        .or_else(|| {
-            mouse
-                .just_pressed(MouseButton::Left)
-                .then(|| window.cursor_position())
-                .flatten()
-        });
-    if pressed.is_some() {
-        screen.press_at = pressed;
-    }
-    let released =
-        mouse.just_released(MouseButton::Left) || touches.iter_just_released().next().is_some();
-    if released {
-        let from = screen.press_at.take();
-        let overlay = overlay_open(&ctx, &screen);
-        if let (Some(from), Some(to), false) = (from, pointer, overlay) {
-            let delta = to - from;
-            if delta.x.abs() >= SWIPE_MIN_PX && delta.x.abs() > delta.y.abs() * 1.5 {
-                action = Some(if delta.x < 0.0 {
-                    VoyageAction::NextRealm
-                } else {
-                    VoyageAction::PreviousRealm
-                });
-            }
+    if mouse.just_pressed(MouseButton::Left) {
+        if let Some(at) = window.cursor_position() {
+            screen.press_at = Some(at);
         }
+    }
+    let mut swipe = None;
+    if mouse.just_released(MouseButton::Left) {
+        let from = screen.press_at.take();
+        swipe = from
+            .zip(window.cursor_position())
+            .and_then(|(from, to)| swipe_action(to - from));
+    }
+    // Fingers are followed on every frame, whether or not a swipe can change anything.
+    swipe = screen.follow_swipers(&touches).or(swipe);
+    if swipe.is_some() && !overlay_open(&ctx, &screen) {
+        action = swipe;
     }
 
     if action.is_none() {
@@ -2374,7 +2406,10 @@ pub fn animate_voyage(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scroll::two_finger_tests::ID_PAIRS;
     use bevy::ecs::system::RunSystemOnce;
+    use bevy::input::touch::{touch_screen_input_system, TouchInput, TouchPhase};
+    use TouchPhase::{Canceled, Ended, Moved, Started};
 
     const SIZES: [(f32, f32); 7] = [
         (1360.0, 860.0),
@@ -2717,6 +2752,327 @@ mod tests {
         world.resource_mut::<GameContext>().city.energy += 1;
         frame(&mut world, 0.0);
         assert_ne!(play_button(&mut world), resized, "stuck on the lost press");
+    }
+
+    const SWIPE_WIN: Vec2 = Vec2::new(800.0, 480.0);
+    /// The realm shown before each swipe: it has one on each side.
+    const MIDDLE_REALM: usize = 1;
+    const LEFT_THUMB: Vec2 = Vec2::new(60.0, 440.0);
+    const RIGHT_THUMB: Vec2 = Vec2::new(740.0, 440.0);
+    const SWIPE: Vec2 = Vec2::new(SWIPE_MIN_PX + 10.0, 0.0);
+    /// Under the shortest swipe.
+    const SHORT: Vec2 = Vec2::new(SWIPE_MIN_PX - 10.0, 0.0);
+
+    /// The map of the middle realm, drawn once, with every story already read.
+    fn map_world() -> World {
+        let mut ctx = voyage_context();
+        for realm in ctx.data.voyage.clone() {
+            for story in [Story::Intro, Story::Outro] {
+                ctx.city.seen_chapters.insert(story_id(&realm.id, story));
+            }
+        }
+        let mut world = voyage_world(ctx, SWIPE_WIN);
+        world.init_resource::<Events<TouchInput>>();
+        reopen_map(&mut world);
+        world
+    }
+
+    /// Opens the map again on the middle realm, every finger lifted: faster than a new world.
+    fn reopen_map(world: &mut World) {
+        world.resource_mut::<GameContext>().voyage_realm = MIDDLE_REALM;
+        world.resource_mut::<Touches>().reset_all();
+        world.run_system_once(setup_voyage).expect("the map opens");
+        frame(world, 0.0);
+        assert_eq!(realm(world), MIDDLE_REALM);
+    }
+
+    fn realm(world: &World) -> usize {
+        world.resource::<GameContext>().voyage_realm
+    }
+
+    /// Feeds the touch events through the real input system, then advances one frame.
+    fn fingers(world: &mut World, events: &[(TouchPhase, u64, Vec2)]) {
+        for &(phase, id, position) in events {
+            world.send_event(TouchInput {
+                phase,
+                position,
+                window: Entity::PLACEHOLDER,
+                force: None,
+                id,
+            });
+        }
+        world
+            .run_system_once(touch_screen_input_system)
+            .expect("touch input");
+        world.resource_mut::<Events<TouchInput>>().clear();
+        frame(world, 0.0);
+    }
+
+    /// Collects a mismatch so that every id pair is measured before the test fails.
+    fn check_realm(failures: &mut Vec<String>, world: &World, expected: usize, step: String) {
+        if realm(world) != expected {
+            failures.push(format!(
+                "{step}: expected realm {expected}, shown {}",
+                realm(world)
+            ));
+        }
+    }
+
+    fn assert_no_failures(failures: &[String]) {
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn two_resting_fingers_never_change_the_realm() {
+        let mut world = map_world();
+        let mut failures = Vec::new();
+        for (first, second) in ID_PAIRS {
+            for (a, b) in [(LEFT_THUMB, RIGHT_THUMB), (RIGHT_THUMB, LEFT_THUMB)] {
+                for first_lifts in [true, false] {
+                    let step = format!("first={first} second={second} {a} lifts={first_lifts}");
+                    reopen_map(&mut world);
+                    fingers(&mut world, &[(Started, first, a)]);
+                    fingers(&mut world, &[(Started, second, b)]);
+                    let mut lifts = [(Ended, first, a), (Ended, second, b)];
+                    if !first_lifts {
+                        lifts.reverse();
+                    }
+                    for lift in lifts {
+                        fingers(&mut world, &[lift]);
+                    }
+                    check_realm(&mut failures, &world, MIDDLE_REALM, step);
+                }
+            }
+        }
+        assert_no_failures(&failures);
+    }
+
+    #[test]
+    fn a_swipe_belongs_to_its_finger_whatever_another_does() {
+        let mut world = map_world();
+        let mut failures = Vec::new();
+        for (swiper, other) in ID_PAIRS {
+            for other_lands_first in [true, false] {
+                let step = format!("swiper={swiper} other={other} first={other_lands_first}");
+                reopen_map(&mut world);
+                let from = SWIPE_WIN * 0.5;
+                let mut landings = [(Started, swiper, from), (Started, other, LEFT_THUMB)];
+                if other_lands_first {
+                    landings.reverse();
+                }
+                for landing in landings {
+                    fingers(&mut world, &[landing]);
+                }
+                fingers(&mut world, &[(Moved, swiper, from - SWIPE)]);
+                fingers(&mut world, &[(Ended, swiper, from - SWIPE)]);
+                let next = MIDDLE_REALM + 1;
+                check_realm(&mut failures, &world, next, format!("{step}, swiped"));
+                fingers(&mut world, &[(Ended, other, LEFT_THUMB)]);
+                check_realm(&mut failures, &world, next, format!("{step}, both lifted"));
+            }
+        }
+        assert_no_failures(&failures);
+    }
+
+    #[test]
+    fn a_swipe_made_with_two_fingers_turns_one_page() {
+        let mut world = map_world();
+        let mut failures = Vec::new();
+        for (first, second) in ID_PAIRS {
+            for together in [true, false] {
+                let step = format!("first={first} second={second} together={together}");
+                reopen_map(&mut world);
+                let (a, b) = (SWIPE_WIN * 0.5, SWIPE_WIN * 0.5 + Vec2::Y * 90.0);
+                fingers(&mut world, &[(Started, first, a), (Started, second, b)]);
+                fingers(
+                    &mut world,
+                    &[(Moved, first, a - SWIPE), (Moved, second, b - SWIPE)],
+                );
+                let lifts = [(Ended, first, a - SWIPE), (Ended, second, b - SWIPE)];
+                if together {
+                    fingers(&mut world, &lifts);
+                } else {
+                    for lift in lifts {
+                        fingers(&mut world, &[lift]);
+                    }
+                }
+                check_realm(&mut failures, &world, MIDDLE_REALM + 1, step);
+            }
+        }
+        assert_no_failures(&failures);
+    }
+
+    #[test]
+    fn a_swipe_past_the_last_realm_is_heard_once_with_two_fingers() {
+        let mut world = map_world();
+        let last = world.resource::<GameContext>().data.voyage.len() - 1;
+        for (first, second) in ID_PAIRS {
+            reopen_map(&mut world);
+            world.resource_mut::<GameContext>().voyage_realm = last;
+            let (a, b) = (SWIPE_WIN * 0.5, SWIPE_WIN * 0.5 + Vec2::Y * 90.0);
+            fingers(&mut world, &[(Started, first, a), (Started, second, b)]);
+            fingers(
+                &mut world,
+                &[(Moved, first, a - SWIPE), (Moved, second, b - SWIPE)],
+            );
+            fingers(&mut world, &[(Ended, first, a - SWIPE)]);
+            let mut roots = world.query_filtered::<Entity, With<VoyageRoot>>();
+            let drawn = roots.single(&world);
+            fingers(&mut world, &[(Ended, second, b - SWIPE)]);
+            assert_eq!(realm(&world), last, "first={first} second={second}");
+            assert_eq!(
+                roots.single(&world),
+                drawn,
+                "first={first} second={second}: redrawn for nothing"
+            );
+        }
+    }
+
+    #[test]
+    fn a_spent_finger_lifted_and_back_in_one_frame_changes_nothing() {
+        let mut world = map_world();
+        let from = SWIPE_WIN * 0.5;
+        fingers(&mut world, &[(Started, 0, from), (Started, 1, from)]);
+        fingers(
+            &mut world,
+            &[(Moved, 0, from - SWIPE), (Moved, 1, from - SWIPE)],
+        );
+        fingers(&mut world, &[(Ended, 0, from - SWIPE)]);
+        assert_eq!(realm(&world), MIDDLE_REALM + 1);
+        fingers(&mut world, &[(Ended, 1, from - SWIPE), (Started, 1, from)]);
+        fingers(&mut world, &[]);
+        assert_eq!(realm(&world), MIDDLE_REALM + 1);
+    }
+
+    #[test]
+    fn a_resting_finger_lets_another_swipe_again_and_again() {
+        let mut world = map_world();
+        for (rest, swiper) in ID_PAIRS {
+            reopen_map(&mut world);
+            let from = SWIPE_WIN * 0.5;
+            fingers(&mut world, &[(Started, rest, LEFT_THUMB)]);
+            for (travel, shown) in [(-SWIPE, 2), (SWIPE, 1), (SWIPE, 0)] {
+                fingers(&mut world, &[(Started, swiper, from)]);
+                fingers(&mut world, &[(Moved, swiper, from + travel)]);
+                fingers(&mut world, &[(Ended, swiper, from + travel)]);
+                assert_eq!(realm(&world), shown, "rest={rest} swiper={swiper}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_finger_landing_as_another_lifts_never_changes_the_realm() {
+        let mut world = map_world();
+        let mut failures = Vec::new();
+        for (first, second) in ID_PAIRS.into_iter().chain([(0, 0), (7, 7)]) {
+            reopen_map(&mut world);
+            fingers(&mut world, &[(Started, first, LEFT_THUMB)]);
+            fingers(
+                &mut world,
+                &[(Ended, first, LEFT_THUMB), (Started, second, RIGHT_THUMB)],
+            );
+            fingers(&mut world, &[(Ended, second, RIGHT_THUMB)]);
+            let step = format!("first={first} second={second}");
+            check_realm(&mut failures, &world, MIDDLE_REALM, step);
+        }
+        assert_no_failures(&failures);
+    }
+
+    #[test]
+    fn one_finger_swipes_as_before() {
+        let mut world = map_world();
+        let from = SWIPE_WIN * 0.5;
+        let cases = [
+            (-SWIPE, MIDDLE_REALM + 1),
+            (SWIPE, MIDDLE_REALM - 1),
+            (-SHORT, MIDDLE_REALM),
+            (SHORT, MIDDLE_REALM),
+            (SWIPE.yx(), MIDDLE_REALM),
+            (SWIPE + SWIPE.yx(), MIDDLE_REALM),
+        ];
+        for (travel, shown) in cases {
+            let to = from + travel;
+            reopen_map(&mut world);
+            fingers(&mut world, &[(Started, 0, from)]);
+            fingers(&mut world, &[(Moved, 0, to)]);
+            assert_eq!(realm(&world), MIDDLE_REALM, "{travel}: still down");
+            fingers(&mut world, &[(Ended, 0, to)]);
+            assert_eq!(realm(&world), shown, "{travel}");
+
+            // The same swipe within a single frame.
+            reopen_map(&mut world);
+            fingers(
+                &mut world,
+                &[(Started, 0, from), (Moved, 0, to), (Ended, 0, to)],
+            );
+            assert_eq!(realm(&world), shown, "{travel}: within one frame");
+        }
+    }
+
+    #[test]
+    fn a_cancelled_swipe_changes_nothing() {
+        let mut world = map_world();
+        let from = SWIPE_WIN * 0.5;
+        fingers(&mut world, &[(Started, 0, from)]);
+        fingers(&mut world, &[(Moved, 0, from - SWIPE)]);
+        fingers(&mut world, &[(Canceled, 0, from - SWIPE)]);
+        fingers(&mut world, &[]);
+        assert_eq!(realm(&world), MIDDLE_REALM);
+        fingers(&mut world, &[(Started, 0, LEFT_THUMB)]);
+        fingers(&mut world, &[(Ended, 0, LEFT_THUMB)]);
+        assert_eq!(realm(&world), MIDDLE_REALM);
+    }
+
+    #[test]
+    fn a_finger_down_before_the_map_opened_never_changes_the_realm() {
+        let mut world = map_world();
+        let from = SWIPE_WIN * 0.5;
+        fingers(&mut world, &[(Started, 0, from)]);
+        fingers(&mut world, &[(Moved, 0, from - SWIPE)]);
+        world.run_system_once(setup_voyage).expect("the map opens");
+        fingers(&mut world, &[]);
+        fingers(&mut world, &[(Ended, 0, from - SWIPE)]);
+        assert_eq!(realm(&world), MIDDLE_REALM);
+    }
+
+    #[test]
+    fn a_swipe_over_an_open_card_changes_nothing() {
+        let mut world = map_world();
+        world.resource_mut::<GameContext>().voyage_card =
+            Some(wyrdstone_core::voyage_stage_id("midgard", 1));
+        let from = SWIPE_WIN * 0.5;
+        fingers(&mut world, &[(Started, 0, from)]);
+        fingers(&mut world, &[(Moved, 0, from - SWIPE)]);
+        fingers(&mut world, &[(Ended, 0, from - SWIPE)]);
+        assert_eq!(realm(&world), MIDDLE_REALM);
+    }
+
+    #[test]
+    fn the_mouse_swipes_as_before() {
+        let mut world = map_world();
+        let from = SWIPE_WIN * 0.5;
+        for (travel, shown) in [
+            (-SWIPE, MIDDLE_REALM + 1),
+            (SWIPE, MIDDLE_REALM - 1),
+            (SHORT, MIDDLE_REALM),
+        ] {
+            reopen_map(&mut world);
+            let cursor = |world: &mut World, at: Vec2| {
+                let mut windows = world.query_filtered::<&mut Window, With<PrimaryWindow>>();
+                windows.single_mut(world).set_cursor_position(Some(at));
+            };
+            cursor(&mut world, from);
+            world
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .press(MouseButton::Left);
+            frame(&mut world, 0.0);
+            cursor(&mut world, from + travel);
+            world
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .release(MouseButton::Left);
+            frame(&mut world, 0.0);
+            assert_eq!(realm(&world), shown, "{travel}");
+        }
     }
 
     #[test]
