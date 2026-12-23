@@ -1015,7 +1015,7 @@ pub fn animate_board_toast(
         &mut toasts,
         time.delta_secs(),
         ctx.active_modal != ActiveModal::None,
-        input_state.hud_mode.is_phone_landscape(),
+        input_state.hud_mode.is_mobile(),
     );
 }
 
@@ -1024,7 +1024,7 @@ fn tick_board_toasts(
     toasts: &mut BoardToasts,
     dt: f32,
     covered_by_modal: bool,
-    phone_landscape: bool,
+    mobile: bool,
 ) {
     let newest = toasts
         .lines
@@ -1038,7 +1038,7 @@ fn tick_board_toasts(
             text_height = node.size().y * node.inverse_scale_factor();
             let max_height =
                 font.font_size * BOARD_TOAST_LINE_HEIGHT * (BOARD_TOAST_PHONE_MAX_LINES + 0.5);
-            if phone_landscape && font.font_size > FONT_BODY && text_height > max_height {
+            if mobile && font.font_size > FONT_BODY && text_height > max_height {
                 for (_, mut font, _) in &mut toasts.texts {
                     font.font_size = FONT_BODY;
                 }
@@ -1231,7 +1231,10 @@ pub fn tick_board_animation(
             const FTUE_HINT_IDLE_SECS: f32 = 0.65;
             let ftue_fast_hint = ctx.city.stats.total_victories == 0
                 && ctx.active_session.as_ref().is_some_and(|s| {
-                    !s.is_trial && !s.is_blitz && s.initial_moves.saturating_sub(s.moves_left) < 3
+                    !s.is_trial
+                        && !s.is_blitz
+                        && s.endless.is_none()
+                        && s.initial_moves.saturating_sub(s.moves_left) < 3
                 });
             let hint_delay = if ftue_fast_hint {
                 FTUE_HINT_IDLE_SECS
@@ -1323,11 +1326,16 @@ pub fn tick_board_animation(
             }
 
             if elapsed >= duration {
-                let pre_swap = ctx.active_session.clone().map(|session| UndoSnapshot {
-                    session,
-                    total_runes_cleared: ctx.city.stats.total_runes_cleared,
-                    best_combo: ctx.city.stats.best_combo,
-                });
+                // An endless board offers no Undo.
+                let pre_swap = ctx
+                    .active_session
+                    .clone()
+                    .filter(|session| session.endless.is_none())
+                    .map(|session| UndoSnapshot {
+                        session,
+                        total_runes_cleared: ctx.city.stats.total_runes_cleared,
+                        best_combo: ctx.city.stats.best_combo,
+                    });
                 let started = ctx.active_session.as_mut().map(|s| s.begin_swap(a, b));
                 if let Some(Ok((turn, TurnStep::ClearPending(preview)))) = started {
                     if !input_state.undo_used {
@@ -1347,9 +1355,10 @@ pub fn tick_board_animation(
                             ctx.colorblind_mode,
                         );
                     }
-                    // A win decided by this move must survive a game ended in the cascade.
+                    // A win decided by this move, or a move of an endless board, must survive a
+                    // game ended in the cascade.
                     if ctx.begin_turn(turn, &preview) {
-                        ctx.persist();
+                        ctx.save_move();
                     }
                     input_state.dirty_hud_soft = true;
                     if !preview.prepared.converted_boosters.is_empty()
@@ -1961,11 +1970,28 @@ pub fn tick_board_animation(
                             input_state.dirty_board = true;
                             input_state.stale_hud = true;
                         }
+                        // Set by the clears of this turn only, and told once.
+                        if std::mem::take(&mut ctx.new_sea_record) {
+                            spawn_turn_callout(
+                                &mut commands,
+                                &ctx,
+                                ctx.data.i18n.t("result.blitz.new_best").to_string(),
+                                &input_state,
+                            );
+                        }
                         match end.outcome {
                             LevelOutcome::Victory => {
                                 play_sfx(&mut commands, &sound_bank, SfxKind::Victory);
                                 haptics.send(HapticEvent(HapticKind::Victory));
-                                let banner = ctx.data.i18n.t("result.victory.title").to_string();
+                                // A Survival run ends; it is not won.
+                                let survival =
+                                    ctx.active_session.as_ref().is_some_and(|s| s.is_survival());
+                                let banner_key = if survival {
+                                    "result.survival.title"
+                                } else {
+                                    "result.victory.title"
+                                };
+                                let banner = ctx.data.i18n.t(banner_key).to_string();
                                 commands.spawn((
                                     Match3Cleanup,
                                     FloatingScore {
@@ -1974,7 +2000,8 @@ pub fn tick_board_animation(
                                     },
                                     Text2d::new(banner),
                                     TextFont {
-                                        font_size: 48.0,
+                                        // The longer title must fit a narrow board.
+                                        font_size: if survival { 36.0 } else { 48.0 },
                                         ..default()
                                     },
                                     TextColor(COLOR_ACCENT_GOLD),
@@ -2010,14 +2037,25 @@ pub fn tick_board_animation(
                                 );
                             }
                             LevelOutcome::InProgress => {
+                                // Survival always answers a cascade.
+                                let answer = if end.moves_back > 0 {
+                                    Some(ctx.data.i18n.t_fmt(
+                                        "match3.hud.moves_back",
+                                        &[("moves", end.moves_back.to_string())],
+                                    ))
+                                } else if end.moves_gain_cut {
+                                    Some(ctx.data.i18n.t("match3.hud.moves_full").to_string())
+                                } else {
+                                    None
+                                };
+                                if let Some(answer) = answer {
+                                    spawn_turn_callout(&mut commands, &ctx, answer, &input_state);
+                                }
                                 if consumes_turn
                                     && curse_hits.is_empty()
                                     && boss_riposte_hits.is_empty()
                                     && ctx.active_session.as_ref().is_some_and(|s| {
-                                        !s.is_blitz
-                                            && !s.is_trial
-                                            && (1..=super::LOW_MOVES_THRESHOLD)
-                                                .contains(&s.moves_left)
+                                        !s.is_trial && s.moves_left >= 1 && super::hud::low_moves(s)
                                     })
                                 {
                                     play_sfx(&mut commands, &sound_bank, SfxKind::LowMovesTick);
@@ -2290,6 +2328,23 @@ pub fn tick_board_animation(
             }
         }
     }
+}
+
+/// A short line floating over the lower board at the end of a turn, under the score popups.
+fn spawn_turn_callout(
+    commands: &mut Commands,
+    ctx: &GameContext,
+    label: String,
+    layout: &Match3InputState,
+) {
+    let Some(session) = ctx.active_session.as_ref() else {
+        return;
+    };
+    let at = CellPos::new(
+        session.board.cols() / 2,
+        session.board.rows().saturating_sub(2),
+    );
+    spawn_floating_score(commands, &[at], label, COLOR_ACCENT_GOLD, 28.0, layout);
 }
 
 fn ease_out_quad(t: f32) -> f32 {
@@ -2810,6 +2865,49 @@ mod tests {
         let world = app.world_mut();
         let left = world.query::<&BoardToastText>().iter(world).count();
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn a_tall_board_toast_is_set_smaller_on_both_phone_layouts() {
+        for (hud_mode, smaller) in [
+            (HudLayoutMode::PhoneLandscape, true),
+            (HudLayoutMode::Portrait, true),
+            (HudLayoutMode::DesktopWide, false),
+        ] {
+            let mut app = App::new();
+            app.init_resource::<Time>()
+                .insert_resource(GameContext::for_tests())
+                .insert_resource(Match3InputState {
+                    hud_mode,
+                    ..default()
+                })
+                .add_systems(Update, animate_board_toast);
+            let layout = Match3InputState::default();
+            spawn_board_toast(&mut app.world_mut().commands(), "up".to_string(), &layout);
+            app.update();
+            let world = app.world_mut();
+            let text = world
+                .query_filtered::<Entity, With<BoardToastText>>()
+                .single(world);
+            // As tall as five lines, which no test lays out.
+            let mut node = ComputedNode::DEFAULT;
+            let bevy::reflect::ReflectMut::Struct(fields) =
+                bevy::reflect::PartialReflect::reflect_mut(&mut node)
+            else {
+                panic!("ComputedNode is a struct");
+            };
+            let tall = Vec2::new(300.0, BOARD_TOAST_FONT_SIZE * BOARD_TOAST_LINE_HEIGHT * 5.0);
+            bevy::reflect::PartialReflect::apply(fields.field_mut("size").expect("a size"), &tall);
+            world.entity_mut(text).insert(node);
+            app.update();
+            let font = app.world().get::<TextFont>(text).expect("a font").font_size;
+            let expected = if smaller {
+                FONT_BODY
+            } else {
+                BOARD_TOAST_FONT_SIZE
+            };
+            assert_eq!(font, expected, "{hud_mode:?}");
+        }
     }
 
     #[test]

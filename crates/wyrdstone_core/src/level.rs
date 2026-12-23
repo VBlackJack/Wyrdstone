@@ -25,6 +25,7 @@ use crate::board::{
 };
 use crate::boss::{BossDef, BossState, GauntletRun, GAUNTLET_BUILDING_ID, GAUNTLET_HP_SCALE_PCT};
 use crate::city::{AmuletEffect, CityBonuses, DivineSynergy, ResourceBundle, WarDraught};
+use crate::endless::{EndlessMode, EndlessRun};
 use crate::expedition::{ExpeditionOath, ExpeditionRelic, ExpeditionRun, EXPEDITION_BUILDING_ID};
 use crate::patron::{
     PatronGod, FURY_CHARGE_MAX, FURY_PER_COMBO_STEP, FURY_PER_OBSTACLE, FURY_PER_TILE,
@@ -623,6 +624,8 @@ pub struct LevelSession {
     pub active_war_draught: Option<WarDraught>,
     pub boss: Option<BossState>,
     pub last_stand_used: bool,
+    /// Set on a Calm Sea or Survival board.
+    pub endless: Option<EndlessRun>,
 }
 
 impl LevelSession {
@@ -952,6 +955,7 @@ impl LevelSession {
             active_war_draught: None,
             boss,
             last_stand_used: false,
+            endless: None,
         }
     }
 
@@ -1038,6 +1042,7 @@ impl LevelSession {
             active_war_draught: None,
             boss: None,
             last_stand_used: false,
+            endless: None,
         })
     }
 
@@ -1140,6 +1145,7 @@ impl LevelSession {
             && !self.last_stand_used
             && !self.is_trial
             && !self.is_blitz
+            && self.endless.is_none()
             && self.level.building_id != GAUNTLET_BUILDING_ID
     }
 
@@ -1429,9 +1435,16 @@ impl LevelSession {
             .objectives
             .iter()
             .any(|p| matches!(p.objective, Objective::DropRelics { .. }) && p.done < p.target);
+        // Survival places its own number of Loki boosters, on a copy of the shared tuning.
+        let mut tuning = *tuning;
+        if let Some(run) = self.endless {
+            if run.mode == EndlessMode::Survival {
+                tuning.loki_fury_boosters = run.tuning.loki_fury_boosters;
+            }
+        }
         let (prepared, spawned) =
             self.board
-                .apply_patron_fury_detailed(self.patron, tuning, relics_wanted, rng);
+                .apply_patron_fury_detailed(self.patron, &tuning, relics_wanted, rng);
         let effective = match self.patron {
             PatronGod::Thor | PatronGod::Freya => prepared.is_some(),
             PatronGod::Loki => !spawned.is_empty(),
@@ -1443,12 +1456,14 @@ impl LevelSession {
         self.fury = 0;
         match self.patron {
             PatronGod::Freya => {
-                self.fury_resource_bonus_pct = self
+                let raised = self
                     .fury_resource_bonus_pct
                     .saturating_add(tuning.freya_fury_resource_pct);
+                self.fury_resource_bonus_pct = self.hold_fury_resource_bonus(raised);
             }
             PatronGod::Odin => {
                 self.moves_left = self.moves_left.saturating_add(tuning.odin_fury_extra_moves);
+                self.hold_endless_moves();
             }
             PatronGod::Thor | PatronGod::Loki => {}
         }
@@ -1568,6 +1583,9 @@ impl LevelSession {
             self.blitz_chain_timer_secs = self.blitz_tuning.chain_window_secs;
         } else {
             self.moves_left = self.moves_left.saturating_sub(1);
+        }
+        if let Some(run) = self.endless.as_mut() {
+            run.moves_played = run.moves_played.saturating_add(1);
         }
         self.turn_ice_broken = 0;
         self.last_frost_spread = None;
@@ -1782,6 +1800,13 @@ impl LevelSession {
         if self.outcome != LevelOutcome::InProgress || self.is_blitz {
             return;
         }
+        if let Some(run) = self.endless {
+            // A Calm Sea never ends. A Survival run has one ending, whatever its score.
+            if run.mode == EndlessMode::Survival && self.moves_left == 0 {
+                self.outcome = LevelOutcome::Victory;
+            }
+            return;
+        }
         let won = if let Some(boss) = &self.boss {
             boss.is_defeated()
         } else if self.is_weekly_challenge() {
@@ -1811,7 +1836,7 @@ impl LevelSession {
         if self.outcome != LevelOutcome::Victory {
             return 0;
         }
-        if self.is_blitz {
+        if self.has_medals() {
             return match BlitzMedal::from_score(self.score, &self.blitz_tuning) {
                 BlitzMedal::Gold | BlitzMedal::Valkyrie => 3,
                 BlitzMedal::Silver => 2,
@@ -1839,6 +1864,9 @@ impl LevelSession {
     pub fn reward_bonus_breakdown(&self, balance: &BalanceConfig) -> (u32, u32, u32) {
         let primary_bonus = if self.is_blitz {
             BlitzMedal::from_score(self.score, &self.blitz_tuning).reward_bonus_pct()
+        } else if self.is_survival() {
+            // The pay follows the score itself, see `earned_rewards`.
+            0
         } else {
             self.moves_left
                 .saturating_mul(balance.move_reward_bonus_pct_per_move)
@@ -1860,7 +1888,16 @@ impl LevelSession {
         let bonus_pct = move_bonus
             .saturating_add(passive_bonus)
             .saturating_add(fury_bonus);
-        let scale = |base: u32| add_pct_u32(base, bonus_pct);
+        // A Survival run is paid the share of the full reward its score reaches.
+        let share = |base: u32| match self.endless {
+            Some(run) if run.mode == EndlessMode::Survival => {
+                let full = run.tuning.valkyrie_score.max(1);
+                let paid = u64::from(base) * u64::from(self.score.min(full)) / u64::from(full);
+                u32::try_from(paid).unwrap_or(base)
+            }
+            _ => base,
+        };
+        let scale = |base: u32| add_pct_u32(share(base), bonus_pct);
         ResourceBundle {
             wood: scale(self.level.base_reward.wood),
             stone: scale(self.level.base_reward.stone),

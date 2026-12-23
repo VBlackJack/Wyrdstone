@@ -18,7 +18,7 @@
 //!
 //! Usage: `cargo run --release -p wyrdstone_core --example balance_report -- [runs] [filter]
 //! [--patron thor|freya|loki|odin] [--no-fury]
-//! [--bosses] [--gauntlet] [--expedition]`
+//! [--bosses] [--gauntlet] [--expedition] [--survival]`
 //!
 //! A filter starting with `voyage` reports the Great Voyage stages instead: each realm is played
 //! by its reference profile with the `mixed` bot, with and without Divine Fury, next to the win
@@ -34,14 +34,21 @@
 //! `--bosses`, `--gauntlet` and `--expedition` play those modes instead, without amulet, war
 //! draught or daily blessing, at the standard Fury gauge and under every patron. They can be
 //! combined.
+//!
+//! `--survival` plays the Survival mode with the real turn rules, without amulet or village, under
+//! every patron (or the one of `--patron`), with the bots above plus `random`, `hint low` (the
+//! hint, which gives ties to the lowest row there), `visible` (counts the cascades visible before
+//! the refill) and two bots that waste their moves after Bronze. Blitz is played beside it for
+//! the pay. Minutes are thinking time plus the board animations.
 
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::thread;
 use wyrdstone_core::{
-    BalanceConfig, BossDef, CellPos, CityBonuses, CityState, ExpeditionRun, GameDataBundle,
-    GauntletRun, Language, LevelDef, LevelOutcome, LevelSession, Objective, PatronGod,
-    ResourceBundle, VoyageStageDef,
+    BalanceConfig, BlitzMedal, Board, Booster, BossDef, CellPos, CityBonuses, CityState,
+    EndlessMode, ExpeditionRun, GameDataBundle, GauntletRun, Language, LevelDef, LevelOutcome,
+    LevelSession, Objective, PatronGod, ResourceBundle, Turn, TurnStep, VoyageStageDef,
+    VICTORY_SKIP_MAX_DETONATIONS,
 };
 
 const DEFAULT_RUNS: u64 = 60;
@@ -68,6 +75,16 @@ const RICH: u32 = 1_000_000;
 const FIRST_TABLED_WAVE: u32 = 5;
 /// Wave a simulated Expedition stops at, so that waves up to 60 are played.
 const MAX_EXPEDITION_WAVE: u32 = 61;
+/// Runs per bot and patron of the Survival report.
+const DEFAULT_SURVIVAL_RUNS: u64 = 200;
+/// Thinking time of one move once a bot only wants its run to end.
+const WASTE_THINK_SECS: f32 = 1.0;
+/// Longer clear of a step that fires boosters, as the board animates it.
+const BOOSTER_CLEAR_FACTOR: f32 = 1.85;
+/// Extra charge shown before a clear that converts boosters.
+const CONVERSION_CHARGE_SECS: f32 = 0.64;
+/// First swaps of a run, over which the kept gains are measured apart.
+const OPENING_SWAPS: u32 = 8;
 
 #[derive(Clone, Copy)]
 enum Bot {
@@ -743,12 +760,526 @@ fn voyage_report(data: &GameDataBundle, filter: &str, runs: u64) {
     }
 }
 
+/// A player of the endless reports.
+#[derive(Clone, Copy)]
+enum Runner {
+    Random,
+    Standard(Bot),
+    Visible,
+    /// Plays as the bot until Bronze, then as fast and as badly as it can.
+    Waster(Bot),
+}
+
+impl Runner {
+    const fn name(self) -> &'static str {
+        match self {
+            Runner::Random => "random",
+            Runner::Standard(Bot::Casual) => "casual",
+            Runner::Standard(Bot::Hint) => "hint low",
+            Runner::Standard(Bot::Mixed) => "mixed",
+            Runner::Standard(Bot::Planner) => "planner",
+            Runner::Visible => "visible",
+            Runner::Waster(Bot::Hint) => "waste (hint)",
+            Runner::Waster(_) => "waste (mixed)",
+        }
+    }
+
+    const fn think_secs(self) -> f32 {
+        match self {
+            Runner::Random => SLOW_THINK_SECS,
+            Runner::Standard(bot) | Runner::Waster(bot) => bot.think_secs(),
+            Runner::Visible => QUICK_THINK_SECS,
+        }
+    }
+}
+
+const SURVIVAL_RUNNERS: [Runner; 8] = [
+    Runner::Random,
+    Runner::Standard(Bot::Casual),
+    Runner::Standard(Bot::Mixed),
+    Runner::Standard(Bot::Hint),
+    Runner::Standard(Bot::Planner),
+    Runner::Visible,
+    Runner::Waster(Bot::Mixed),
+    Runner::Waster(Bot::Hint),
+];
+
+/// Lets the loose runes of an endless board fall, without refilling: such a board has no
+/// obstacle and no portal.
+fn settle(board: &mut Board) {
+    for col in 0..board.cols() {
+        let mut write = board.rows();
+        for row in (0..board.rows()).rev() {
+            let from = CellPos { col, row };
+            let Some(cell) = board.get(from).copied().filter(|c| c.has_movable_piece()) else {
+                continue;
+            };
+            write -= 1;
+            if write != row {
+                if let Some(target) = board.get_mut(CellPos { col, row: write }) {
+                    *target = cell;
+                }
+                if let Some(source) = board.get_mut(from) {
+                    source.rune = None;
+                    source.booster = Booster::None;
+                }
+            }
+        }
+    }
+}
+
+/// Cascade depth and runes cleared that a swap shows before anything new falls in.
+fn visible_cascade(board: &Board, a: CellPos, b: CellPos, balance: &BalanceConfig) -> (u32, usize) {
+    let mut after = board.clone();
+    let mut next = after.begin_swap_step(a, b);
+    let (mut combo, mut cleared) = (0, 0);
+    while let Some(step) = next {
+        combo += 1;
+        cleared += step.cells.len();
+        after.commit_clear_step(&step, combo, balance);
+        settle(&mut after);
+        next = after.prepare_cascade_step();
+    }
+    (combo, cleared)
+}
+
+/// The deepest visible cascade, then the hint's swap, then the most runes, then the lowest row.
+fn visible_move(session: &LevelSession, balance: &BalanceConfig) -> Option<(CellPos, CellPos)> {
+    let hint = session.best_hint_move(balance);
+    valid_swaps(session).into_iter().max_by_key(|&(a, b)| {
+        let (combo, cleared) = visible_cascade(&session.board, a, b, balance);
+        (combo, hint == Some((a, b)), cleared, b.row)
+    })
+}
+
+/// What one run of an endless report cost and brought.
+#[derive(Default, Clone, Copy)]
+struct Run {
+    swaps: u32,
+    secs: f32,
+    score: u32,
+    pay: u64,
+    glory: u32,
+    promised: u32,
+    kept: u32,
+    opening_promised: u32,
+    opening_kept: u32,
+    full_gauge: bool,
+}
+
+/// Resolves a turn, adding the time its animations take. Returns the moves given back and the
+/// moves its cascade promised.
+fn resolve(
+    session: &mut LevelSession,
+    mut turn: Turn,
+    first: Option<TurnStep>,
+    balance: &BalanceConfig,
+    rng: &mut StdRng,
+    secs: &mut f32,
+) -> (u32, u32) {
+    let mut step = first.or_else(|| turn.advance(session, balance, rng));
+    let mut kept = 0;
+    while let Some(current) = step {
+        match current {
+            TurnStep::ClearPending(preview) => {
+                let mut clear = balance.clear_anim_seconds;
+                if !preview.prepared.converted_boosters.is_empty() {
+                    clear += CONVERSION_CHARGE_SECS;
+                } else if !preview.fired_boosters.is_empty() {
+                    clear *= BOOSTER_CLEAR_FACTOR;
+                }
+                *secs += clear;
+            }
+            TurnStep::Cleared(_) | TurnStep::RelicsDropped(_) => *secs += balance.fall_anim_seconds,
+            TurnStep::Ended(end) => kept = end.moves_back,
+        }
+        step = turn.advance(session, balance, rng);
+    }
+    let per_step = session
+        .endless
+        .map_or(0, |run| run.tuning.moves_per_cascade_step);
+    (kept, per_step * turn.combo().saturating_sub(1))
+}
+
+fn endless_run(
+    runner: Runner,
+    casts: bool,
+    balance: &BalanceConfig,
+    seed: u64,
+    start: impl Fn(&mut StdRng) -> LevelSession,
+) -> Run {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut session = start(&mut rng);
+    let mut run = Run::default();
+    while session.outcome == LevelOutcome::InProgress && session.moves_left > 0 {
+        let wasting =
+            matches!(runner, Runner::Waster(_)) && session.score >= balance.survival.bronze_score;
+        if casts && !wasting && session.can_trigger_fury() {
+            if let Some((turn, first)) = session
+                .trigger_fury(&balance.session, &mut rng)
+                .and_then(|cast| cast.turn)
+            {
+                let (kept, promised) = resolve(
+                    &mut session,
+                    turn,
+                    Some(first),
+                    balance,
+                    &mut rng,
+                    &mut run.secs,
+                );
+                run.kept += kept;
+                run.promised += promised;
+            }
+            continue;
+        }
+        let think = if wasting {
+            WASTE_THINK_SECS
+        } else {
+            runner.think_secs()
+        };
+        run.secs += think;
+        session.tick_timer(think);
+        if session.outcome != LevelOutcome::InProgress {
+            break;
+        }
+        let swap = match runner {
+            _ if wasting => valid_swaps(&session).first().copied(),
+            Runner::Random => random_or(&session, 1.0, &mut rng, || None),
+            Runner::Standard(bot) | Runner::Waster(bot) => choose(bot, &session, balance, &mut rng),
+            Runner::Visible => visible_move(&session, balance),
+        };
+        let Some((turn, first)) = swap.and_then(|(a, b)| session.begin_swap(a, b).ok()) else {
+            break;
+        };
+        run.secs += balance.swap_anim_seconds;
+        run.swaps += 1;
+        let (kept, promised) = resolve(
+            &mut session,
+            turn,
+            Some(first),
+            balance,
+            &mut rng,
+            &mut run.secs,
+        );
+        run.kept += kept;
+        run.promised += promised;
+        if run.swaps <= OPENING_SWAPS {
+            run.opening_kept += kept;
+            run.opening_promised += promised;
+        }
+    }
+    run.full_gauge = session.fury >= session.fury_max;
+    if session.outcome == LevelOutcome::Victory {
+        session.detonate_bonus_boosters(balance, &mut rng, VICTORY_SKIP_MAX_DETONATIONS);
+    }
+    let pay = session.earned_rewards(balance);
+    run.pay = [pay.wood, pay.stone, pay.gold, pay.mead]
+        .into_iter()
+        .map(u64::from)
+        .sum();
+    run.score = session.score;
+    if session.outcome == LevelOutcome::Victory {
+        run.glory = BlitzMedal::from_score(session.score, &session.blitz_tuning)
+            .glory_reward(&session.blitz_tuning);
+    }
+    run
+}
+
+fn endless_runs(
+    runner: Runner,
+    casts: bool,
+    balance: &BalanceConfig,
+    runs: u64,
+    start: impl Fn(&mut StdRng) -> LevelSession,
+) -> Vec<Run> {
+    (0..runs)
+        .map(|seed| endless_run(runner, casts, balance, seed, &start))
+        .collect()
+}
+
+fn sorted(runs: &[Run], value: impl Fn(&Run) -> u32) -> Vec<u32> {
+    let mut values: Vec<u32> = runs.iter().map(value).collect();
+    values.sort_unstable();
+    values
+}
+
+fn percent_of(part: u32, whole: u32) -> f64 {
+    f64::from(part) * 100.0 / f64::from(whole.max(1))
+}
+
+/// Resources per hour, a run lasting at least the time its Endurance takes to come back.
+fn pay_per_hour(runs: &[Run], balance: &BalanceConfig) -> f64 {
+    let refill = balance.energy_cost_per_level as f64 * balance.energy_regen_seconds as f64;
+    let pay: u64 = runs.iter().map(|r| r.pay).sum();
+    let secs: f64 = runs.iter().map(|r| f64::from(r.secs).max(refill)).sum();
+    pay as f64 * 3_600.0 / secs.max(1.0)
+}
+
+fn medal_shares(runs: &[Run], balance: &BalanceConfig) -> [f64; 4] {
+    let survival = &balance.survival;
+    [
+        survival.bronze_score,
+        survival.silver_score,
+        survival.gold_score,
+        survival.valkyrie_score,
+    ]
+    .map(|target| {
+        share(
+            runs.iter().filter(|r| r.score >= target).count(),
+            runs.len() as u64,
+        )
+    })
+}
+
+fn mean(runs: &[Run], value: impl Fn(&Run) -> f64) -> f64 {
+    runs.iter().map(value).sum::<f64>() / runs.len().max(1) as f64
+}
+
+fn survival_line(label: &str, patron: &str, runs: &[Run], balance: &BalanceConfig) {
+    let swaps = sorted(runs, |r| r.swaps);
+    let millis = sorted(runs, |r| (r.secs * 1_000.0) as u32);
+    let scores = sorted(runs, |r| r.score);
+    let minutes = |p| f64::from(quantile(&millis, p)) / 60_000.0;
+    let sum = |value: fn(&Run) -> u32| runs.iter().map(value).sum::<u32>();
+    let [bronze, silver, gold, valkyrie] = medal_shares(runs, balance);
+    println!(
+        "{label:<14}{patron:<6}| {:>3} {:>3} {:>3} {:>3} | {:>4.1} {:>4.1} {:>4.1} | {:>6} {:>6} {:>6} {:>6} {:>6} | \
+         {bronze:>3.0} {silver:>3.0} {gold:>3.0} {valkyrie:>3.0} | {:>3.0}% {:>3.0}% {:>3.0}% | {:>4.0} {:>3.0} {:>6.0}",
+        quantile(&swaps, 10),
+        quantile(&swaps, 50),
+        quantile(&swaps, 90),
+        quantile(&swaps, 100),
+        minutes(10),
+        minutes(50),
+        minutes(90),
+        quantile(&scores, 10),
+        quantile(&scores, 25),
+        quantile(&scores, 50),
+        quantile(&scores, 75),
+        quantile(&scores, 90),
+        percent_of(sum(|r| r.promised - r.kept), sum(|r| r.promised)),
+        percent_of(sum(|r| r.opening_kept), sum(|r| r.opening_promised)),
+        share(runs.iter().filter(|r| r.full_gauge).count(), runs.len() as u64),
+        mean(runs, |r| r.pay as f64),
+        mean(runs, |r| f64::from(r.glory)),
+        pay_per_hour(runs, balance),
+    );
+}
+
+fn survival_report(data: &GameDataBundle, patron: Option<PatronGod>, casts: bool, runs: u64) {
+    let balance = &data.balance;
+    let tuning = balance.survival;
+    let gods: Vec<PatronGod> = PatronGod::ALL
+        .into_iter()
+        .filter(|&god| patron.is_none_or(|asked| asked == god))
+        .collect();
+    let runners = &SURVIVAL_RUNNERS;
+    // One thread per bot and patron, each playing Survival then Blitz.
+    let results: Vec<Vec<(Vec<Run>, Vec<Run>)>> = thread::scope(|scope| {
+        let handles: Vec<Vec<_>> = runners
+            .iter()
+            .map(|&runner| {
+                gods.iter()
+                    .map(|&god| {
+                        scope.spawn(move || {
+                            let survival = endless_runs(runner, casts, balance, runs, |rng| {
+                                LevelSession::start_endless(
+                                    EndlessMode::Survival,
+                                    god,
+                                    CityBonuses::default(),
+                                    balance,
+                                    rng,
+                                )
+                            });
+                            let blitz = if matches!(runner, Runner::Waster(_)) {
+                                Vec::new()
+                            } else {
+                                endless_runs(runner, casts, balance, runs, |rng| {
+                                    LevelSession::start_valhalla_blitz_with(
+                                        None,
+                                        CityBonuses::default(),
+                                        god,
+                                        balance,
+                                        rng,
+                                    )
+                                })
+                            };
+                            (survival, blitz)
+                        })
+                    })
+                    .collect()
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|h| h.join().expect("bot thread must not panic"))
+                    .collect()
+            })
+            .collect()
+    });
+
+    println!(
+        "survival: {} moves of {}, maximum -1 every {} swaps, +{} per cascade step, medals \
+         {}/{}/{}/{} ({runs} runs per bot and patron, fury {})",
+        tuning.start_moves,
+        tuning.start_max,
+        tuning.moves_per_max_loss,
+        tuning.moves_per_cascade_step,
+        tuning.bronze_score,
+        tuning.silver_score,
+        tuning.gold_score,
+        tuning.valkyrie_score,
+        if casts { "cast" } else { "never cast" }
+    );
+    println!(
+        "{:<20}| {:<15} | {:<14} | {:<34} | {:<15} | {:<14} | pay, glory, per hour",
+        "bot and patron",
+        "swaps 10/50/90/max",
+        "min 10/50/90",
+        "score 10/25/50/75/90",
+        "B/S/G/V %",
+        "cut, open, fury"
+    );
+    let all = |row: &[(Vec<Run>, Vec<Run>)]| -> Vec<Run> {
+        row.iter().flat_map(|(s, _)| s.iter().copied()).collect()
+    };
+    for (&runner, row) in runners.iter().zip(&results) {
+        for (god, (survival, _)) in gods.iter().zip(row) {
+            survival_line(runner.name(), &format!("{god:?}"), survival, balance);
+        }
+        survival_line(runner.name(), "all", &all(row), balance);
+    }
+
+    println!("\nblitz, same bots (all patrons): median score, pay, glory, minutes, per hour");
+    for (&runner, row) in runners.iter().zip(&results) {
+        let blitz: Vec<Run> = row.iter().flat_map(|(_, b)| b.iter().copied()).collect();
+        if blitz.is_empty() {
+            continue;
+        }
+        println!(
+            "{:<14}| {:>6} {:>5.0} {:>3.0} {:>4.1} {:>6.0}",
+            runner.name(),
+            quantile(&sorted(&blitz, |r| r.score), 50),
+            mean(&blitz, |r| r.pay as f64),
+            mean(&blitz, |r| f64::from(r.glory)),
+            mean(&blitz, |r| f64::from(r.secs)) / 60.0,
+            pay_per_hour(&blitz, balance),
+        );
+    }
+
+    println!("\nchecks (all patrons unless said)");
+    let find = |name: &str| {
+        let index = runners
+            .iter()
+            .position(|r| r.name() == name)
+            .expect("a listed bot");
+        all(&results[index])
+    };
+    let median_swaps = |name: &str| quantile(&sorted(&find(name), |r| r.swaps), 50);
+    let longest = results
+        .iter()
+        .flat_map(|row| all(row))
+        .map(|r| r.swaps)
+        .max()
+        .unwrap_or(0);
+    println!(
+        "1 longest run {longest} swaps, bound {}",
+        tuning.swap_bound()
+    );
+    let mixed = find("mixed");
+    println!(
+        "2 mixed median {:.1} min",
+        f64::from(quantile(&sorted(&mixed, |r| (r.secs * 1_000.0) as u32), 50)) / 60_000.0
+    );
+    println!(
+        "3 opening gains kept, mixed {:.0}%",
+        percent_of(
+            mixed.iter().map(|r| r.opening_kept).sum(),
+            mixed.iter().map(|r| r.opening_promised).sum()
+        )
+    );
+    println!(
+        "4 hint low / random median swaps {:.2}",
+        f64::from(median_swaps("hint low")) / f64::from(median_swaps("random").max(1))
+    );
+    println!(
+        "5 visible / mixed median swaps {:.2}",
+        f64::from(median_swaps("visible")) / f64::from(median_swaps("mixed").max(1))
+    );
+    print!("6 highest / lowest patron median score:");
+    for (&runner, row) in runners.iter().zip(&results) {
+        let medians: Vec<u32> = row
+            .iter()
+            .map(|(s, _)| quantile(&sorted(s, |r| r.score), 50))
+            .collect();
+        let high = medians.iter().max().copied().unwrap_or(0);
+        let low = medians.iter().min().copied().unwrap_or(0).max(1);
+        print!(
+            " {} {:.2};",
+            runner.name(),
+            f64::from(high) / f64::from(low)
+        );
+    }
+    println!();
+    let [b, s, g, v] = medal_shares(&mixed, balance);
+    let half = quantile(&sorted(&mixed, |r| r.score), 50) / 2;
+    println!(
+        "7 mixed medals {b:.0}/{s:.0}/{g:.0}/{v:.0}%, half its median score {half}, visible \
+         Valkyrie {:.0}%",
+        medal_shares(&find("visible"), balance)[3]
+    );
+    println!("8 per patron: survival pay per run, per hour, blitz per hour, ratio");
+    for (&runner, row) in runners.iter().zip(&results) {
+        for (god, (survival, blitz)) in gods.iter().zip(row) {
+            if blitz.is_empty() {
+                continue;
+            }
+            let (run_hour, blitz_hour) = (
+                pay_per_hour(survival, balance),
+                pay_per_hour(blitz, balance),
+            );
+            println!(
+                "  {:<10}{:<6}{:>6.0} {:>7.0} {:>7.0} {:>5.2}  (blitz {:.1} min)",
+                runner.name(),
+                format!("{god:?}"),
+                mean(survival, |r| r.pay as f64),
+                run_hour,
+                blitz_hour,
+                run_hour / blitz_hour.max(1.0),
+                mean(blitz, |r| f64::from(r.secs)) / 60.0,
+            );
+        }
+    }
+    print!("8 highest survival / blitz pay per hour over patrons:");
+    for (&runner, row) in runners.iter().zip(&results) {
+        let worst = row
+            .iter()
+            .filter(|(_, blitz)| !blitz.is_empty())
+            .map(|(s, blitz)| pay_per_hour(s, balance) / pay_per_hour(blitz, balance).max(1.0))
+            .fold(0.0, f64::max);
+        if worst > 0.0 {
+            print!(" {} {worst:.2};", runner.name());
+        }
+    }
+    println!();
+    for (waste, base) in [("waste (mixed)", "mixed"), ("waste (hint)", "hint low")] {
+        println!(
+            "8 per hour, {waste} {:.0} against {base} to the end {:.0}",
+            pay_per_hour(&find(waste), balance),
+            pay_per_hour(&find(base), balance)
+        );
+    }
+}
+
 fn main() {
     let mut positional = Vec::new();
     let mut casts = true;
     let mut bosses = false;
     let mut gauntlet = false;
     let mut expedition = false;
+    let mut survival = false;
     let mut patron = None;
     let mut raw = std::env::args().skip(1);
     while let Some(arg) = raw.next() {
@@ -757,6 +1288,7 @@ fn main() {
             "--bosses" => bosses = true,
             "--gauntlet" => gauntlet = true,
             "--expedition" => expedition = true,
+            "--survival" => survival = true,
             "--patron" => {
                 let name = raw.next().unwrap_or_default();
                 patron = Some(parse_patron(&name).expect("patron is thor, freya, loki or odin"));
@@ -765,12 +1297,15 @@ fn main() {
         }
     }
     let mut args = positional.into_iter();
-    let runs = args
-        .next()
-        .and_then(|a| a.parse().ok())
-        .unwrap_or(DEFAULT_RUNS);
+    let asked: Option<u64> = args.next().and_then(|a| a.parse().ok());
+    let runs = asked.unwrap_or(DEFAULT_RUNS);
     let filter = args.next().unwrap_or_default();
     let data = GameDataBundle::load_bundled(Language::En).expect("bundled data must load");
+    if survival {
+        let runs = asked.unwrap_or(DEFAULT_SURVIVAL_RUNS).max(1);
+        survival_report(&data, patron, casts, runs);
+        return;
+    }
     if filter.starts_with("voyage") {
         voyage_report(&data, &filter, runs);
         return;

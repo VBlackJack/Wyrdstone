@@ -138,6 +138,10 @@ pub struct TurnEnd {
     pub shuffled: bool,
     pub outcome: LevelOutcome,
     pub remaining_boosters: usize,
+    /// Survival: moves this turn's cascades gave back and the board kept.
+    pub moves_back: u32,
+    /// Survival: part or all of the gain was lost to the maximum.
+    pub moves_gain_cut: bool,
 }
 
 /// One observable step of a turn.
@@ -454,7 +458,12 @@ impl Turn {
         let step = session.board.commit_clear_step(&prepared, combo, balance);
         let score_raw = step.score_gained;
         let runes_cleared: u64 = step.cleared_runes.values().map(|&v| u64::from(v)).sum();
+        let fury_before = session.fury;
         session.apply_step_progress(&step);
+        // In Survival the Fury never charges its own gauge.
+        if matches!(self.origin, TurnOrigin::Fury(_)) && session.is_survival() {
+            session.fury = fury_before;
+        }
         let mut boss_hit = None;
         if let Some(boss) = session.boss.as_mut() {
             let damage = boss.last_damage_dealt;
@@ -550,6 +559,8 @@ impl Turn {
             }
             session.tick_overdrive_if_needed();
         }
+        // After the move is spent and the maximum has dropped, before the shuffle check.
+        let (moves_back, moves_gain_cut) = session.settle_endless_moves(self.combo);
         // The shuffle check is unconditional, even for tool and fury turns.
         let mut shuffled = false;
         if !session.board.has_valid_moves() && session.board.ensure_playable(rng) {
@@ -565,6 +576,8 @@ impl Turn {
             shuffled,
             outcome: session.outcome,
             remaining_boosters: session.board.find_remaining_boosters().len(),
+            moves_back,
+            moves_gain_cut,
         }
     }
 }

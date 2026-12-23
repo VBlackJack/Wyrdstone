@@ -18,7 +18,7 @@
 
 use super::press_tests::{level_context, lock_the_board, set_up, PHONE};
 use super::*;
-use crate::scroll::two_finger_tests::{lay_out, ID_PAIRS};
+use crate::scroll::two_finger_tests::{id_pairs, lay_out};
 use bevy::ecs::system::RunSystemOnce;
 use bevy::input::mouse::MouseButtonInput;
 use bevy::input::touch::{TouchInput, TouchPhase};
@@ -320,7 +320,7 @@ fn a_second_finger_never_moves_the_rune_of_the_first(
 ) {
     let mut board = Board::new();
     let mut failures = Vec::new();
-    for (first, second) in ID_PAIRS {
+    for (first, second) in id_pairs() {
         let ids = format!("first={first} second={second}");
         board.reopen();
         prepare(&mut board);
@@ -376,7 +376,7 @@ fn a_finger_landing_on_the_next_rune_never_moves_a_held_rune() {
 fn a_finger_landing_on_the_same_rune_never_moves_it() {
     let mut failures = Vec::new();
     let mut board = Board::new();
-    for (first, second) in ID_PAIRS {
+    for (first, second) in id_pairs() {
         board.reopen();
         // Both on A, but farther apart than the shortest swipe.
         let aside = Vec2::X * board.state().cell_step * 0.4;
@@ -399,7 +399,7 @@ fn a_finger_landing_on_the_same_rune_never_moves_it() {
 fn a_finger_landing_next_to_a_rune_swiped_off_the_edge_never_moves_it() {
     let mut failures = Vec::new();
     let mut board = Board::new();
-    for (first, second) in ID_PAIRS {
+    for (first, second) in id_pairs() {
         board.reopen();
         let edge = CellPos::new(board.session().board.cols() - 1, A.row);
         let beside = CellPos::new(edge.col, edge.row + 1);
@@ -420,7 +420,7 @@ fn a_finger_landing_next_to_a_rune_swiped_off_the_edge_never_moves_it() {
 fn two_fingers_landing_together_on_neighbours_never_swap_them() {
     let mut failures = Vec::new();
     let mut board = Board::new();
-    for (first, second) in ID_PAIRS {
+    for (first, second) in id_pairs() {
         board.reopen();
         let (on_a, next) = (board.at(A), board.at(RIGHT_OF_A));
         board.frame(&[(Started, first, on_a), (Started, second, next)]);
@@ -435,7 +435,7 @@ fn two_fingers_landing_together_on_neighbours_never_swap_them() {
 fn a_finger_landing_as_another_lifts_never_moves_its_rune() {
     let mut board = Board::new();
     let mut failures = Vec::new();
-    for (first, second) in ID_PAIRS.into_iter().chain([(0, 0), (7, 7)]) {
+    for (first, second) in id_pairs().into_iter().chain([(0, 0), (7, 7)]) {
         let ids = format!("first={first} second={second}");
         for spot in [EMPTY, ON_BAR, ON_BUTTON] {
             board.reopen();
@@ -453,7 +453,7 @@ fn a_finger_landing_as_another_lifts_never_moves_its_rune() {
 fn a_finger_landing_while_runes_move_never_prepares_a_move() {
     let mut board = Board::new();
     let mut failures = Vec::new();
-    for (first, second) in ID_PAIRS {
+    for (first, second) in id_pairs() {
         for spot in [EMPTY, ON_BAR] {
             let ids = format!("first={first} second={second} {spot}");
             board.reopen();
@@ -495,7 +495,7 @@ fn a_finger_lifted_and_back_between_two_moves_starts_afresh() {
 fn a_finger_resting_on_the_hud_does_not_stop_another_from_playing() {
     let mut board = Board::new();
     let mut failures = Vec::new();
-    for (rest, play) in ID_PAIRS {
+    for (rest, play) in id_pairs() {
         for spot in [ON_BAR, ON_BUTTON] {
             board.reopen();
             board.frame(&[(Started, rest, spot)]);
@@ -515,7 +515,7 @@ fn a_finger_resting_on_the_hud_does_not_stop_another_from_playing() {
 fn a_finger_resting_on_the_hud_does_not_stop_a_move_prepared_while_runes_move() {
     let mut board = Board::new();
     let mut failures = Vec::new();
-    for (rest, play) in ID_PAIRS {
+    for (rest, play) in id_pairs() {
         for spot in [ON_BAR, ON_BUTTON] {
             board.reopen();
             board.frame(&[(Started, rest, spot)]);
@@ -535,7 +535,7 @@ fn a_finger_resting_on_the_hud_does_not_stop_a_move_prepared_while_runes_move() 
 fn a_finger_landing_off_the_board_does_not_stop_a_swipe() {
     let mut board = Board::new();
     let mut failures = Vec::new();
-    for (play, other) in ID_PAIRS {
+    for (play, other) in id_pairs() {
         for spot in [EMPTY, ON_BAR, ON_BUTTON] {
             for lifts_first in [false, true] {
                 board.reopen();
@@ -567,7 +567,7 @@ fn a_finger_landing_off_the_board_does_not_stop_a_swipe() {
 fn a_finger_landing_on_a_cell_without_a_rune_does_not_stop_a_swipe() {
     let mut failures = Vec::new();
     let mut board = Board::new();
-    for (play, other) in ID_PAIRS {
+    for (play, other) in id_pairs() {
         board.reopen();
         board.block(FAR);
         let (start, end, far) = (board.at(A), board.at(RIGHT_OF_A), board.at(FAR));
@@ -592,7 +592,7 @@ fn a_finger_landing_on_a_cell_without_a_rune_does_not_stop_a_swipe() {
 fn a_finger_landing_with_one_on_the_hud_still_plays() {
     let mut failures = Vec::new();
     let mut board = Board::new();
-    for (rest, play) in ID_PAIRS {
+    for (rest, play) in id_pairs() {
         for spot in [EMPTY, ON_BAR, ON_BUTTON] {
             board.reopen();
             let (start, end) = (board.at(A), board.at(RIGHT_OF_A));
@@ -612,7 +612,7 @@ fn a_finger_landing_with_one_on_the_hud_still_plays() {
 fn a_finger_landing_off_the_board_neither_aims_nor_fires_a_tool() {
     let mut board = Board::new();
     let mut failures = Vec::new();
-    for (aim, other) in ID_PAIRS {
+    for (aim, other) in id_pairs() {
         for spot in [EMPTY, ON_BAR] {
             let ids = format!("aim={aim} other={other} {spot}");
             board.reopen();
@@ -642,7 +642,7 @@ fn a_finger_landing_off_the_board_neither_aims_nor_fires_a_tool() {
 fn a_finger_resting_on_the_hud_does_not_stop_a_tool() {
     let mut board = Board::new();
     let mut failures = Vec::new();
-    for (rest, aim) in ID_PAIRS {
+    for (rest, aim) in id_pairs() {
         for spot in [ON_BAR, ON_BUTTON] {
             board.reopen();
             board.arm_a_tool();
@@ -665,7 +665,7 @@ fn a_finger_resting_on_the_hud_does_not_stop_a_tool() {
 fn the_last_finger_to_land_on_a_rune_plays_it() {
     let mut board = Board::new();
     let mut failures = Vec::new();
-    for (first, second) in ID_PAIRS {
+    for (first, second) in id_pairs() {
         let ids = format!("first={first} second={second}");
         board.reopen();
         let (on_a, far, right_of_far) = (board.at(A), board.at(FAR), board.at(RIGHT_OF_FAR));

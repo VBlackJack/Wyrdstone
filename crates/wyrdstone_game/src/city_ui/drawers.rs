@@ -27,7 +27,9 @@ use crate::theme::*;
 use crate::ui_style::display_font;
 use bevy::prelude::*;
 use bevy::ui::RelativeCursorPosition;
-use wyrdstone_core::{format_blessing_desc, format_rank_perk, weekly_medal_name_key, PlayMode};
+use wyrdstone_core::{
+    format_blessing_desc, format_rank_perk, weekly_medal_name_key, EndlessMode, PlayMode,
+};
 
 fn spawn_drawer_shell<F>(
     drawer: &mut ChildBuilder,
@@ -186,6 +188,73 @@ fn spawn_drawer_action_card(
                 spawn_small_button_colored(row, btn_label, action, btn_bg, btn_fg, enabled);
             });
         });
+}
+
+/// Card of an endless mode: its rules, its record once there is one, and the button which
+/// starts a board or resumes the stored one.
+fn spawn_endless_card(parent: &mut ChildBuilder, ctx: &GameContext, mode: EndlessMode) {
+    let i18n = &ctx.data.i18n;
+    let records = &ctx.city.endless;
+    let (name_key, desc_key, record_key, record_arg, record) = match mode {
+        EndlessMode::CalmSea => (
+            "endless.calm_sea.name",
+            "endless.calm_sea.desc",
+            "endless.calm_sea.record",
+            "cascade",
+            records.best_sea_cascade,
+        ),
+        EndlessMode::Survival => (
+            "endless.survival.name",
+            "endless.survival.desc",
+            "endless.survival.record",
+            "score",
+            records.best_survival_score,
+        ),
+    };
+    let mut desc = i18n.t(desc_key).to_string();
+    if record > 0 {
+        desc.push('\n');
+        desc.push_str(&i18n.t_fmt(record_key, &[(record_arg, record.to_string())]));
+    }
+    if mode == EndlessMode::CalmSea && records.sea_runes_cleared > 0 {
+        desc.push('\n');
+        desc.push_str(&i18n.t_fmt(
+            "endless.calm_sea.runes",
+            &[("runes", records.sea_runes_cleared.to_string())],
+        ));
+    }
+    let stored = records.slot(mode);
+    let button = match (mode, stored) {
+        (EndlessMode::CalmSea, Some(_)) => i18n.t("endless.button.resume").to_string(),
+        (EndlessMode::CalmSea, None) => i18n.t("endless.button.start").to_string(),
+        (EndlessMode::Survival, Some(board)) => i18n.t_fmt(
+            "endless.survival.resume",
+            &[("moves", board.moves_left.to_string())],
+        ),
+        (EndlessMode::Survival, None) => i18n.t_fmt(
+            "city.button.play_cost",
+            &[
+                ("label", i18n.t("endless.button.start").to_string()),
+                ("cost", ctx.data.balance.energy_cost_per_level.to_string()),
+            ],
+        ),
+    };
+    let (btn_bg, btn_fg) = if stored.is_some() {
+        (COLOR_ACCENT_GREEN, COLOR_TEXT_ON_ACCENT)
+    } else {
+        (COLOR_ACCENT_TEAL, COLOR_TEXT_ON_ACCENT)
+    };
+    spawn_drawer_action_card(
+        parent,
+        i18n.t(name_key),
+        &desc,
+        &button,
+        CityAction::StartEndless(mode),
+        btn_bg,
+        btn_fg,
+        COLOR_ACCENT_TEAL,
+        true,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -669,8 +738,12 @@ pub(super) fn spawn_modes_drawer(
                 }
             };
 
-            // The voyage always leads; then the unlocked modes and the single next milestone.
+            // The voyage always leads, then the two endless boards, which have no lock; then
+            // the unlocked modes and the single next milestone.
             render_mode_card(body, PlayMode::Voyage, false);
+            for mode in [EndlessMode::CalmSea, EndlessMode::Survival] {
+                spawn_endless_card(body, ctx, mode);
+            }
             for mode in PlayMode::ALL {
                 if mode != PlayMode::Voyage && ctx.city.is_mode_unlocked(mode) {
                     render_mode_card(body, mode, false);

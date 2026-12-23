@@ -82,6 +82,10 @@ impl Needs {
             let medal = weekly_medal_for_score(session.score).min(WEEKLY_GOLD_MEDAL - 1);
             needs.score = WEEKLY_MEDAL_THRESHOLDS[usize::from(medal)].saturating_sub(session.score);
         }
+        // A Survival run plays on for its record past the Valkyrie score.
+        if session.is_survival() {
+            needs.score = u32::MAX;
+        }
         needs
     }
 }
@@ -98,13 +102,15 @@ impl Rating {
     }
 }
 
-/// Best swap of the session, ties going to the first cell in row order.
+/// Best swap of the session, ties going to the first cell in row order. In Survival they go to
+/// the lowest row instead, where a match moves the most runes.
 pub(crate) fn best_move(
     session: &LevelSession,
     balance: &BalanceConfig,
 ) -> Option<(CellPos, CellPos)> {
     let board = &session.board;
     let needs = Needs::of(session);
+    let lowest_wins = session.is_survival();
     let mut best: Option<(Rating, (CellPos, CellPos))> = None;
     let mut any_gain = false;
     let mut penalties: Option<(i64, i64)> = None;
@@ -119,7 +125,11 @@ pub(crate) fn best_move(
                 any_gain |= rating.gain > 0;
                 let (low, high) = penalties.unwrap_or((rating.penalty, rating.penalty));
                 penalties = Some((low.min(rating.penalty), high.max(rating.penalty)));
-                if best.is_none_or(|(current, _)| rating.value() > current.value()) {
+                // `b` is right of or below `a`, so its row is the lowest one the swap touches.
+                if best.is_none_or(|(current, (_, held))| {
+                    rating.value() > current.value()
+                        || (lowest_wins && rating.value() == current.value() && b.row > held.row)
+                }) {
                     best = Some((rating, (a, b)));
                 }
             }

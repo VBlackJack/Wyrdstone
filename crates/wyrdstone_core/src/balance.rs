@@ -144,6 +144,26 @@ const DEFAULT_BOSS_STAGGER_MIN_COMBO: u32 = 3;
 const DEFAULT_BOSS_EXPOSED_TURNS: u32 = 2;
 const DEFAULT_BOSS_EXPOSED_DAMAGE_BONUS_PCT: u32 = 50;
 
+// Survival defaults. The reward is the full pay: no medal bonus applies on top of it.
+const DEFAULT_SURVIVAL_START_MOVES: u32 = 12;
+const DEFAULT_SURVIVAL_START_MAX: u32 = 16;
+const DEFAULT_SURVIVAL_MOVES_PER_MAX_LOSS: u32 = 6;
+const DEFAULT_SURVIVAL_MOVES_PER_CASCADE_STEP: u32 = 2;
+const DEFAULT_SURVIVAL_LOKI_FURY_BOOSTERS: u32 = 1;
+const DEFAULT_SURVIVAL_MAX_FURY_RESOURCE_BONUS_PCT: u32 = 50;
+const DEFAULT_SURVIVAL_BRONZE_SCORE: u32 = 36_000;
+const DEFAULT_SURVIVAL_SILVER_SCORE: u32 = 70_000;
+const DEFAULT_SURVIVAL_GOLD_SCORE: u32 = 96_000;
+const DEFAULT_SURVIVAL_VALKYRIE_SCORE: u32 = 190_000;
+const DEFAULT_SURVIVAL_REWARD_WOOD: u32 = 157;
+const DEFAULT_SURVIVAL_REWARD_STONE: u32 = 157;
+const DEFAULT_SURVIVAL_REWARD_GOLD: u32 = 227;
+const DEFAULT_SURVIVAL_REWARD_MEAD: u32 = 52;
+const DEFAULT_SURVIVAL_GLORY_BRONZE: u32 = 10;
+const DEFAULT_SURVIVAL_GLORY_SILVER: u32 = 20;
+const DEFAULT_SURVIVAL_GLORY_GOLD: u32 = 35;
+const DEFAULT_SURVIVAL_GLORY_VALKYRIE: u32 = 60;
+
 // Valhalla Blitz defaults.
 const DEFAULT_BLITZ_DURATION_SECS: u32 = 75;
 const DEFAULT_BLITZ_CHAIN_WINDOW_SECS: f32 = 4.5;
@@ -455,6 +475,91 @@ impl Default for BlitzTuning {
             glory_silver: DEFAULT_BLITZ_GLORY_SILVER,
             glory_gold: DEFAULT_BLITZ_GLORY_GOLD,
             glory_valkyrie: DEFAULT_BLITZ_GLORY_VALKYRIE,
+        }
+    }
+}
+
+/// Numbers of the Survival mode: its move budget, medals and full pay.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SurvivalTuning {
+    /// Moves held when a run starts.
+    pub start_moves: u32,
+    /// Most moves a run can hold when it starts.
+    pub start_max: u32,
+    /// Swaps played for each loss of 1 from the maximum.
+    pub moves_per_max_loss: u32,
+    /// Moves given back for each cascade step after the first.
+    pub moves_per_cascade_step: u32,
+    /// Boosters Loki's Fury places in this mode.
+    pub loki_fury_boosters: u32,
+    /// Highest resource bonus Freya's Fury can add up to in this mode, in percent.
+    pub max_fury_resource_bonus_pct: u32,
+    pub bronze_score: u32,
+    pub silver_score: u32,
+    pub gold_score: u32,
+    /// Score of the top medal, and the score that earns the full `base_reward`.
+    pub valkyrie_score: u32,
+    pub base_reward: ResourceBundle,
+    pub glory_bronze: u32,
+    pub glory_silver: u32,
+    pub glory_gold: u32,
+    pub glory_valkyrie: u32,
+}
+
+impl SurvivalTuning {
+    /// Most moves a run can hold once `moves_played` swaps are behind it.
+    pub fn max_moves_after(&self, moves_played: u32) -> u32 {
+        self.start_max
+            .saturating_sub(moves_played / self.moves_per_max_loss.max(1))
+    }
+
+    /// Swaps after which the maximum is 0: no run is longer, whatever the luck.
+    pub fn swap_bound(&self) -> u32 {
+        self.start_max
+            .saturating_mul(self.moves_per_max_loss.max(1))
+    }
+
+    /// The medal thresholds, Glory and reward in the shape `BlitzMedal` reads.
+    pub fn medal_tuning(&self) -> BlitzTuning {
+        BlitzTuning {
+            bronze_score: self.bronze_score,
+            silver_score: self.silver_score,
+            gold_score: self.gold_score,
+            valkyrie_score: self.valkyrie_score,
+            base_reward: self.base_reward,
+            glory_bronze: self.glory_bronze,
+            glory_silver: self.glory_silver,
+            glory_gold: self.glory_gold,
+            glory_valkyrie: self.glory_valkyrie,
+            ..BlitzTuning::default()
+        }
+    }
+}
+
+impl Default for SurvivalTuning {
+    fn default() -> Self {
+        Self {
+            start_moves: DEFAULT_SURVIVAL_START_MOVES,
+            start_max: DEFAULT_SURVIVAL_START_MAX,
+            moves_per_max_loss: DEFAULT_SURVIVAL_MOVES_PER_MAX_LOSS,
+            moves_per_cascade_step: DEFAULT_SURVIVAL_MOVES_PER_CASCADE_STEP,
+            loki_fury_boosters: DEFAULT_SURVIVAL_LOKI_FURY_BOOSTERS,
+            max_fury_resource_bonus_pct: DEFAULT_SURVIVAL_MAX_FURY_RESOURCE_BONUS_PCT,
+            bronze_score: DEFAULT_SURVIVAL_BRONZE_SCORE,
+            silver_score: DEFAULT_SURVIVAL_SILVER_SCORE,
+            gold_score: DEFAULT_SURVIVAL_GOLD_SCORE,
+            valkyrie_score: DEFAULT_SURVIVAL_VALKYRIE_SCORE,
+            base_reward: ResourceBundle {
+                wood: DEFAULT_SURVIVAL_REWARD_WOOD,
+                stone: DEFAULT_SURVIVAL_REWARD_STONE,
+                gold: DEFAULT_SURVIVAL_REWARD_GOLD,
+                mead: DEFAULT_SURVIVAL_REWARD_MEAD,
+            },
+            glory_bronze: DEFAULT_SURVIVAL_GLORY_BRONZE,
+            glory_silver: DEFAULT_SURVIVAL_GLORY_SILVER,
+            glory_gold: DEFAULT_SURVIVAL_GLORY_GOLD,
+            glory_valkyrie: DEFAULT_SURVIVAL_GLORY_VALKYRIE,
         }
     }
 }
@@ -791,6 +896,8 @@ pub struct BalanceConfig {
     pub boss: BossTuning,
     #[serde(default)]
     pub blitz: BlitzTuning,
+    #[serde(default)]
+    pub survival: SurvivalTuning,
     #[serde(default)]
     pub voyage: VoyageTuning,
 }

@@ -808,8 +808,14 @@ pub(crate) mod two_finger_tests {
     /// Still inside A from its centre, but farther than a tap may travel.
     const DRAGGED_ON_A: Vec2 = Vec2::new(ON_A.x + TAP_SLOP_PX * 4.0, ON_A.y);
     /// (first finger, second finger): the ids decide which one Bevy takes as the cursor.
-    pub(crate) const ID_PAIRS: [(u64, u64); 7] =
+    const FIXED_ID_PAIRS: [(u64, u64); 7] =
         [(1, 2), (2, 1), (0, 1), (1, 0), (5, 9), (9, 5), (100, 3)];
+    /// The fixed pairs and one probed pair for each of the two cursor orders.
+    const ID_PAIR_COUNT: usize = FIXED_ID_PAIRS.len() + 2;
+    /// First id tried for the probed pairs, clear of the ids the tests name.
+    const PROBE_ID_BASE: u64 = 1_000;
+    /// Pairs tried for one cursor order before giving up.
+    const PROBE_LIMIT: u64 = 256;
     const IDLE_FRAMES: usize = 2;
 
     #[derive(Resource, Default)]
@@ -944,6 +950,34 @@ pub(crate) mod two_finger_tests {
         }
     }
 
+    /// Whether Bevy takes the first of two fingers as the cursor. It keeps its touches in a
+    /// hash map whose keys are drawn once per process, so only the running process can tell.
+    fn first_finger_leads((first, second): (u64, u64)) -> bool {
+        let mut ui = Ui::new();
+        ui.frame(&[(TouchPhase::Started, first, EMPTY)]);
+        ui.frame(&[(TouchPhase::Started, second, ON_A)]);
+        let cursor = ui.app.world().resource::<Touches>().iter().next();
+        cursor.expect("two fingers down").id() == first
+    }
+
+    fn probed_pair(first_leads: bool) -> (u64, u64) {
+        (0..PROBE_LIMIT)
+            .map(|step| PROBE_ID_BASE + 2 * step)
+            .map(|id| (id, id + 1))
+            .find(|&pair| first_finger_leads(pair) == first_leads)
+            .expect("a pair with this cursor order")
+    }
+
+    /// The id pairs of the two finger tests. Both cursor orders are among them in every
+    /// process, which no fixed list can promise.
+    pub(crate) fn id_pairs() -> [(u64, u64); ID_PAIR_COUNT] {
+        let mut pairs = [(0, 0); ID_PAIR_COUNT];
+        let (fixed, probed) = pairs.split_at_mut(FIXED_ID_PAIRS.len());
+        fixed.copy_from_slice(&FIXED_ID_PAIRS);
+        probed.copy_from_slice(&[probed_pair(true), probed_pair(false)]);
+        pairs
+    }
+
     /// Records a mismatch so that every id pair is measured before the test fails.
     fn check(failures: &mut Vec<String>, ui: &Ui, expected: &[Entity], step: String) {
         if ui.fired() != expected {
@@ -970,7 +1004,7 @@ pub(crate) mod two_finger_tests {
 
     fn a_held_thumb_and_another_finger_elsewhere(within_one_frame: bool) {
         let mut failures = Vec::new();
-        for (thumb, other) in ID_PAIRS {
+        for (thumb, other) in id_pairs() {
             let ids = format!("thumb={thumb} other={other}");
             let mut ui = Ui::new();
             held_on_a(&mut ui, thumb);
@@ -1036,7 +1070,7 @@ pub(crate) mod two_finger_tests {
 
     #[test]
     fn a_press_taken_as_another_finger_lifts_fires_on_release() {
-        a_press_replacing_a_finger_elsewhere(&ID_PAIRS);
+        a_press_replacing_a_finger_elsewhere(&id_pairs());
     }
 
     #[test]
@@ -1047,7 +1081,7 @@ pub(crate) mod two_finger_tests {
     #[test]
     fn a_tap_landing_as_another_lifts_also_fires() {
         let mut failures = Vec::new();
-        for (first, second) in ID_PAIRS {
+        for (first, second) in id_pairs() {
             let ids = format!("first={first} second={second}");
             let mut ui = Ui::new();
             let a = ui.a;
@@ -1140,7 +1174,7 @@ pub(crate) mod two_finger_tests {
     #[test]
     fn a_cancelled_touch_is_forgotten_while_another_finger_stays() {
         let mut failures = Vec::new();
-        for (thumb, other) in ID_PAIRS {
+        for (thumb, other) in id_pairs() {
             let ids = format!("thumb={thumb} other={other}");
             let mut ui = Ui::new();
             held_on_a(&mut ui, thumb);
@@ -1165,7 +1199,7 @@ pub(crate) mod two_finger_tests {
     fn repeated_taps_elsewhere_never_fire_a_held_button() {
         let mut failures = Vec::new();
         let mut pressed_again = false;
-        for (thumb, other) in ID_PAIRS {
+        for (thumb, other) in id_pairs() {
             let ids = format!("thumb={thumb} other={other}");
             let mut ui = Ui::new();
             held_on_a(&mut ui, thumb);
@@ -1188,7 +1222,7 @@ pub(crate) mod two_finger_tests {
     fn a_swipe_elsewhere_drops_a_held_button() {
         let mut failures = Vec::new();
         let swiped = EMPTY + Vec2::X * TAP_SLOP_PX * 4.0;
-        for (thumb, other) in ID_PAIRS {
+        for (thumb, other) in id_pairs() {
             let ids = format!("thumb={thumb} other={other}");
             let mut ui = Ui::new();
             held_on_a(&mut ui, thumb);
@@ -1207,7 +1241,7 @@ pub(crate) mod two_finger_tests {
     #[test]
     fn rolling_taps_fire_the_button_lifted_first() {
         let mut failures = Vec::new();
-        for (thumb, other) in ID_PAIRS {
+        for (thumb, other) in id_pairs() {
             let ids = format!("thumb={thumb} other={other}");
             let mut ui = Ui::new();
             let a = ui.a;
@@ -1228,7 +1262,7 @@ pub(crate) mod two_finger_tests {
     fn a_finger_resting_first_may_lift_under_a_held_button() {
         let mut failures = Vec::new();
         let mut measured = 0;
-        for (rest, thumb) in ID_PAIRS {
+        for (rest, thumb) in id_pairs() {
             let ids = format!("rest={rest} thumb={thumb}");
             let mut ui = Ui::new();
             let a = ui.a;
@@ -1257,7 +1291,7 @@ pub(crate) mod two_finger_tests {
     fn a_resting_finger_that_returns_drops_a_held_button() {
         let mut failures = Vec::new();
         let mut measured = 0;
-        for (rest, thumb) in ID_PAIRS {
+        for (rest, thumb) in id_pairs() {
             let ids = format!("rest={rest} thumb={thumb}");
             let mut ui = Ui::new();
             ui.frame(&[(TouchPhase::Started, rest, EMPTY)]);
@@ -1332,7 +1366,7 @@ pub(crate) mod two_finger_tests {
     #[test]
     fn the_id_pairs_cover_both_cursor_orders() {
         let (mut first_leads, mut second_leads) = (false, false);
-        for (first, second) in ID_PAIRS {
+        for (first, second) in id_pairs() {
             let mut ui = Ui::new();
             ui.frame(&[(TouchPhase::Started, first, EMPTY)]);
             ui.frame(&[(TouchPhase::Started, second, ON_A)]);

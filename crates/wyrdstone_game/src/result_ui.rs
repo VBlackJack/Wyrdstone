@@ -34,7 +34,7 @@ use bevy::prelude::*;
 use bevy::ui::RelativeCursorPosition;
 use bevy::window::{PrimaryWindow, WindowResized};
 use wyrdstone_core::{
-    last_stand_cost, weekly_medal_name_key, I18nCatalog, LevelOutcome, Objective,
+    last_stand_cost, weekly_medal_name_key, BlitzMedal, I18nCatalog, LevelOutcome, Objective,
     ObjectiveProgress, LAST_STAND_EXTRA_MOVES, LAST_STAND_EXTRA_SECS, MAX_DAILY_STREAK_CYCLE,
     SKALD_PASS_TIERS, SKALD_PASS_XP_PER_TIER,
 };
@@ -403,17 +403,26 @@ fn spawn_result_ui(
         .unwrap_or(false);
     let can_replay = !is_daily || (!is_victory && ctx.city.is_daily_available(today_day_index()));
 
-    let title = if is_victory {
+    // A Survival run ends as a win whatever its score, and is never told as one.
+    let survival = ctx.active_session.as_ref().filter(|s| s.is_survival());
+    let title = if survival.is_some() {
+        i18n.t("result.survival.title")
+    } else if is_victory {
         i18n.t("result.victory.title")
     } else {
         i18n.t("result.defeat.title")
     };
-    let subtitle = if is_victory {
-        i18n.t("result.victory.subtitle")
+    let subtitle = if let Some(run) = survival.and_then(|s| s.endless) {
+        i18n.t_fmt(
+            "result.survival.moves",
+            &[("moves", run.moves_played.to_string())],
+        )
+    } else if is_victory {
+        i18n.t("result.victory.subtitle").to_string()
     } else if ctx.last_defeat_out_of_time {
-        i18n.t("result.defeat.out_of_time")
+        i18n.t("result.defeat.out_of_time").to_string()
     } else {
-        i18n.t("result.defeat.out_of_moves")
+        i18n.t("result.defeat.out_of_moves").to_string()
     };
     let accent = if is_victory {
         COLOR_ACCENT_GOLD
@@ -765,7 +774,10 @@ fn spawn_result_ui(
                                                     ..default()
                                                 })
                                                 .with_children(|stars_row| {
-                                                    for idx in 0..3u8 {
+                                                    // Survival is ranked by its medal alone.
+                                                    let drawn =
+                                                        if survival.is_some() { 0 } else { 3u8 };
+                                                    for idx in 0..drawn {
                                                         let earned = idx < ctx.last_stars;
                                                         stars_row.spawn((
                                                             ResultStarAnim {
@@ -796,17 +808,33 @@ fn spawn_result_ui(
                                                     }
                                                 });
                                                 if let Some(medal) = ctx.last_blitz_medal {
-                                                    card.spawn((
-                                                        Text::new(
+                                                    let medal_args = [(
+                                                        "medal",
+                                                        i18n.t(medal.name_key()).to_string(),
+                                                    )];
+                                                    let medal_line = match survival {
+                                                        Some(s) if medal == BlitzMedal::None => {
                                                             i18n.t_fmt(
-                                                                "result.blitz.medal",
+                                                                "result.survival.bronze",
                                                                 &[(
-                                                                    "medal",
-                                                                    i18n.t(medal.name_key())
+                                                                    "target",
+                                                                    s.blitz_tuning
+                                                                        .bronze_score
                                                                         .to_string(),
                                                                 )],
-                                                            ),
+                                                            )
+                                                        }
+                                                        Some(_) => i18n.t_fmt(
+                                                            "result.survival.medal",
+                                                            &medal_args,
                                                         ),
+                                                        None => i18n.t_fmt(
+                                                            "result.blitz.medal",
+                                                            &medal_args,
+                                                        ),
+                                                    };
+                                                    card.spawn((
+                                                        Text::new(medal_line),
                                                         TextFont {
                                                             font_size: FONT_BODY,
                                                             ..default()
@@ -943,7 +971,10 @@ fn spawn_result_ui(
                                                         ));
                                                     }
                                                 }
-                                                if ctx.city.stats.win_streak >= 1 {
+                                                // The win-streak flame plays no part in Survival.
+                                                if ctx.city.stats.win_streak >= 1
+                                                    && survival.is_none()
+                                                {
                                                     let flame = ctx.city.valhalla_flame_tier();
                                                     card.spawn((
                                                         Text::new(
@@ -1017,8 +1048,14 @@ fn spawn_result_ui(
                                                         ));
                                                     }
                                                     if village_pct > 0 {
+                                                        // A run counts no gear.
+                                                        let key = if session.is_survival() {
+                                                            "result.bonus.village_only"
+                                                        } else {
+                                                            "result.bonus.village"
+                                                        };
                                                         bonus_tags.push(i18n.t_fmt(
-                                                            "result.bonus.village",
+                                                            key,
                                                             &[("pct", village_pct.to_string())],
                                                         ));
                                                     }

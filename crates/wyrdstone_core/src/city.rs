@@ -23,7 +23,8 @@ use crate::balance::{
 };
 use crate::board::ActiveTool;
 use crate::boss::{BossDef, GAUNTLET_CLEAR_GLORY, GAUNTLET_STAGE_PARTIAL_GLORY};
-use crate::level::LevelDef;
+use crate::endless::EndlessProgress;
+use crate::level::{BlitzMedal, LevelDef};
 use crate::patron::PatronGod;
 use crate::retention::{
     patron_devotion_upgrade_cost, realm_ascension_glory_reward, wonder_boss_damage_bonus_pct,
@@ -490,6 +491,17 @@ impl ClanStats {
     }
 }
 
+/// Result of recording a finished Survival run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SurvivalReceipt {
+    pub medal: BlitzMedal,
+    pub glory: u32,
+    pub is_new_best: bool,
+    /// Bronze or better: the run also feeds what every won board gives (Skald XP, the won
+    /// boards bounty, the raid Decree and the building relic).
+    pub counts_as_win: bool,
+}
+
 /// Mutable player progression in the Wyrdstone Fjord.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CityState {
@@ -566,6 +578,9 @@ pub struct CityState {
     /// The Fury button tip was shown, or Fury was cast before it could be.
     #[serde(default)]
     pub seen_fury_tip: bool,
+    /// Stored boards and records of Calm Sea and Survival.
+    #[serde(default)]
+    pub endless: EndlessProgress,
 }
 
 impl CityState {
@@ -623,6 +638,7 @@ impl CityState {
             realm_era: 0,
             claimed_voyage_chests: BTreeSet::new(),
             seen_fury_tip: false,
+            endless: EndlessProgress::default(),
         }
     }
 
@@ -678,6 +694,7 @@ impl CityState {
             *fails = (*fails).min(MAX_VALKYRIE_FAIL_STREAK);
         }
         self.level_fail_streaks.retain(|_, v| *v > 0);
+        self.endless.sanitize(balance);
     }
 
     /// Brings a stored claim day that only a clock running ahead can explain back to `today`,
@@ -2430,6 +2447,49 @@ impl CityState {
         self.stats.total_victories = self.stats.total_victories.saturating_add(1);
         self.bump_win_streak();
         (medal, glory, is_new_best)
+    }
+
+    /// Records a finished Survival run; `rewards` is the pay of its session. The win streak is
+    /// neither raised nor broken. Below Bronze the run is not a won board.
+    pub fn record_survival_run(
+        &mut self,
+        score: u32,
+        rewards: &ResourceBundle,
+        balance: &BalanceConfig,
+    ) -> SurvivalReceipt {
+        let tuning = balance.survival.medal_tuning();
+        let medal = BlitzMedal::from_score(score, &tuning);
+        let glory = medal.glory_reward(&tuning);
+        self.resources.add(rewards);
+        self.glory = self.glory.saturating_add(glory);
+        let is_new_best = score > self.endless.best_survival_score;
+        if is_new_best {
+            self.endless.best_survival_score = score;
+        }
+        let counts_as_win = medal != BlitzMedal::None;
+        if counts_as_win {
+            self.stats.total_victories = self.stats.total_victories.saturating_add(1);
+        }
+        SurvivalReceipt {
+            medal,
+            glory,
+            is_new_best,
+            counts_as_win,
+        }
+    }
+
+    /// Records one committed clear of a Calm Sea, which feeds nothing else. Returns true when a
+    /// cascade (a combo of 2 or more) beat the longest one.
+    pub fn record_sea_clear(&mut self, delta: ClearStatsDelta) -> bool {
+        let endless = &mut self.endless;
+        endless.sea_runes_cleared = endless
+            .sea_runes_cleared
+            .saturating_add(delta.runes_cleared);
+        let is_record = delta.combo > 1 && delta.combo > endless.best_sea_cascade;
+        if is_record {
+            endless.best_sea_cascade = delta.combo;
+        }
+        is_record
     }
 
     /// Records a Yggdrasil Trial puzzle victory. Full spoils on the first clear and the Par
