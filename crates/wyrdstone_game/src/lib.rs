@@ -35,6 +35,8 @@ mod vfx_art;
 mod voyage_ui;
 #[cfg(test)]
 mod web_manifest_tests;
+#[cfg(any(target_arch = "wasm32", test))]
+mod web_notice;
 
 use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::{ButtonState, InputSystem};
@@ -170,6 +172,10 @@ pub fn run_app() {
     }
     // First in the frame, so a wake-up is credited before anything saves.
     app.add_systems(First, watch_wall_clock);
+    // The browser shares the save between tabs: a stale one is stopped before it saves.
+    #[cfg(target_arch = "wasm32")]
+    app.add_systems(First, state::watch_web_save.before(watch_wall_clock))
+        .add_systems(Update, web_notice::show_other_tab_notice);
     app.add_systems(
         Update,
         (

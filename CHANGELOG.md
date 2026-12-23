@@ -2,6 +2,11 @@
 
 All notable changes to Wyrdstone are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **Two Browser Tabs**: When the game is open in two browser tabs, a tab left behind no longer overwrites the progress saved by the other one, nor the backup it exported. It stops saving and shows a message that asks you to reload the page. A tab opened before this version is not protected and can still overwrite your save: close it or reload it.
+
 ## [0.3.0] - 2026-12-23
 
 ### Added

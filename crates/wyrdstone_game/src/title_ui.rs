@@ -20,7 +20,7 @@ use crate::audio::{toggle_mute, BgmTrack, SoundBank};
 use crate::fjord_art::FjordTextures;
 use crate::platform::{HudLayoutMode, SafeAreaInsets};
 use crate::scroll::{PressArm, UiScrollMemory};
-use crate::state::{AppState, GameContext};
+use crate::state::{AppState, GameContext, NOTICE_SAVE_OTHER_TAB};
 use crate::theme::*;
 use crate::ui_style::{
     button_shadow, display_font, gold_glow_shadow, panel_shadow, sliced_gold_button_image,
@@ -548,7 +548,12 @@ fn spawn_title_tree(
             });
 
             // Save and recovery notices (restored from backup, read-only, unreadable save).
-            if let Some(notice_key) = &ctx.status_notice_key {
+            // The web build draws the other-tab warning itself, over this screen.
+            let notice = ctx
+                .status_notice_key
+                .as_ref()
+                .filter(|key| key.as_str() != NOTICE_SAVE_OTHER_TAB);
+            if let Some(notice_key) = notice {
                 let life = (!ctx.save_read_only).then_some(NOTICE_TOAST_DURATION_SECS);
                 spawn_notice_toast(bg, i18n.t(notice_key), life, safe.bottom);
             }
@@ -879,7 +884,7 @@ pub fn handle_title_buttons(
                         *focus_idx = None;
                         next_state.set(AppState::FjordCity);
                     } else {
-                        // The newer save could not be preserved: stay here, notice is set.
+                        // The save could not be replaced: stay here, notice is set.
                         ctx.confirm_reset = false;
                         *focus_idx = None;
                         for entity in &roots {
@@ -1310,6 +1315,37 @@ mod tests {
 
         assert!(has_progress(&app));
         assert!(is_asking(&app));
+    }
+
+    fn is_drawn(app: &mut App, key: &str) -> bool {
+        let line = app.world().resource::<GameContext>().data.i18n.t(key);
+        let line = line.to_string();
+        app.world_mut()
+            .query::<&Text>()
+            .iter(app.world())
+            .any(|text| text.0 == line)
+    }
+
+    /// Draws the title again with the given notice pending.
+    fn redraw_with_notice(app: &mut App, key: &str) {
+        let world = app.world_mut();
+        world
+            .run_system_once(cleanup_title_ui)
+            .expect("title closes");
+        world.resource_mut::<GameContext>().status_notice_key = Some(key.to_string());
+        world.run_system_once(setup_title_ui).expect("title opens");
+    }
+
+    #[test]
+    fn the_title_leaves_the_other_tab_warning_to_the_web_build() {
+        let dir = SaveDir::new("other_tab");
+        let mut app = title_app(&dir);
+
+        redraw_with_notice(&mut app, NOTICE_SAVE_OTHER_TAB);
+        assert!(!is_drawn(&mut app, NOTICE_SAVE_OTHER_TAB));
+
+        redraw_with_notice(&mut app, crate::state::NOTICE_SAVE_READ_ONLY);
+        assert!(is_drawn(&mut app, crate::state::NOTICE_SAVE_READ_ONLY));
     }
 
     #[test]
