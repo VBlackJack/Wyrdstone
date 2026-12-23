@@ -871,6 +871,8 @@ pub fn handle_title_buttons(
             TitleAction::NewSaga => {
                 if ctx.confirm_reset {
                     if *confirm_secs < CONFIRM_RESET_GUARD_SECS {
+                        // An early tap restarts the wait, so a burst of taps never erases.
+                        *confirm_secs = 0.0;
                         return;
                     }
                     if ctx.reset_saga() {
@@ -1133,6 +1135,10 @@ mod tests {
     const DELIBERATE_SECS: f32 = 0.7;
     /// The gap between the two taps of a double tap.
     const DOUBLE_TAP_SECS: f32 = 0.1;
+    /// The gap between the taps of a burst: each is early, together they outlast the guard.
+    const BURST_TAP_SECS: f32 = 0.25;
+    /// How many taps follow the first one in a burst.
+    const BURST_EXTRA_TAPS: usize = 3;
 
     /// Keeps the reset away from the player's save.
     struct SaveDir(PathBuf);
@@ -1253,6 +1259,24 @@ mod tests {
         let mut app = title_app(&dir);
         tap_new_saga(&mut app, 0.0);
 
+        tap_new_saga(&mut app, DELIBERATE_SECS);
+
+        assert!(!has_progress(&app));
+        assert!(!is_asking(&app));
+    }
+
+    #[test]
+    fn a_burst_of_taps_on_new_saga_keeps_the_progress() {
+        let dir = SaveDir::new("burst");
+        let mut app = title_app(&dir);
+        tap_new_saga(&mut app, 0.0);
+
+        for _ in 0..BURST_EXTRA_TAPS {
+            tap_new_saga(&mut app, BURST_TAP_SECS);
+
+            assert!(has_progress(&app));
+            assert!(is_asking(&app));
+        }
         tap_new_saga(&mut app, DELIBERATE_SECS);
 
         assert!(!has_progress(&app));
