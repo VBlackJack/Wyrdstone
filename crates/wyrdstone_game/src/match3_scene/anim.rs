@@ -42,8 +42,7 @@ use bevy::prelude::*;
 use bevy::window::{AppLifecycle, PrimaryWindow, WindowCloseRequested, WindowResized};
 use std::collections::{HashMap, HashSet};
 use wyrdstone_core::{
-    weekly_medal_name_key, ActiveTool, Booster, CellPos, DailyBountyKind, LevelOutcome, PatronGod,
-    TurnStep,
+    weekly_medal_name_key, ActiveTool, Booster, CellPos, LevelOutcome, PatronGod, TurnStep,
 };
 
 type BackdropQuery<'w, 's> = Query<
@@ -1348,6 +1347,10 @@ pub fn tick_board_animation(
                             ctx.colorblind_mode,
                         );
                     }
+                    // A win decided by this move must survive a game ended in the cascade.
+                    if ctx.begin_turn(turn, &preview) {
+                        ctx.persist();
+                    }
                     input_state.dirty_hud_soft = true;
                     if !preview.prepared.converted_boosters.is_empty()
                         || preview.fired_boosters.len() >= 2
@@ -1363,7 +1366,6 @@ pub fn tick_board_animation(
                     }
                     if !preview.prepared.converted_boosters.is_empty() {
                         input_state.phase = BoardAnimPhase::SuperComboCharge {
-                            turn,
                             preview,
                             elapsed: 0.0,
                             duration: ctx.anim_duration(0.64),
@@ -1378,7 +1380,6 @@ pub fn tick_board_animation(
                         let cleared_set: HashSet<CellPos> =
                             preview.prepared.cells.iter().copied().collect();
                         input_state.phase = BoardAnimPhase::Clearing {
-                            turn,
                             preview,
                             cleared_set,
                             elapsed: 0.0,
@@ -1447,7 +1448,6 @@ pub fn tick_board_animation(
             }
         }
         BoardAnimPhase::SuperComboCharge {
-            turn,
             preview,
             mut elapsed,
             duration,
@@ -1492,7 +1492,6 @@ pub fn tick_board_animation(
                 let cleared_set: HashSet<CellPos> =
                     preview.prepared.cells.iter().copied().collect();
                 input_state.phase = BoardAnimPhase::Clearing {
-                    turn,
                     preview,
                     cleared_set,
                     elapsed: 0.0,
@@ -1501,7 +1500,6 @@ pub fn tick_board_animation(
                 };
             } else {
                 input_state.phase = BoardAnimPhase::SuperComboCharge {
-                    turn,
                     preview,
                     elapsed,
                     duration,
@@ -1510,7 +1508,6 @@ pub fn tick_board_animation(
             }
         }
         BoardAnimPhase::Clearing {
-            mut turn,
             preview,
             cleared_set,
             mut elapsed,
@@ -1561,14 +1558,7 @@ pub fn tick_board_animation(
                         ctx.anim_duration(0.58),
                     );
                 }
-                if !preview.fired_boosters.is_empty() {
-                    let s = &mut *ctx;
-                    s.city.record_endless_decree_progress(
-                        &s.data.quests,
-                        wyrdstone_core::EndlessDecreeKind::TriggerBoostersOrFury,
-                        preview.fired_boosters.len() as u32,
-                    );
-                }
+                ctx.credit_fired_boosters();
                 if !input_state.reduced_motion {
                     if !preview.prepared.converted_boosters.is_empty()
                         || preview.fired_boosters.len() >= 2
@@ -1604,51 +1594,16 @@ pub fn tick_board_animation(
                     .active_session
                     .as_ref()
                     .is_some_and(|s| s.can_trigger_fury());
-                let step = {
-                    let ctx_ref = ctx.as_mut();
-                    ctx_ref.active_session.as_mut().and_then(|session| {
-                        turn.advance(session, &ctx_ref.data.balance, &mut ctx_ref.rng)
-                    })
+                let Some(step) = ctx.advance_turn() else {
+                    // A retreat confirmed earlier in this frame has recorded the board.
+                    input_state.phase = BoardAnimPhase::Idle;
+                    return;
                 };
-                let Some(TurnStep::Cleared(report)) = step else {
+                let TurnStep::Cleared(report) = step else {
                     debug_assert!(false, "a pending clear must report its committed step");
                     input_state.phase = BoardAnimPhase::Idle;
                     return;
                 };
-                ctx.city.stats.record_clear(report.stats);
-                {
-                    let today = crate::state::today_day_index();
-                    ctx.roll_daily_bounties(today);
-                    ctx.city.daily_bounties.record_progress(
-                        DailyBountyKind::ClearRunes,
-                        report.stats.runes_cleared as u32,
-                    );
-                    let obstacles = report
-                        .step
-                        .ice_broken
-                        .saturating_add(report.step.chains_broken)
-                        .saturating_add(report.step.crates_broken);
-                    ctx.city
-                        .daily_bounties
-                        .record_progress(DailyBountyKind::ClearObstacles, obstacles);
-                    ctx.city
-                        .daily_bounties
-                        .record_peak(DailyBountyKind::ReachCombo, report.combo);
-                    ctx.city
-                        .daily_bounties
-                        .record_progress(DailyBountyKind::EarnScore, report.score_awarded);
-                    let s = &mut *ctx;
-                    s.city.record_endless_decree_progress(
-                        &s.data.quests,
-                        wyrdstone_core::EndlessDecreeKind::ClearRunes,
-                        report.stats.runes_cleared as u32,
-                    );
-                    s.city.record_endless_decree_progress(
-                        &s.data.quests,
-                        wyrdstone_core::EndlessDecreeKind::EarnScore,
-                        report.score_awarded,
-                    );
-                }
                 if report.step.ice_broken > 0
                     || report.step.chains_broken > 0
                     || report.step.crates_broken > 0
@@ -1812,14 +1767,12 @@ pub fn tick_board_animation(
                 input_state.hint_pair = None;
                 input_state.dirty_hud_soft = true;
                 input_state.phase = BoardAnimPhase::Falling {
-                    turn,
                     moves: fall_map,
                     elapsed: 0.0,
                     duration: ctx.anim_duration(ctx.data.balance.fall_anim_seconds),
                 };
             } else {
                 input_state.phase = BoardAnimPhase::Clearing {
-                    turn,
                     preview,
                     cleared_set,
                     elapsed,
@@ -1829,7 +1782,6 @@ pub fn tick_board_animation(
             }
         }
         BoardAnimPhase::Falling {
-            mut turn,
             moves,
             mut elapsed,
             duration,
@@ -1856,15 +1808,15 @@ pub fn tick_board_animation(
             }
 
             if elapsed >= duration {
-                let consumes_turn = turn.consumes_turn();
-                let step = {
-                    let ctx_ref = ctx.as_mut();
-                    ctx_ref.active_session.as_mut().and_then(|session| {
-                        turn.advance(session, &ctx_ref.data.balance, &mut ctx_ref.rng)
-                    })
+                // Read before the step which may end the turn and drop it.
+                let consumes_turn = ctx.turn_consumes_move();
+                let Some(step) = ctx.advance_turn() else {
+                    // A retreat confirmed earlier in this frame has recorded the board.
+                    input_state.phase = BoardAnimPhase::Idle;
+                    return;
                 };
                 match step {
-                    Some(TurnStep::RelicsDropped(relics)) => {
+                    TurnStep::RelicsDropped(relics) => {
                         let mut relic_fall_map = HashMap::new();
                         for fm in &relics.fall {
                             relic_fall_map.insert(CellPos::new(fm.col, fm.to_row), fm.from_row);
@@ -1903,18 +1855,16 @@ pub fn tick_board_animation(
                         }
                         input_state.dirty_hud_soft = true;
                         input_state.phase = BoardAnimPhase::Falling {
-                            turn,
                             moves: relic_fall_map,
                             elapsed: 0.0,
                             duration: ctx.anim_duration(ctx.data.balance.fall_anim_seconds),
                         };
                     }
-                    Some(TurnStep::ClearPending(preview)) => {
+                    TurnStep::ClearPending(preview) => {
                         let cleared_set: HashSet<CellPos> =
                             preview.prepared.cells.iter().copied().collect();
                         input_state.dirty_hud_soft = true;
                         input_state.phase = BoardAnimPhase::Clearing {
-                            turn,
                             preview,
                             cleared_set,
                             elapsed: 0.0,
@@ -1922,8 +1872,8 @@ pub fn tick_board_animation(
                             particles_spawned: false,
                         };
                     }
-                    Some(TurnStep::Ended(end)) => {
-                        debug_assert!(turn.is_finished(), "an ended turn must be finished");
+                    TurnStep::Ended(end) => {
+                        debug_assert!(!ctx.has_running_turn(), "an ended turn must be finished");
                         let did_shuffle = end.shuffled;
                         let frost_pos = end.frost;
                         let curse_hits = end.curse_hits;
@@ -2076,7 +2026,7 @@ pub fn tick_board_animation(
                             }
                         }
                     }
-                    Some(TurnStep::Cleared(_)) | None => {
+                    TurnStep::Cleared(_) => {
                         debug_assert!(
                             false,
                             "a fallen board must report relics, a cascade or the end"
@@ -2086,7 +2036,6 @@ pub fn tick_board_animation(
                 }
             } else {
                 input_state.phase = BoardAnimPhase::Falling {
-                    turn,
                     moves,
                     elapsed,
                     duration,
@@ -2457,7 +2406,8 @@ pub fn settle_on_exit(
             return;
         }
     }
-    // A suspend with no celebration is saved by the lifecycle handler.
+    // A suspend with no celebration is saved by the lifecycle handler. A turn which wins is
+    // saved as recorded by either one.
     if closing {
         ctx.persist();
     }
@@ -3035,6 +2985,8 @@ mod voyage_finish_tests {
 mod exit_tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
+    use rand::rngs::StdRng;
+    use rand::SeedableRng;
     use std::path::PathBuf;
     use wyrdstone_core::{CityState, SaveData};
 
@@ -3458,6 +3410,1074 @@ mod exit_tests {
             duration: 0.1,
         };
         let mut app = scene_app(ctx, swap);
+        tick_until(&mut app, |p| !matches!(p, BoardAnimPhase::Swapping { .. }));
+        // The landing already saved: only the celebration may bring the file back.
+        std::fs::remove_file(dir.file()).expect("delete the save");
         assert_saved_on_entry_only(&mut app, &dir);
+    }
+
+    /// Longest step which still ends exactly one animation phase per tick in these tests.
+    const TICK_SECS: f32 = 0.05;
+    /// More than the longest turn of these tests takes.
+    const MAX_TURN_FRAMES: usize = 600;
+    const SWAP_SECS: f32 = 0.1;
+
+    fn one_point_goal(ctx: &mut GameContext) {
+        let session = ctx.active_session.as_mut().expect("a board");
+        let goal = wyrdstone_core::Objective::ReachScore { target: 1 };
+        session.level.objectives = vec![goal.clone()];
+        session.objectives = vec![wyrdstone_core::ObjectiveProgress {
+            objective: goal,
+            done: 0,
+            target: 1,
+        }];
+    }
+
+    fn hint_swap(ctx: &GameContext) -> BoardAnimPhase {
+        let session = ctx.active_session.as_ref().expect("a board");
+        let (a, b) = session.board.find_hint_move().expect("a move");
+        BoardAnimPhase::Swapping {
+            a,
+            b,
+            elapsed: 0.0,
+            duration: SWAP_SECS,
+        }
+    }
+
+    fn phase(app: &App) -> &BoardAnimPhase {
+        &app.world().resource::<Match3InputState>().phase
+    }
+
+    fn live(app: &App) -> &GameContext {
+        app.world().resource::<GameContext>()
+    }
+
+    fn resolving(phase: &BoardAnimPhase) -> bool {
+        matches!(
+            phase,
+            BoardAnimPhase::Swapping { .. }
+                | BoardAnimPhase::SuperComboCharge { .. }
+                | BoardAnimPhase::Clearing { .. }
+                | BoardAnimPhase::Falling { .. }
+        )
+    }
+
+    fn tick_until(app: &mut App, wanted: fn(&BoardAnimPhase) -> bool) {
+        for _ in 0..MAX_TURN_FRAMES {
+            if wanted(phase(app)) {
+                return;
+            }
+            step(app, TICK_SECS);
+        }
+        panic!("the phase was never reached");
+    }
+
+    #[test]
+    fn a_winning_swap_is_in_the_file_as_soon_as_it_lands() {
+        let dir = SaveDir::new("lands");
+        let mut ctx = context(&dir);
+        let level_id = ctx.data.levels[0].id.clone();
+        ctx.start_level(&level_id).expect("level starts");
+        one_point_goal(&mut ctx);
+        ctx.persist();
+        let swap = hint_swap(&ctx);
+        let mut app = scene_app(ctx, swap);
+
+        tick_until(&mut app, |p| !matches!(p, BoardAnimPhase::Swapping { .. }));
+
+        assert_eq!(dir.saved_city().stats.total_victories, 1);
+        assert_eq!(
+            live(&app).city.stats.total_victories,
+            0,
+            "recorded too early"
+        );
+    }
+
+    #[test]
+    fn a_winning_board_given_up_during_the_cascade_is_not_left_in_the_file() {
+        type At = fn(&BoardAnimPhase) -> bool;
+        type Drop = fn(&mut GameContext);
+        let trial: Launch = |ctx| {
+            let id = ctx.data.trials[0].id.clone();
+            ctx.start_trial(&id).expect("trial starts");
+        };
+        let daily: Launch = |ctx| ctx.start_daily_trial().expect("daily starts");
+        let moments: [(&str, At); 2] = [
+            ("clearing", |p| matches!(p, BoardAnimPhase::Clearing { .. })),
+            ("falling", |p| matches!(p, BoardAnimPhase::Falling { .. })),
+        ];
+        let drops: [(&str, Drop); 2] = [
+            ("restart", |ctx| {
+                ctx.restart_board().expect("restarted");
+            }),
+            ("abandon", |ctx| {
+                ctx.abandon_active_session();
+            }),
+        ];
+        for (mode, launch) in [("trial", trial), ("daily", daily)] {
+            for (moment, at) in moments {
+                for (how, give_up) in drops {
+                    let name = format!("{mode}_{how}_{moment}");
+                    let dir = SaveDir::new(&name);
+                    let mut ctx = context(&dir);
+                    launch(&mut ctx);
+                    one_point_goal(&mut ctx);
+                    ctx.persist();
+                    let before = dir.saved_city();
+                    let swap = hint_swap(&ctx);
+                    let mut app = scene_app(ctx, swap);
+                    tick_until(&mut app, at);
+                    assert_eq!(dir.saved_city().stats.total_victories, 1, "{name}");
+
+                    give_up(&mut app.world_mut().resource_mut::<GameContext>());
+
+                    let saved = dir.saved_city();
+                    assert_eq!(saved.stats.total_victories, 0, "{name}");
+                    assert_eq!(saved.completed_trials, before.completed_trials, "{name}");
+                    assert_eq!(saved.glory, before.glory, "{name}");
+                    let today = crate::state::today_day_index();
+                    assert!(saved.is_daily_available(today), "{name}");
+                }
+            }
+        }
+    }
+
+    /// The HUD and the board animation in the order the game runs them.
+    fn hud_app(ctx: GameContext) -> App {
+        const WINDOW: Vec2 = Vec2::new(1280.0, 720.0);
+        let mut app = App::new();
+        app.add_systems(
+            Update,
+            (
+                super::super::handle_match3_hud_buttons,
+                tick_board_animation,
+            )
+                .chain(),
+        );
+        super::super::press_tests::set_up(&mut app, ctx, WINDOW);
+        hud_frame(&mut app, 0.0);
+        app
+    }
+
+    fn hud_frame(app: &mut App, secs: f32) {
+        step(app, secs);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear();
+    }
+
+    /// Holds Retreat, already asked once, so that letting go of it confirms.
+    fn hold_retreat(app: &mut App) -> Entity {
+        let world = app.world_mut();
+        let button = world
+            .query::<(Entity, &super::super::Match3UiAction)>()
+            .iter(world)
+            .find(|(_, a)| matches!(a, super::super::Match3UiAction::Retreat))
+            .map(|(entity, _)| entity)
+            .expect("the button is drawn");
+        world.resource_mut::<Match3InputState>().confirm_retreat = true;
+        world.entity_mut(button).insert(Interaction::Pressed);
+        world
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        hud_frame(app, 0.0);
+        button
+    }
+
+    type InPhase = fn(&BoardAnimPhase) -> bool;
+
+    fn clearing(phase: &BoardAnimPhase) -> bool {
+        matches!(phase, BoardAnimPhase::Clearing { .. })
+    }
+
+    fn falling(phase: &BoardAnimPhase) -> bool {
+        matches!(phase, BoardAnimPhase::Falling { .. })
+    }
+
+    /// Frames a turn takes until a `wanted` phase ends: the first one, or the one ending the turn.
+    fn frames_until_end_of(ctx: &GameContext, wanted: InPhase, ends_turn: bool) -> usize {
+        let mut probe_ctx = ctx.clone();
+        probe_ctx.save_path = None;
+        let swap = hint_swap(&probe_ctx);
+        let mut probe = hud_app(probe_ctx);
+        probe.world_mut().resource_mut::<Match3InputState>().phase = swap;
+        for frame in 1..MAX_TURN_FRAMES {
+            let was_wanted = wanted(phase(&probe));
+            hud_frame(&mut probe, TICK_SECS);
+            let now = phase(&probe);
+            let ended = if ends_turn {
+                !resolving(now)
+            } else {
+                !wanted(now)
+            };
+            if was_wanted && ended {
+                return frame;
+            }
+        }
+        panic!("the phase never ended");
+    }
+
+    /// Plays a swap and stops one frame short of the end of a `wanted` phase, Retreat held.
+    fn retreat_held_before_end_of(
+        ctx: GameContext,
+        wanted: InPhase,
+        ends_turn: bool,
+    ) -> (App, Entity) {
+        let frames = frames_until_end_of(&ctx, wanted, ends_turn);
+        let swap = hint_swap(&ctx);
+        let mut app = hud_app(ctx);
+        let button = hold_retreat(&mut app);
+        app.world_mut().resource_mut::<Match3InputState>().phase = swap;
+        for _ in 1..frames {
+            hud_frame(&mut app, TICK_SECS);
+        }
+        assert!(wanted(phase(&app)));
+        (app, button)
+    }
+
+    /// Lets go of Retreat on the next frame, in which the animation also advances.
+    fn confirm_retreat_on_next_frame(app: &mut App, button: Entity) {
+        app.world_mut()
+            .entity_mut(button)
+            .insert(Interaction::Hovered);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+        hud_frame(app, TICK_SECS);
+    }
+
+    fn weekly_retreat_is_paid_once(name: &str, wanted: InPhase, ends_turn: bool) {
+        let dir = SaveDir::new(name);
+        let mut ctx = context(&dir);
+        ctx.start_weekly_challenge().expect("weekly starts");
+        ctx.active_session.as_mut().expect("a board").score =
+            wyrdstone_core::WEEKLY_MEDAL_THRESHOLDS[0];
+        assert_eq!(ctx.secure_weekly_medal(), Some(1));
+
+        let (mut app, button) = retreat_held_before_end_of(ctx, wanted, ends_turn);
+        let mut banked = live(&app).clone();
+        banked.save_path = None;
+        assert!(banked
+            .active_session
+            .as_mut()
+            .is_some_and(|s| s.bank_weekly_run()));
+        banked.record_finished_board();
+
+        confirm_retreat_on_next_frame(&mut app, button);
+
+        for round in ["retreat", "later save"] {
+            let saved = dir.saved_city();
+            for city in [&saved, &live(&app).city] {
+                assert_eq!(city.stats.total_victories, 1, "{name}: {round}");
+                assert_eq!(city.resources, banked.city.resources, "{name}: {round}");
+                assert_eq!(city.glory, banked.city.glory, "{name}: {round}");
+            }
+            app.world_mut().resource_mut::<GameContext>().persist();
+        }
+        assert!(matches!(phase(&app), BoardAnimPhase::Idle), "{name}");
+        assert!(!live(&app).has_running_turn(), "{name}");
+    }
+
+    #[test]
+    fn a_weekly_retreat_on_the_frame_the_last_fall_ends_is_paid_once() {
+        weekly_retreat_is_paid_once("weekly_last_fall", falling, true);
+    }
+
+    #[test]
+    fn a_weekly_retreat_on_the_frame_a_clear_ends_is_paid_once() {
+        weekly_retreat_is_paid_once("weekly_clear_end", clearing, false);
+    }
+
+    #[test]
+    fn a_retreat_on_the_frame_a_step_ends_leaves_the_scene_idle() {
+        for (name, wanted) in [
+            ("retreat_clear_end", clearing as InPhase),
+            ("retreat_fall_end", falling),
+        ] {
+            let dir = SaveDir::new(name);
+            let mut ctx = context(&dir);
+            level_board(&mut ctx);
+            out_of_reach(&mut ctx);
+            let (mut app, button) = retreat_held_before_end_of(ctx, wanted, false);
+
+            confirm_retreat_on_next_frame(&mut app, button);
+
+            assert!(live(&app).active_session.is_none(), "{name}: not given up");
+            assert!(matches!(phase(&app), BoardAnimPhase::Idle), "{name}");
+            assert!(!live(&app).has_running_turn(), "{name}");
+            assert_eq!(live(&app).city.stats.total_victories, 0, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_weekly_medal_secured_during_the_winning_turn_keeps_every_save_alike() {
+        let dir = SaveDir::new("weekly_medal_turn");
+        let other = SaveDir::new("weekly_medal_turn_copy");
+        let mut ctx = context(&dir);
+        ctx.start_weekly_challenge().expect("weekly starts");
+        ctx.active_session.as_mut().expect("a board").score =
+            wyrdstone_core::WEEKLY_MEDAL_THRESHOLDS[2] - 1;
+        assert_eq!(ctx.secure_weekly_medal(), Some(SILVER_MEDAL));
+        let swap = hint_swap(&ctx);
+        let mut app = scene_app(ctx, swap);
+        app.add_systems(
+            Update,
+            super::secure_weekly_medal.after(tick_board_animation),
+        );
+        let claimed = |app: &App| live(app).city.weekly_challenge.claimed_medal;
+
+        tick_until(&mut app, |p| !matches!(p, BoardAnimPhase::Swapping { .. }));
+        let mut during = vec![normalized(&dir.file())];
+        std::fs::remove_file(dir.file()).expect("delete the save");
+        let mut secured_live = false;
+        for _ in 0..MAX_TURN_FRAMES {
+            if !resolving(phase(&app)) {
+                break;
+            }
+            save_copy(&app, other.file());
+            during.push(normalized(&other.file()));
+            step(&mut app, TICK_SECS);
+            if resolving(phase(&app)) {
+                secured_live |= claimed(&app) == wyrdstone_core::WEEKLY_GOLD_MEDAL;
+                // The medal saves by itself: take that file too, and clear the way.
+                if dir.file().exists() {
+                    during.push(normalized(&dir.file()));
+                    std::fs::remove_file(dir.file()).expect("delete the save");
+                }
+            }
+        }
+
+        assert!(matches!(
+            phase(&app),
+            BoardAnimPhase::VictoryCelebration { .. }
+        ));
+        assert!(secured_live, "no medal secured before the celebration");
+        let entry = normalized(&dir.file());
+        for (at, saved) in during.iter().enumerate() {
+            assert_eq!(*saved, entry, "save {at}");
+        }
+    }
+
+    const SILVER_MEDAL: u8 = 2;
+    /// A countdown long enough to outlast the turn.
+    const CURSE_TURNS: u8 = 9;
+
+    /// Plays `swap` and returns whether the board was marked to be redrawn when the turn ended.
+    fn redrawn_at_turn_end(ctx: GameContext, swap: BoardAnimPhase) -> bool {
+        let mut app = scene_app(ctx, swap);
+        for _ in 0..MAX_TURN_FRAMES {
+            app.world_mut()
+                .resource_mut::<Match3InputState>()
+                .dirty_board = false;
+            step(&mut app, TICK_SECS);
+            if !resolving(phase(&app)) {
+                assert!(matches!(phase(&app), BoardAnimPhase::Idle));
+                return app.world().resource::<Match3InputState>().dirty_board;
+            }
+        }
+        panic!("the turn did not end");
+    }
+
+    #[test]
+    fn a_turn_ending_with_a_cursed_rune_redraws_its_countdown() {
+        let dir = SaveDir::new("curse_redraw");
+        let mut ctx = context(&dir);
+        level_board(&mut ctx);
+        out_of_reach(&mut ctx);
+        let swap = hint_swap(&ctx);
+        assert!(
+            !redrawn_at_turn_end(ctx.clone(), swap),
+            "redrawn without any curse"
+        );
+
+        let board = &ctx.active_session.as_ref().expect("a board").board;
+        let cells: Vec<CellPos> = (0..board.rows())
+            .flat_map(|row| (0..board.cols()).map(move |col| CellPos::new(col, row)))
+            .filter(|&pos| plain_cell(&ctx, pos))
+            .collect();
+        let cursed = cells
+            .into_iter()
+            .find_map(|pos| {
+                let mut cursed = ctx.clone();
+                let board = &mut cursed.active_session.as_mut().expect("a board").board;
+                board.get_mut(pos).expect("a cell").curse_turns = CURSE_TURNS;
+                let after = played_out(&cursed, hint_swap(&ctx));
+                let session = live(&after).active_session.as_ref().expect("a board");
+                session.board.has_cursed_runes().then_some(cursed)
+            })
+            .expect("a cursed rune which outlasts the turn");
+
+        assert!(redrawn_at_turn_end(cursed, hint_swap(&ctx)));
+    }
+
+    /// The fired-booster Decree of a late cycle: its high target cannot hide a double count.
+    const DECREE_BOOSTERS_INDEX: u32 = 38;
+    /// Seeds tried to find a turn with the property a test needs.
+    const MAX_SEEDS: u64 = 400;
+    /// The first clear is combo 1 and each cascade adds one.
+    const TWO_CASCADES_COMBO: u32 = 3;
+    const WIN_STREAK: u32 = 4;
+    const AWAY_SECS: u64 = 7_200;
+
+    fn one_move_from_victory(ctx: &mut GameContext) {
+        let session = ctx.active_session.as_mut().expect("a board");
+        if let Some(boss) = session.boss.as_mut() {
+            boss.hp = 1;
+        } else if session.is_weekly_challenge() {
+            session.score = wyrdstone_core::WEEKLY_MEDAL_THRESHOLDS[2];
+        } else {
+            one_point_goal(ctx);
+        }
+    }
+
+    fn out_of_reach(ctx: &mut GameContext) {
+        one_point_goal(ctx);
+        let session = ctx.active_session.as_mut().expect("a board");
+        let goal = wyrdstone_core::Objective::ReachScore { target: u32::MAX };
+        session.level.objectives = vec![goal.clone()];
+        session.objectives[0].objective = goal;
+        session.objectives[0].target = u32::MAX;
+    }
+
+    fn level_board(ctx: &mut GameContext) {
+        let id = ctx.data.levels[0].id.clone();
+        ctx.start_level(&id).expect("level starts");
+    }
+
+    /// Endless Decrees open, on the one which counts fired boosters.
+    fn booster_decree(ctx: &mut GameContext) {
+        let quests: Vec<String> = ctx.data.quests.iter().map(|q| q.id.clone()).collect();
+        ctx.city.claimed_quests.extend(quests);
+        ctx.city.endless_decree.index = DECREE_BOOSTERS_INDEX;
+        ctx.city.endless_decree.progress = 0;
+    }
+
+    fn plain_cell(ctx: &GameContext, pos: CellPos) -> bool {
+        let session = ctx.active_session.as_ref().expect("a board");
+        session.board.get(pos).is_some_and(|c| {
+            !c.blocked
+                && !c.chained
+                && !c.relic
+                && c.crate_layers == 0
+                && c.ice_layers == 0
+                && c.rune.is_some()
+        })
+    }
+
+    /// Two charged runes side by side, whose swap starts a super combo.
+    fn super_combo_swap(ctx: &mut GameContext) -> BoardAnimPhase {
+        let board = &ctx.active_session.as_ref().expect("a board").board;
+        let (a, b) = (0..board.rows())
+            .flat_map(|row| (0..board.cols() - 1).map(move |col| (col, row)))
+            .map(|(col, row)| (CellPos::new(col, row), CellPos::new(col + 1, row)))
+            .find(|&(a, b)| plain_cell(ctx, a) && plain_cell(ctx, b))
+            .expect("two plain cells");
+        let board = &mut ctx.active_session.as_mut().expect("a board").board;
+        board.get_mut(a).expect("a cell").booster = Booster::BifrostShard;
+        board.get_mut(b).expect("a cell").booster = Booster::Bomb;
+        BoardAnimPhase::Swapping {
+            a,
+            b,
+            elapsed: 0.0,
+            duration: SWAP_SECS,
+        }
+    }
+
+    /// Leaves one obstacle on the board, a curse over a bomb: Thor strikes obstacles before
+    /// plain runes, and the level's own would compete for his strikes.
+    fn curse_a_bomb(ctx: &mut GameContext) {
+        let board = &mut ctx.active_session.as_mut().expect("a board").board;
+        for row in 0..board.rows() {
+            for col in 0..board.cols() {
+                let cell = board.get_mut(CellPos::new(col, row)).expect("a cell");
+                cell.chained = false;
+                cell.crate_layers = 0;
+                cell.ice_layers = 0;
+                cell.curse_turns = 0;
+            }
+        }
+        let board = &ctx.active_session.as_ref().expect("a board").board;
+        let pos = (0..board.rows())
+            .flat_map(|row| (0..board.cols()).map(move |col| CellPos::new(col, row)))
+            .find(|&pos| plain_cell(ctx, pos))
+            .expect("a plain cell");
+        let board = &mut ctx.active_session.as_mut().expect("a board").board;
+        let cell = board.get_mut(pos).expect("a cell");
+        cell.booster = Booster::Bomb;
+        cell.curse_turns = CURSE_TURNS;
+    }
+
+    /// A relic already on the bottom row, collected after the first fall.
+    fn bury_relic(ctx: &mut GameContext) {
+        let board = &mut ctx.active_session.as_mut().expect("a board").board;
+        let pos = CellPos::new(0, board.rows() - 1);
+        let cell = board.get_mut(pos).expect("a cell");
+        assert!(!cell.blocked, "the bottom cell is playable");
+        cell.relic = true;
+        cell.rune = None;
+        cell.booster = Booster::None;
+    }
+
+    fn has_relic(ctx: &GameContext) -> bool {
+        let board = &ctx.active_session.as_ref().expect("a board").board;
+        (0..board.rows()).any(|row| {
+            (0..board.cols()).any(|col| board.get(CellPos::new(col, row)).is_some_and(|c| c.relic))
+        })
+    }
+
+    /// Plays `swap` to its end on a copy which saves nothing, and returns the copy.
+    fn played_out(ctx: &GameContext, swap: BoardAnimPhase) -> App {
+        let mut copy = ctx.clone();
+        copy.save_path = None;
+        let mut app = scene_app(copy, swap);
+        for _ in 0..MAX_TURN_FRAMES {
+            if !resolving(phase(&app)) {
+                return app;
+            }
+            step(&mut app, TICK_SECS);
+        }
+        panic!("the turn did not end");
+    }
+
+    /// Picks dice with which the turn of `swap` cascades twice or more.
+    fn seed_a_cascade(ctx: &mut GameContext, swap: fn(&GameContext) -> BoardAnimPhase) {
+        for seed in 0..MAX_SEEDS {
+            ctx.rng = StdRng::seed_from_u64(seed);
+            if live(&played_out(ctx, swap(ctx))).city.stats.best_combo >= TWO_CASCADES_COMBO {
+                return;
+            }
+        }
+        panic!("no cascade found");
+    }
+
+    fn save_copy(app: &App, path: PathBuf) {
+        let mut copy = live(app).clone();
+        copy.save_path = Some(path);
+        copy.persist();
+    }
+
+    #[test]
+    fn a_save_at_any_tick_of_a_winning_turn_matches_the_celebration_save() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Extra {
+            Plain,
+            Relic,
+            SuperCombo,
+            Cascade,
+        }
+        let village = MODES[0].1;
+        let cases = MODES
+            .into_iter()
+            .filter(|(name, _)| *name != "blitz")
+            .map(|(name, launch)| (name, launch, Extra::Plain))
+            .chain([
+                ("relic", village, Extra::Relic),
+                ("super_combo", village, Extra::SuperCombo),
+                ("cascade", village, Extra::Cascade),
+            ]);
+        for (name, launch, extra) in cases {
+            let dir = SaveDir::new(&format!("ticks_{name}"));
+            let other = SaveDir::new(&format!("ticks_copy_{name}"));
+            let mut ctx = context(&dir);
+            ctx.city.energy = 99;
+            ctx.city.glory = 1_000_000;
+            launch(&mut ctx);
+            one_move_from_victory(&mut ctx);
+            if extra == Extra::Relic {
+                bury_relic(&mut ctx);
+            }
+            let swap = match extra {
+                Extra::SuperCombo => super_combo_swap(&mut ctx),
+                Extra::Cascade => {
+                    seed_a_cascade(&mut ctx, hint_swap);
+                    hint_swap(&ctx)
+                }
+                _ => hint_swap(&ctx),
+            };
+            ctx.persist();
+            let before = normalized(&dir.file());
+            let mut app = scene_app(ctx, swap);
+            tick_until(&mut app, |p| !matches!(p, BoardAnimPhase::Swapping { .. }));
+            let at_landing = normalized(&dir.file());
+            assert_ne!(at_landing, before, "{name}: the win is not in the file");
+            // Whatever the file holds from here on was written by the celebration.
+            std::fs::remove_file(dir.file()).expect("delete the save");
+
+            let (mut charged, mut cleared, mut fell) = (false, false, false);
+            let mut during = Vec::new();
+            while resolving(phase(&app)) {
+                charged |= matches!(phase(&app), BoardAnimPhase::SuperComboCharge { .. });
+                cleared |= matches!(phase(&app), BoardAnimPhase::Clearing { .. });
+                fell |= matches!(phase(&app), BoardAnimPhase::Falling { .. });
+                save_copy(&app, other.file());
+                during.push(normalized(&other.file()));
+                step(&mut app, TICK_SECS);
+                assert!(during.len() < MAX_TURN_FRAMES, "{name}: no end");
+            }
+            assert!(
+                matches!(phase(&app), BoardAnimPhase::VictoryCelebration { .. }),
+                "{name}: not won"
+            );
+            let entry = normalized(&dir.file());
+            assert_eq!(at_landing, entry, "{name}: at the landing");
+            for (tick, saved) in during.iter().enumerate() {
+                assert_eq!(*saved, entry, "{name}: tick {tick}");
+            }
+            assert!(cleared && fell, "{name}");
+            match extra {
+                Extra::Plain => {}
+                Extra::Relic => assert!(!has_relic(live(&app)), "no relic dropped"),
+                Extra::SuperCombo => assert!(charged, "no super combo"),
+                Extra::Cascade => {
+                    let combo = live(&app).city.stats.best_combo;
+                    assert!(combo >= TWO_CASCADES_COMBO, "no second cascade")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_blitz_move_saves_nothing_early() {
+        let dir = SaveDir::new("blitz_early");
+        let mut ctx = context(&dir);
+        ctx.start_valhalla_blitz().expect("blitz starts");
+        ctx.persist();
+        std::fs::remove_file(dir.file()).expect("delete the save");
+        let swap = hint_swap(&ctx);
+        let mut app = scene_app(ctx, swap);
+        tick_until(&mut app, |p| !resolving(p));
+        assert!(matches!(phase(&app), BoardAnimPhase::Idle));
+        assert!(!dir.file().exists());
+    }
+
+    #[test]
+    fn a_turn_which_does_not_win_saves_as_if_no_turn_ran() {
+        type Setup = fn(&mut GameContext);
+        let goes_on: Setup = out_of_reach;
+        let loses: Setup = |ctx| {
+            out_of_reach(ctx);
+            ctx.active_session.as_mut().expect("a board").moves_left = 1;
+        };
+        let expedition: Launch = |ctx| ctx.start_expedition().expect("expedition starts");
+        for (mode, launch) in [
+            ("village", level_board as Launch),
+            ("expedition", expedition),
+        ] {
+            for (end, setup) in [("goes_on", goes_on), ("loses", loses)] {
+                let name = format!("{mode}_{end}");
+                let dir = SaveDir::new(&name);
+                let other = SaveDir::new(&format!("{name}_copy"));
+                let plain = SaveDir::new(&format!("{name}_plain"));
+                let mut ctx = context(&dir);
+                ctx.city.stats.win_streak = WIN_STREAK;
+                launch(&mut ctx);
+                setup(&mut ctx);
+                if let Some(boss) = ctx.active_session.as_mut().and_then(|s| s.boss.as_mut()) {
+                    boss.hp = u32::MAX;
+                }
+                ctx.persist();
+                std::fs::remove_file(dir.file()).expect("delete the save");
+                let swap = hint_swap(&ctx);
+                let mut app = scene_app(ctx, swap);
+                let mut ticks = 0;
+                while resolving(phase(&app)) {
+                    step(&mut app, TICK_SECS);
+                    ticks += 1;
+                    assert!(ticks < MAX_TURN_FRAMES, "{name}: no end");
+                    if !resolving(phase(&app)) {
+                        break;
+                    }
+                    save_copy(&app, other.file());
+                    // Without a board, only the live city is left to write.
+                    let mut bare = live(&app).clone();
+                    bare.save_path = Some(plain.file());
+                    bare.active_session = None;
+                    bare.persist();
+                    assert_eq!(
+                        normalized(&other.file()),
+                        normalized(&plain.file()),
+                        "{name}"
+                    );
+                    let saved = other.saved_city();
+                    assert_eq!(saved.stats.total_victories, 0, "{name}");
+                    assert_eq!(saved.stats.win_streak, WIN_STREAK, "{name}");
+                    let json = std::fs::read_to_string(other.file()).expect("saved");
+                    let file = SaveData::from_json(&json).expect("readable");
+                    assert_eq!(file.active_expedition.is_some(), mode == "expedition");
+                }
+                assert!(!dir.file().exists(), "{name}: the turn wrote the save");
+                assert_eq!(
+                    matches!(phase(&app), BoardAnimPhase::DefeatBeat { .. }),
+                    end == "loses",
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    /// Uses Mjolnir on a charged rune, as the call sites do, and returns the animation phase.
+    fn charged_hammer(ctx: &mut GameContext) -> (BoardAnimPhase, u32) {
+        let cell = CellPos::new(3, 3);
+        assert!(plain_cell(ctx, cell), "a plain cell");
+        let board = &mut ctx.active_session.as_mut().expect("a board").board;
+        board.get_mut(cell).expect("a cell").booster = Booster::Bomb;
+        ctx.city.tools.grant_one(ActiveTool::Mjolnir);
+        let preview = super::super::start_tool_turn(ctx, ActiveTool::Mjolnir, cell)
+            .ok()
+            .expect("the tool starts");
+        ctx.persist();
+        let fired = preview.fired_boosters.len() as u32;
+        let phase = BoardAnimPhase::Clearing {
+            cleared_set: preview.prepared.cells.iter().copied().collect(),
+            preview,
+            elapsed: 0.0,
+            duration: SWAP_SECS,
+            particles_spawned: false,
+        };
+        (phase, fired)
+    }
+
+    #[test]
+    fn a_booster_fired_by_a_tool_is_counted_at_the_first_clear_and_not_before() {
+        let dir = SaveDir::new("tool_decree");
+        let mut ctx = context(&dir);
+        level_board(&mut ctx);
+        out_of_reach(&mut ctx);
+        booster_decree(&mut ctx);
+        let (phase_in, fired) = charged_hammer(&mut ctx);
+        assert!(fired > 0);
+        assert_eq!(dir.saved_city().endless_decree.progress, 0);
+        assert_eq!(ctx.city.endless_decree.progress, 0);
+
+        let mut app = scene_app(ctx, phase_in);
+        let mut counted = FiredCount::default();
+        counted.observe(phase(&app));
+        step(&mut app, TICK_SECS / 10.0);
+        assert_eq!(live(&app).city.endless_decree.progress, fired);
+        step(&mut app, TICK_SECS / 10.0);
+        assert_eq!(live(&app).city.endless_decree.progress, fired);
+        play_counting(&mut app, &mut counted, |_| {});
+        assert_decree_total(&app, counted.total);
+    }
+
+    #[test]
+    fn a_save_during_a_super_combo_charge_leaves_the_boosters_uncounted() {
+        let dir = SaveDir::new("charge_decree");
+        let mut ctx = context(&dir);
+        level_board(&mut ctx);
+        out_of_reach(&mut ctx);
+        booster_decree(&mut ctx);
+        let swap = super_combo_swap(&mut ctx);
+        let mut app = scene_app(ctx, swap);
+        tick_until(&mut app, |p| {
+            matches!(p, BoardAnimPhase::SuperComboCharge { .. })
+        });
+        app.world_mut().resource_mut::<GameContext>().persist();
+        assert_eq!(dir.saved_city().endless_decree.progress, 0);
+        assert_eq!(live(&app).city.endless_decree.progress, 0);
+        let mut counted = FiredCount::default();
+        play_counting(&mut app, &mut counted, |_| {});
+        assert!(counted.total > 0);
+        assert_decree_total(&app, counted.total);
+    }
+
+    /// The boosters announced by the clears of a turn, each clear counted once.
+    #[derive(Default)]
+    struct FiredCount {
+        first: Option<u32>,
+        total: u32,
+        clearing: bool,
+    }
+
+    impl FiredCount {
+        fn observe(&mut self, phase: &BoardAnimPhase) {
+            let BoardAnimPhase::Clearing { preview, .. } = phase else {
+                self.clearing = false;
+                return;
+            };
+            if !std::mem::replace(&mut self.clearing, true) {
+                let fired = preview.fired_boosters.len() as u32;
+                self.first.get_or_insert(fired);
+                self.total += fired;
+            }
+        }
+    }
+
+    /// Plays the turn to its end, counting its fired boosters.
+    fn play_counting(
+        app: &mut App,
+        counted: &mut FiredCount,
+        mut each_frame: impl FnMut(&mut App),
+    ) {
+        for _ in 0..MAX_TURN_FRAMES {
+            if !resolving(phase(app)) {
+                return;
+            }
+            counted.observe(phase(app));
+            each_frame(app);
+            step(app, TICK_SECS);
+        }
+        panic!("the turn did not end");
+    }
+
+    fn assert_decree_total(app: &App, expected: u32) {
+        let decree = &live(app).city.endless_decree;
+        assert!(
+            expected < decree.target(),
+            "the cap would hide a double count"
+        );
+        assert_eq!(decree.progress, expected);
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct DecreeRun {
+        first: u32,
+        /// Counted from the announced clears, apart from the Decree itself.
+        expected: u32,
+        total: u32,
+    }
+
+    fn decree_of_a_turn(mut ctx: GameContext, every_frame: bool) -> DecreeRun {
+        let swap = super_combo_swap(&mut ctx);
+        let mut app = scene_app(ctx, swap);
+        let mut counted = FiredCount::default();
+        play_counting(&mut app, &mut counted, |app| {
+            if every_frame {
+                app.world_mut().resource_mut::<GameContext>().persist();
+            }
+        });
+        DecreeRun {
+            first: counted.first.expect("a first clear"),
+            expected: counted.total,
+            total: live(&app).city.endless_decree.progress,
+        }
+    }
+
+    #[test]
+    fn saving_during_a_winning_turn_does_not_change_its_decree_total() {
+        let dir = SaveDir::new("decree_total");
+        let other = SaveDir::new("decree_total_copy");
+        let mut ctx = context(&dir);
+        level_board(&mut ctx);
+        one_point_goal(&mut ctx);
+        booster_decree(&mut ctx);
+        let target = ctx.city.endless_decree.target();
+        // No save path: nothing is ever written.
+        ctx.save_path = None;
+        let never = (0..MAX_SEEDS)
+            .find_map(|seed| {
+                ctx.rng = StdRng::seed_from_u64(seed);
+                let run = decree_of_a_turn(ctx.clone(), false);
+                (run.expected > run.first).then_some(run)
+            })
+            .expect("a cascade firing boosters");
+        assert!(never.expected < target, "the cap would hide a double count");
+        assert_eq!(never.total, never.expected);
+        ctx.save_path = Some(dir.file());
+        assert_eq!(decree_of_a_turn(ctx.clone(), false), never, "at the start");
+        assert_eq!(dir.saved_city().endless_decree.progress, never.total);
+        assert_eq!(decree_of_a_turn(ctx.clone(), true), never, "every frame");
+        assert_eq!(dir.saved_city().endless_decree.progress, never.total);
+
+        // What the files written during the turn hold, before the celebration rewrites them.
+        // No file from an earlier run may answer for this turn.
+        std::fs::remove_file(dir.file()).expect("delete the save");
+        let swap = super_combo_swap(&mut ctx);
+        let mut app = scene_app(ctx, swap);
+        tick_until(&mut app, |p| !matches!(p, BoardAnimPhase::Swapping { .. }));
+        assert_eq!(dir.saved_city().endless_decree.progress, never.total);
+        play_counting(&mut app, &mut FiredCount::default(), |app| {
+            save_copy(app, other.file());
+            assert_eq!(other.saved_city().endless_decree.progress, never.total);
+        });
+        assert!(matches!(
+            phase(&app),
+            BoardAnimPhase::VictoryCelebration { .. }
+        ));
+    }
+
+    #[test]
+    fn a_winning_tool_spends_its_charge_and_writes_once() {
+        let dir = SaveDir::new("tool_once");
+        let mut ctx = context(&dir);
+        level_board(&mut ctx);
+        one_point_goal(&mut ctx);
+        ctx.city.tools.grant_one(ActiveTool::Mjolnir);
+        let charges = ctx.city.tools.count(ActiveTool::Mjolnir);
+        ctx.armed_tool = Some(ActiveTool::Mjolnir);
+        ctx.persist();
+        let before = std::fs::read(dir.file()).expect("saved");
+        let mut app = hud_app(ctx);
+        app.world_mut()
+            .resource_mut::<Match3InputState>()
+            .kbd_cursor = Some(CellPos::new(3, 3));
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Enter);
+
+        hud_frame(&mut app, 0.0);
+
+        assert!(matches!(phase(&app), BoardAnimPhase::Clearing { .. }));
+        assert_eq!(
+            live(&app).city.tools.count(ActiveTool::Mjolnir),
+            charges - 1
+        );
+        let saved = dir.saved_city();
+        assert_eq!(saved.stats.total_victories, 1);
+        // A second write would have rotated the won file over the backup.
+        let backup = std::fs::read(SaveData::backup_path(&dir.file())).expect("rotated");
+        assert_eq!(backup, before);
+        // Winning may grant tools: the celebration shows what the first file had to hold.
+        let first = saved.tools.count(ActiveTool::Mjolnir);
+        tick_until(&mut app, |p| {
+            matches!(p, BoardAnimPhase::VictoryCelebration { .. })
+        });
+        assert_eq!(dir.saved_city().tools.count(ActiveTool::Mjolnir), first);
+    }
+
+    #[test]
+    fn the_first_file_of_a_winning_fury_holds_what_casting_it_earned() {
+        fn cast(
+            mut commands: Commands,
+            mut ctx: ResMut<GameContext>,
+            vfx: Res<VfxTextures>,
+            sound: Res<SoundBank>,
+            mut input: ResMut<Match3InputState>,
+        ) {
+            super::super::execute_patron_fury(&mut commands, &mut ctx, &vfx, &sound, &mut input);
+        }
+        let dir = SaveDir::new("fury_first");
+        let mut ctx = context(&dir);
+        ctx.city.selected_patron = wyrdstone_core::PatronGod::Thor;
+        level_board(&mut ctx);
+        one_point_goal(&mut ctx);
+        booster_decree(&mut ctx);
+        let today = crate::state::today_day_index();
+        ctx.roll_daily_bounties(today);
+        ctx.city.daily_bounties.bounties[0] = wyrdstone_core::DailyBounty {
+            kind: wyrdstone_core::DailyBountyKind::TriggerFury,
+            target: 5,
+            progress: 0,
+            claimed: false,
+            skald_xp: 0,
+            reward: wyrdstone_core::ResourceBundle::default(),
+        };
+        let session = ctx.active_session.as_mut().expect("a board");
+        session.fury = session.fury_max;
+        curse_a_bomb(&mut ctx);
+        ctx.persist();
+        let mut app = scene_app(ctx, BoardAnimPhase::Idle);
+
+        app.world_mut().run_system_once(cast).expect("fury is cast");
+
+        assert!(matches!(phase(&app), BoardAnimPhase::Clearing { .. }));
+        let saved = dir.saved_city();
+        assert_eq!(saved.stats.total_victories, 1);
+        assert!(saved.seen_fury_tip);
+        assert!(saved.endless_decree.progress >= 1);
+        let bounty = saved
+            .daily_bounties
+            .bounties
+            .iter()
+            .find(|b| b.kind == wyrdstone_core::DailyBountyKind::TriggerFury)
+            .expect("the bounty");
+        assert_eq!(bounty.progress, 1);
+
+        let mut counted = FiredCount::default();
+        play_counting(&mut app, &mut counted, |_| {});
+        assert!(counted.total > 0, "the Fury must fire a booster");
+        // One for the Fury itself, then one for each booster it fired.
+        let expected = 1 + counted.total;
+        assert_decree_total(&app, expected);
+        assert_eq!(saved.endless_decree.progress, expected);
+    }
+
+    /// Skips the celebration of a won board, which records it.
+    fn finish_celebration(app: &mut App) {
+        tick_until(app, |p| {
+            matches!(p, BoardAnimPhase::VictoryCelebration { .. })
+        });
+        app.world_mut()
+            .resource_mut::<Match3InputState>()
+            .skip_valhalla = true;
+        step(app, TICK_SECS);
+    }
+
+    #[test]
+    fn a_refused_restart_keeps_the_winning_turn() {
+        let dir = SaveDir::new("refused_restart");
+        let mut ctx = context(&dir);
+        ctx.start_expedition().expect("expedition starts");
+        one_move_from_victory(&mut ctx);
+        let swap = hint_swap(&ctx);
+        let mut app = scene_app(ctx, swap);
+        tick_until(&mut app, |p| matches!(p, BoardAnimPhase::Clearing { .. }));
+
+        let mut ctx = app.world_mut().resource_mut::<GameContext>();
+        assert!(ctx.restart_board().is_err());
+        assert!(ctx.has_running_turn());
+        assert_eq!(dir.saved_city().stats.total_victories, 1);
+        finish_celebration(&mut app);
+
+        assert_eq!(live(&app).city.stats.total_victories, 1);
+        assert_eq!(dir.saved_city().stats.total_victories, 1);
+    }
+
+    #[test]
+    fn a_middle_gauntlet_stage_won_by_a_turn_is_paid_once() {
+        let dir = SaveDir::new("gauntlet_turn");
+        let mut ctx = context(&dir);
+        ctx.city.glory = wyrdstone_core::GAUNTLET_UNLOCK_GLORY;
+        ctx.start_gauntlet().expect("gauntlet starts");
+        one_move_from_victory(&mut ctx);
+        let paid = ctx.city.glory + wyrdstone_core::GAUNTLET_STAGE_PARTIAL_GLORY;
+        let swap = hint_swap(&ctx);
+        let mut app = scene_app(ctx, swap);
+        tick_until(&mut app, |p| matches!(p, BoardAnimPhase::Clearing { .. }));
+        let stage = |app: &App| live(app).active_gauntlet.as_ref().map(|r| r.stage_index);
+        assert_eq!(dir.saved_city().glory, paid);
+        assert_eq!(stage(&app), Some(0));
+
+        finish_celebration(&mut app);
+
+        assert_eq!(stage(&app), Some(1));
+        app.world_mut().resource_mut::<GameContext>().persist();
+        assert_eq!(dir.saved_city().glory, paid);
+        assert_eq!(dir.saved_city().stats.best_gauntlet_stage, 1);
+    }
+
+    #[test]
+    fn muting_and_waking_up_during_a_winning_cascade_keep_everything_once() {
+        let dir = SaveDir::new("mute_wake");
+        let other = SaveDir::new("mute_wake_copy");
+        let mut ctx = context(&dir);
+        let buildings: Vec<String> = ctx.data.buildings.iter().map(|b| b.id.clone()).collect();
+        for id in buildings {
+            ctx.city.building_tiers.insert(id, 1);
+        }
+        level_board(&mut ctx);
+        one_point_goal(&mut ctx);
+        let swap = hint_swap(&ctx);
+        let mut app = scene_app(ctx, swap);
+        tick_until(&mut app, |p| matches!(p, BoardAnimPhase::Falling { .. }));
+
+        app.world_mut().resource_mut::<GameContext>().audio_muted = true;
+        save_copy(&app, other.file());
+        let without = other.saved_city().resources;
+        let mut ctx = app.world_mut().resource_mut::<GameContext>();
+        let now = ctx.wall_clock_seen_unix_secs;
+        ctx.wall_clock_seen_unix_secs = now - AWAY_SECS;
+        ctx.observe_wall_clock(now);
+        let vault = ctx.pending_offline_vault.as_ref().expect("a vault").rewards;
+        assert!(!vault.is_zero());
+        ctx.persist();
+
+        let mut expected = without;
+        expected.add(&vault);
+        let json = std::fs::read_to_string(dir.file()).expect("saved");
+        let saved = SaveData::from_json(&json).expect("readable");
+        assert!(saved.muted);
+        assert_eq!(saved.city.stats.total_victories, 1);
+        assert_eq!(saved.city.resources, expected);
     }
 }

@@ -2,6 +2,12 @@
 
 All notable changes to Wyrdstone are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **Wins Kept on Close**: A win decided by a move is saved as soon as that move lands, so closing the game while the last runes fall no longer loses it. A close during the short slide of the swap itself still loses the move.
+- **Weekly Retreat**: A retreat from a medalled Weekly Challenge confirmed just as the last runes land is no longer paid twice.
+
 ## [0.2.3] - 2026-12-23
 
 ### Fixed
