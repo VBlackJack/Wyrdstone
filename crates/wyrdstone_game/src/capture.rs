@@ -40,6 +40,8 @@ const ENV_CAPTURE_DIR: &str = "WYRDSTONE_CAPTURE_DIR";
 const ENV_CAPTURE_FILTER: &str = "WYRDSTONE_CAPTURE_FILTER";
 /// Optional language override (`en` or `fr`, default `fr`).
 const ENV_CAPTURE_LANG: &str = "WYRDSTONE_CAPTURE_LANG";
+/// Set to `1` to play the real board with fake fingers instead of taking pictures.
+const ENV_CAPTURE_PLAY: &str = "WYRDSTONE_CAPTURE_PLAY";
 const DEFAULT_CAPTURE_DIR: &str = "local/captures";
 const CAPTURE_SEED: u64 = 0x5EED;
 /// Frames spent in `Boot` so every shot starts from a clean scene.
@@ -69,7 +71,7 @@ struct Viewport(&'static str, f32, f32);
 
 /// Progression profile installed before a shot.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Profile {
+pub(crate) enum Profile {
     /// Brand new save.
     Fresh,
     /// Two buildings rebuilt, some stars, a few modes unlocked.
@@ -114,6 +116,10 @@ struct ShotSaved(bool);
 
 /// Registers the capture driver on the application.
 pub fn install(app: &mut App) {
+    if std::env::var(ENV_CAPTURE_PLAY).as_deref() == Ok("1") {
+        crate::match3_scene::play_check::install(app);
+        return;
+    }
     let dir = std::env::var_os(ENV_CAPTURE_DIR)
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_CAPTURE_DIR));
@@ -449,7 +455,7 @@ fn all_shots() -> Vec<Shot> {
 }
 
 /// Opens the voyage with `realms` realms conquered and `stages` stages of the next one.
-fn voyage_progress(ctx: &mut GameContext, realms: usize, stages: usize) {
+pub(crate) fn voyage_progress(ctx: &mut GameContext, realms: usize, stages: usize) {
     let voyage = ctx.data.voyage.clone();
     for (index, realm) in voyage.iter().enumerate().take(realms + 1) {
         let cleared = if index < realms {
@@ -492,7 +498,7 @@ fn grow_village(ctx: &mut GameContext, tier: u32, wonder_stage: u8) {
     ctx.city.wonder_stage = wonder_stage;
 }
 
-fn start_level(ctx: &mut GameContext, level_id: &str) {
+pub(crate) fn start_level(ctx: &mut GameContext, level_id: &str) {
     if let Err(key) = ctx.start_level(level_id) {
         error!("Capture could not start {level_id}: {key}");
     }
@@ -523,7 +529,7 @@ fn fake_outcome(ctx: &mut GameContext, outcome: LevelOutcome) {
     ctx.last_skald_xp_gained = if victory { 40 } else { 0 };
 }
 
-fn install_profile(ctx: &mut GameContext, profile: Profile) {
+pub(crate) fn install_profile(ctx: &mut GameContext, profile: Profile) {
     ctx.rng = StdRng::seed_from_u64(CAPTURE_SEED);
     ctx.city = CityState::new(&ctx.data.balance);
     ctx.roll_daily_bounties(today_day_index());

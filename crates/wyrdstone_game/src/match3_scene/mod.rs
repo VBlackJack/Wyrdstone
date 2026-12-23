@@ -20,6 +20,8 @@ mod anim;
 mod board_finger;
 mod fury_tip;
 mod hud;
+#[cfg(feature = "dev-capture")]
+pub(crate) mod play_check;
 #[cfg(test)]
 mod touch_tests;
 
