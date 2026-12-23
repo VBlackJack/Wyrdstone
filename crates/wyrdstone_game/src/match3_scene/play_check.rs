@@ -21,10 +21,15 @@
 //! input events; it reads the session to judge what they did. The operating system cursor is
 //! never moved: the window cursor position is set for the duration of one frame and cleared
 //! before the window backend looks at it.
+//!
+//! One scenario also judges the save file. `dev-capture` gives the game no save path, so that
+//! scenario alone points it at a scratch directory under the system temporary directory, on a
+//! board whose objective any legal move meets. The path is cleared and the directory removed
+//! when it ends, and every other scenario fails if it finds a path or that directory.
 
 use super::{
-    cell_to_world, world_to_cell, Match3BottomHudBar, Match3Drawer, Match3HudBar, Match3InputState,
-    Match3TopHudBar, Match3UiAction,
+    cell_to_world, world_to_cell, BoardAnimPhase, Match3BottomHudBar, Match3Drawer, Match3HudBar,
+    Match3InputState, Match3TopHudBar, Match3UiAction,
 };
 use crate::capture::{install_profile, start_level, voyage_progress, Profile};
 use crate::state::{ActiveModal, AppState, GameContext};
@@ -40,8 +45,10 @@ use rand::rngs::StdRng;
 use rand::SeedableRng;
 use std::collections::VecDeque;
 use std::io::Write;
+use std::path::PathBuf;
 use std::time::Duration;
-use wyrdstone_core::{ActiveTool, CellPos};
+use wyrdstone_core::save::SaveData;
+use wyrdstone_core::{ActiveTool, CellPos, Objective, ObjectiveProgress};
 
 /// The village board every touch scenario is played on: enough moves for ten swipes.
 const LEVEL_ID: &str = "forge_1";
@@ -56,6 +63,15 @@ const VOYAGE_REALMS_CLEARED: usize = 0;
 const VOYAGE_STAGES_CLEARED: usize = 3;
 /// Share of the window width crossed by a voyage swipe, on each side of the middle.
 const VOYAGE_SWIPE_REACH: f32 = 0.25;
+/// Score asked by the board the next move wins.
+const WINNING_SCORE_TARGET: u32 = 1;
+/// Start of the name of the scratch save directory, followed by the process id.
+const SCRATCH_DIR_PREFIX: &str = "wyrdstone_play_check_";
+const SCRATCH_SAVE_FILE: &str = "save.json";
+/// Longest wait, after the swipe, for the runes to start clearing.
+const CASCADE_WAIT_LIMIT_SECS: f32 = 5.0;
+/// A wait of no extra frame: the next step runs on the very next frame.
+const NEXT_FRAME: u32 = 0;
 
 /// Frames spent in `Boot` so every scenario starts from a clean scene.
 const BOOT_FRAMES: u32 = 4;
@@ -129,9 +145,10 @@ enum Scenario {
     HudButton,
     SwipeChain,
     Voyage,
+    SavedWin,
 }
 
-const SCENARIOS: [Scenario; 15] = [
+const SCENARIOS: [Scenario; 16] = [
     Scenario::Swipe,
     Scenario::TapTap,
     Scenario::TapThenSwipe,
@@ -147,6 +164,7 @@ const SCENARIOS: [Scenario; 15] = [
     Scenario::HudButton,
     Scenario::SwipeChain,
     Scenario::Voyage,
+    Scenario::SavedWin,
 ];
 
 impl Scenario {
@@ -167,6 +185,7 @@ impl Scenario {
             Self::HudButton => "10 tap on a HUD button",
             Self::SwipeChain => "11 ten swipes in a row",
             Self::Voyage => "12 voyage swipe and two resting fingers",
+            Self::SavedWin => "13 a winning swipe is in the save while the runes fall",
         }
     }
 }
@@ -223,6 +242,7 @@ pub(crate) fn install(app: &mut App) {
             RUN_LIMIT_SECS + WATCHDOG_GRACE_SECS,
         ));
         println!("PLAY FAIL watchdog: no end after {RUN_LIMIT_SECS} s and no frame to say why");
+        let _ = std::fs::remove_dir_all(scratch_dir());
         std::process::exit(EXIT_HUNG);
     });
     app.insert_resource(WinitSettings {
@@ -287,6 +307,8 @@ fn report(run: &mut PlayRun, scenario: &str, verdict: Verdict) {
 }
 
 fn finish(run: &PlayRun, world: &mut World) {
+    // The run limit can end the check in the middle of the scenario which saves.
+    drop_scratch_save(world);
     println!(
         "PLAY SUMMARY: {} passed, {} failed, {} skipped",
         run.passed, run.failed, run.skipped
@@ -300,8 +322,31 @@ fn finish(run: &PlayRun, world: &mut World) {
     }
 }
 
+fn scratch_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("{SCRATCH_DIR_PREFIX}{}", std::process::id()))
+}
+
+/// Takes the save path away from the game again and removes the scratch directory.
+fn drop_scratch_save(world: &mut World) {
+    if let Some(mut ctx) = world.get_resource_mut::<GameContext>() {
+        ctx.save_path = None;
+    }
+    let _ = std::fs::remove_dir_all(scratch_dir());
+}
+
+/// True while the game could write a save file, or a scratch one is left on disk.
+fn can_write_a_save(world: &World) -> bool {
+    world.resource::<GameContext>().save_path.is_some() || scratch_dir().exists()
+}
+
 /// Ends the current scenario and forgets what it left queued.
-fn close(run: &mut PlayRun, verdict: Verdict) {
+fn close(run: &mut PlayRun, world: &mut World, mut verdict: Verdict) {
+    if run.sized && matches!(SCENARIOS[run.scenario], Scenario::SavedWin) {
+        drop_scratch_save(world);
+        if can_write_a_save(world) {
+            verdict = Verdict::Fail("the scratch save outlived its scenario".into());
+        }
+    }
     run.steps.clear();
     run.cursor = None;
     run.wait_frames = 0;
@@ -373,7 +418,8 @@ fn advance(run: &mut PlayRun, world: &mut World, now: f32) {
     }
     loop {
         let Some(step) = run.steps.pop_front() else {
-            close(run, Verdict::Fail("the scenario gave no verdict".into()));
+            let why = "the scenario gave no verdict".into();
+            close(run, world, Verdict::Fail(why));
             return;
         };
         match step {
@@ -417,7 +463,7 @@ fn advance(run: &mut PlayRun, world: &mut World, now: f32) {
                 }
                 if now - started > SETTLE_LIMIT_SECS {
                     let why = format!("still busy after {SETTLE_LIMIT_SECS} s");
-                    close(run, Verdict::Fail(why));
+                    close(run, world, Verdict::Fail(why));
                     return;
                 }
                 run.steps.push_front(Step::Settle(quiet));
@@ -429,7 +475,7 @@ fn advance(run: &mut PlayRun, world: &mut World, now: f32) {
                     }
                     continue;
                 }
-                Next::End(verdict) => close(run, verdict),
+                Next::End(verdict) => close(run, world, verdict),
             },
         }
         return;
@@ -533,6 +579,10 @@ fn opening(scenario: Scenario) -> Vec<Step> {
             Next::Play(vec![Step::Frames(BOOT_FRAMES)])
         }),
         then(move |world| {
+            if can_write_a_save(world) {
+                let why = "a save file can be written outside its scenario".into();
+                return Next::End(Verdict::Fail(why));
+            }
             let state = {
                 let mut ctx = world.resource_mut::<GameContext>();
                 if matches!(scenario, Scenario::Voyage) {
@@ -572,10 +622,29 @@ fn start_board(ctx: &mut GameContext, scenario: Scenario) {
             }
         }
         start_level(ctx, LEVEL_ID);
+        if matches!(scenario, Scenario::SavedWin) {
+            win_on_the_next_move(ctx);
+        }
         if !needs_edge || edge_move(ctx).is_some() {
             return;
         }
     }
+}
+
+/// Replaces the objective of the board by one which any legal move meets.
+fn win_on_the_next_move(ctx: &mut GameContext) {
+    let Some(session) = ctx.active_session.as_mut() else {
+        return;
+    };
+    let goal = Objective::ReachScore {
+        target: WINNING_SCORE_TARGET,
+    };
+    session.level.objectives = vec![goal.clone()];
+    session.objectives = vec![ObjectiveProgress {
+        objective: goal,
+        done: 0,
+        target: WINNING_SCORE_TARGET,
+    }];
 }
 
 /// A rune on the border whose inward swap would match, and the outward direction.
@@ -905,6 +974,7 @@ fn plan(world: &mut World, scenario: Scenario) -> Next {
         Scenario::HudButton => hud_tap(world),
         Scenario::SwipeChain => chain(world, 0),
         Scenario::Voyage => voyage(world),
+        Scenario::SavedWin => saved_win(world),
     }
 }
 
@@ -1190,4 +1260,122 @@ fn voyage(world: &mut World) -> Next {
         ])
     }));
     Next::Play(steps)
+}
+
+fn live_victories(world: &World) -> u32 {
+    world.resource::<GameContext>().city.stats.total_victories
+}
+
+/// Victories held by the scratch save file.
+fn saved_victories() -> Result<u32, String> {
+    let json = std::fs::read_to_string(scratch_dir().join(SCRATCH_SAVE_FILE))
+        .map_err(|e| format!("no readable save: {e}"))?;
+    SaveData::from_json(&json)
+        .map(|save| save.city.stats.total_victories)
+        .map_err(|e| format!("bad save: {e}"))
+}
+
+/// Gives the game a save file in an empty scratch directory and writes it once, so that it
+/// starts without the win.
+fn start_scratch_save(world: &mut World) -> Result<u32, String> {
+    let dir = scratch_dir();
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("no scratch directory: {e}"))?;
+    let mut ctx = world.resource_mut::<GameContext>();
+    ctx.save_path = Some(dir.join(SCRATCH_SAVE_FILE));
+    ctx.persist();
+    saved_victories()
+}
+
+/// The numbers taken in the first frame which shows the runes clearing or falling.
+#[derive(Clone, Copy)]
+struct CascadeReading {
+    before: u32,
+    phase: &'static str,
+    live: u32,
+    file: u32,
+}
+
+/// Wins the board with a one-finger swipe and reads the save file while the runes resolve.
+fn saved_win(world: &mut World) -> Next {
+    let Some((_, from, to)) = move_points(world) else {
+        return no_move();
+    };
+    let before = live_victories(world);
+    match start_scratch_save(world) {
+        Ok(file) if file == before => {}
+        Ok(file) => {
+            let why = format!("the save starts with {file} victories, the city holds {before}");
+            return Next::End(Verdict::Fail(why));
+        }
+        Err(why) => return Next::End(Verdict::Fail(why)),
+    }
+    // No settling after the lift: it would wait past the moment to be read.
+    let mut steps = swipe(1, from, to);
+    steps.pop();
+    steps.push(then(move |world| {
+        let started = world.resource::<Time<Real>>().elapsed_secs();
+        await_cascade(world, before, started)
+    }));
+    Next::Play(steps)
+}
+
+/// Looks at the board once per frame until it clears or falls.
+fn await_cascade(world: &mut World, before: u32, started: f32) -> Next {
+    let phase = match world.get_resource::<Match3InputState>().map(|i| &i.phase) {
+        Some(BoardAnimPhase::Clearing { .. }) => Some("Clearing"),
+        Some(BoardAnimPhase::Falling { .. }) => Some("Falling"),
+        _ => None,
+    };
+    let Some(phase) = phase else {
+        if world.resource::<Time<Real>>().elapsed_secs() - started > CASCADE_WAIT_LIMIT_SECS {
+            let why = format!("no Clearing or Falling seen in {CASCADE_WAIT_LIMIT_SECS} s");
+            return Next::End(Verdict::Fail(why));
+        }
+        return Next::Play(vec![
+            Step::Frames(NEXT_FRAME),
+            then(move |world| await_cascade(world, before, started)),
+        ]);
+    };
+    let file = match saved_victories() {
+        Ok(file) => file,
+        Err(why) => return Next::End(Verdict::Fail(why)),
+    };
+    let reading = CascadeReading {
+        before,
+        phase,
+        live: live_victories(world),
+        file,
+    };
+    Next::Play(vec![
+        Step::Settle(INPUT_SETTLE_SECS),
+        then(move |world| judge_saved_win(world, reading)),
+    ])
+}
+
+/// Passes when the file held the win during the cascade and the city records it once, later.
+fn judge_saved_win(world: &mut World, reading: CascadeReading) -> Next {
+    let CascadeReading {
+        before,
+        phase,
+        live,
+        file,
+    } = reading;
+    let on_result = *world.resource::<State<AppState>>().get() == AppState::LevelResult;
+    let file_after = match saved_victories() {
+        Ok(file) => file,
+        Err(why) => return Next::End(Verdict::Fail(why)),
+    };
+    let live_after = live_victories(world);
+    let detail = format!(
+        "victories before {before}; read while {phase}: live {live}, file {file}; \
+         result screen {on_result}: live {live_after}, file {file_after}"
+    );
+    let early = live == before && file == live + 1;
+    let once = on_result && live_after == before + 1 && file_after == before + 1;
+    Next::End(if early && once {
+        Verdict::Pass(detail)
+    } else {
+        Verdict::Fail(detail)
+    })
 }
