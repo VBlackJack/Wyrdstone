@@ -4523,6 +4523,7 @@ pub fn handle_city_buttons(
                         ctx.celebration_message =
                             Some(ctx.data.i18n.t("city.panel.backup.imported").to_string());
                         ctx.celebration_timer_secs = CELEBRATION_DURATION_SECS;
+                        ctx.announce_kept_copy();
                         play_sfx(&mut commands, &sound_bank, SfxKind::Victory);
                         rebuild = true;
                     }

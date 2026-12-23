@@ -36,7 +36,7 @@ Les changements sont dans les [notes de version](docs/fr/release-notes) et, en a
 
 - **Windows** : `%LOCALAPPDATA%\julienbombled\Wyrdstone\data\wyrdstone_save.json`, avec la sauvegarde précédente à côté dans `wyrdstone_save.json.bak`.
 - **Android** : dans le stockage privé de l'application. Désinstaller le jeu l'efface.
-- **Navigateur** : dans le `localStorage` du site. Effacer les données du site la supprime.
+- **Navigateur** : dans le `localStorage` du site. Effacer les données du site la supprime. Jouez dans un seul onglet à la fois : dès qu'un autre onglet a enregistré, l'onglet resté ouvert n'enregistre plus et demande de recharger la page. Une sauvegarde que le jeu ne peut pas lire, ou une sauvegarde d'une version plus récente remplacée par "Nouvelle Saga" ou "Importer sauvegarde", est d'abord copiée sous la clé `wyrdstone_save_copies`, une liste JSON des trois derniers textes, du plus ancien au plus récent.
 
 "Exporter sauvegarde" écrit `wyrdstone_backup.json` à côté de la sauvegarde sur Windows, et dans le dossier de fichiers externes de l'application sur Android. Désinstaller le jeu efface aussi ce dossier : copiez d'abord le fichier sur un ordinateur si vous voulez le garder. Dans un navigateur, la copie reste dans le même navigateur, et effacer les données du site la supprime aussi.
 

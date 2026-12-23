@@ -15,7 +15,8 @@
  */
 
 //! The browser save. Every open tab shares `localStorage`, so each page remembers the texts it
-//! last read or wrote and never replaces a save that changed since.
+//! last read or wrote and never replaces a save that changed since. A stored save the page
+//! could not use is copied before anything replaces it.
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashMap;
@@ -27,15 +28,26 @@ use wyrdstone_core::SaveData;
 
 use super::{
     has_saved_progress, now_unix_secs, GameContext, ReadOnlyCause, NOTICE_BACKUP_OTHER_TAB,
-    NOTICE_SAVE_NEWER_VERSION, NOTICE_SAVE_OTHER_TAB, NOTICE_SAVE_READ_ONLY,
+    NOTICE_SAVE_NEWER_VERSION, NOTICE_SAVE_NO_COPY, NOTICE_SAVE_OTHER_TAB, NOTICE_SAVE_READ_ONLY,
+    NOTICE_SAVE_WRITE_FAILED, NOTICE_UNREADABLE_BACKED_UP,
 };
 
 /// Primary save key in browser `localStorage`.
 const WEB_STORAGE_SAVE_KEY: &str = "wyrdstone_save_v5";
 /// Backup save key in browser `localStorage`.
 const WEB_STORAGE_BACKUP_KEY: &str = "wyrdstone_backup_v5";
+/// Copies of the saves which could not be used: a JSON array of the raw texts, oldest first.
+const WEB_STORAGE_COPIES_KEY: &str = "wyrdstone_save_copies";
+/// Copies kept, the storage of a browser being small.
+const WEB_SAVE_COPIES_MAX: usize = 3;
 /// Notice shown when the backup cannot be written or read.
 const NOTICE_BACKUP_ERROR: &str = "city.panel.backup.error";
+/// Notice shown when an unreadable save was copied and the exported backup was restored.
+const NOTICE_UNREADABLE_EXPORT_RESTORED: &str = "save.notice.unreadable_export_restored";
+/// Text added to the celebration once New Saga or Import replaced a save which was copied.
+const NOTICE_REPLACED_COPIED: &str = "save.notice.replaced_copied";
+/// Shortest time the celebration stays once it tells of that copy.
+const REPLACED_COPIED_DURATION_SECS: f32 = 6.0;
 
 /// The browser storage the page shares with the other tabs.
 #[cfg(target_arch = "wasm32")]
@@ -74,6 +86,8 @@ pub(super) struct PageStorage(Arc<Mutex<MemoryStore>>);
 struct MemoryStore {
     items: HashMap<String, String>,
     fail_reads: bool,
+    /// Keys whose writes fail, as they do once the storage is full.
+    refused_writes: Vec<String>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -91,15 +105,26 @@ impl PageStorage {
     }
 
     pub(super) fn write(&self, key: &str, value: &str) -> Result<(), String> {
-        self.store()
-            .items
-            .insert(key.to_string(), value.to_string());
+        let mut store = self.store();
+        if store.refused_writes.iter().any(|refused| refused == key) {
+            return Err("write failure".to_string());
+        }
+        store.items.insert(key.to_string(), value.to_string());
         Ok(())
     }
 
     /// Makes every read fail, or work again.
     fn set_fail_reads(&self, fail: bool) {
         self.store().fail_reads = fail;
+    }
+
+    /// Makes the writes of one key fail, or work again.
+    fn set_fail_writes(&self, key: &str, fail: bool) {
+        let mut store = self.store();
+        store.refused_writes.retain(|refused| refused != key);
+        if fail {
+            store.refused_writes.push(key.to_string());
+        }
     }
 
     /// Empties the storage, as a player clearing the site data does.
@@ -115,6 +140,10 @@ pub(super) struct WebSave {
     seen_save: Option<String>,
     /// The backup text this page last read or wrote.
     seen_backup: Option<String>,
+    /// Told to the player once the unreadable save is copied.
+    copied_notice: Option<&'static str>,
+    /// A replaced save was copied and the player is not told yet.
+    copy_kept: bool,
     #[cfg(not(target_arch = "wasm32"))]
     storage: Option<PageStorage>,
 }
@@ -139,8 +168,30 @@ fn changed_elsewhere(last_seen: Option<&str>, stored: Option<&str>) -> bool {
     stored.is_some_and(|stored| last_seen != Some(stored))
 }
 
+/// Adds the text to the copies, unless it is already one of them. A single write, so a full
+/// storage leaves the previous copies as they were.
+fn keep_copy(storage: &PageStorage, raw: &str) -> Result<(), String> {
+    let mut copies = match storage.read(WEB_STORAGE_COPIES_KEY)? {
+        None => Vec::new(),
+        // A list which cannot be read is kept too, as an entry of the new one.
+        Some(stored) => {
+            serde_json::from_str::<Vec<String>>(&stored).unwrap_or_else(|_| vec![stored])
+        }
+    };
+    if copies.iter().any(|copy| copy == raw) {
+        return Ok(());
+    }
+    copies.push(raw.to_string());
+    let excess = copies.len().saturating_sub(WEB_SAVE_COPIES_MAX);
+    copies.drain(..excess);
+    let json = serde_json::to_string(&copies)
+        .map_err(|e| format!("Failed to serialize the save copies: {e}"))?;
+    storage.write(WEB_STORAGE_COPIES_KEY, &json)
+}
+
 /// Reads the save as the page opens. The raw texts are kept whether or not they parse, so an
-/// unreadable save does not lock the page at every reload.
+/// unreadable save does not lock the page at every reload: it is copied, and the page stays
+/// writable. Without a copy it is read-only until one can be made.
 pub(super) fn load(storage: &PageStorage) -> WebLoad {
     let raw_save = storage.read(WEB_STORAGE_SAVE_KEY).ok().flatten();
     let raw_backup = storage.read(WEB_STORAGE_BACKUP_KEY).ok().flatten();
@@ -150,6 +201,7 @@ pub(super) fn load(storage: &PageStorage) -> WebLoad {
             seen_backup: raw_backup.clone(),
             #[cfg(not(target_arch = "wasm32"))]
             storage: Some(storage.clone()),
+            ..default()
         },
         ..default()
     };
@@ -177,6 +229,24 @@ pub(super) fn load(storage: &PageStorage) -> WebLoad {
                     return load;
                 }
                 warn!("Wyrdstone web save could not be parsed: {err}");
+                load.saved = backup();
+                let notice = if load.saved.is_some() {
+                    NOTICE_UNREADABLE_EXPORT_RESTORED
+                } else {
+                    NOTICE_UNREADABLE_BACKED_UP
+                };
+                load.web.copied_notice = Some(notice);
+                match keep_copy(storage, raw) {
+                    Ok(()) => load.status_notice_key = Some(notice.to_string()),
+                    Err(err) => {
+                        error!("Wyrdstone unreadable web save could not be copied: {err}");
+                        load.save_read_only = true;
+                        load.save_read_only_cause = Some(ReadOnlyCause::NotCopied);
+                        load.status_notice_key = Some(NOTICE_SAVE_NO_COPY.to_string());
+                        load.save_read_only_has_progress = load.saved.is_some();
+                    }
+                }
+                return load;
             }
         }
     }
@@ -216,21 +286,66 @@ impl GameContext {
         Ok(true)
     }
 
-    /// Writes the save, unless the session is read-only or another page changed it. A failed
-    /// read refuses this write only.
+    /// Copies the stored save before it is replaced, when this page neither loaded nor wrote
+    /// it. Returns true when there was such a save.
+    fn keep_unverified_save(&self, storage: &PageStorage) -> Result<bool, String> {
+        if self.save_file_verified {
+            return Ok(false);
+        }
+        let Some(stored) = storage.read(WEB_STORAGE_SAVE_KEY)? else {
+            return Ok(false);
+        };
+        keep_copy(storage, &stored)?;
+        Ok(true)
+    }
+
+    /// Writes the save, unless the session is read-only or another page changed it. A session
+    /// read-only for want of a copy tries the copy again, and resumes once it is made. A failed
+    /// read or write refuses this write only.
     pub(super) fn write_web_save(&mut self, storage: &PageStorage) -> Result<(), String> {
-        if self.save_read_only {
+        if self.save_read_only && self.save_read_only_cause != Some(ReadOnlyCause::NotCopied) {
             self.status_notice_key = self.save_read_only_notice().map(str::to_string);
             return Err("web save is read-only".to_string());
         }
         if self.find_save_changed_elsewhere(storage)? {
             return Err("web save was changed by another page".to_string());
         }
+        match self.keep_unverified_save(storage) {
+            Ok(copied) => {
+                if self.save_read_only {
+                    self.save_read_only = false;
+                    self.save_read_only_cause = None;
+                    self.save_read_only_has_progress = false;
+                    if copied {
+                        self.status_notice_key = self.web.copied_notice.map(str::to_string);
+                    } else if self.status_notice_key.as_deref() == Some(NOTICE_SAVE_NO_COPY) {
+                        // The storage was cleared: only the read-only notice is obsolete.
+                        self.status_notice_key = None;
+                    }
+                }
+            }
+            Err(err) => {
+                if !self.save_read_only {
+                    self.save_read_only = true;
+                    self.save_read_only_cause = Some(ReadOnlyCause::NotCopied);
+                    self.save_read_only_has_progress = true;
+                }
+                self.status_notice_key = Some(NOTICE_SAVE_NO_COPY.to_string());
+                return Err(err);
+            }
+        }
         let json = self
             .build_save_snapshot()
             .to_json()
             .map_err(|e| format!("Failed to serialize web save: {e}"))?;
-        storage.write(WEB_STORAGE_SAVE_KEY, &json)?;
+        if let Err(err) = storage.write(WEB_STORAGE_SAVE_KEY, &json) {
+            self.status_notice_key = Some(NOTICE_SAVE_WRITE_FAILED.to_string());
+            return Err(err);
+        }
+        if self.status_notice_key.as_deref() == Some(NOTICE_SAVE_WRITE_FAILED) {
+            // Some screens do not draw it: it must not be told once the save is written.
+            self.status_notice_key = None;
+        }
         self.web.seen_save = Some(json);
         self.save_file_verified = true;
         if has_saved_progress(&self.city, self.tutorial_step) {
@@ -239,10 +354,21 @@ impl GameContext {
         Ok(())
     }
 
-    /// Allows New Saga and Import only while no other page changed the save.
+    /// Allows New Saga and Import only while no other page changed the save, and once a save
+    /// this page could not use is copied.
     pub(super) fn check_web_replace(&mut self, storage: &PageStorage) -> Result<(), &'static str> {
         match self.find_save_changed_elsewhere(storage) {
-            Ok(false) => Ok(()),
+            Ok(false) => match self.keep_unverified_save(storage) {
+                Ok(kept) => {
+                    self.web.copy_kept = kept;
+                    Ok(())
+                }
+                Err(err) => {
+                    error!("Wyrdstone web save could not be copied before replacing it: {err}");
+                    self.status_notice_key = Some(NOTICE_SAVE_NO_COPY.to_string());
+                    Err(NOTICE_SAVE_NO_COPY)
+                }
+            },
             Ok(true) => Err(NOTICE_SAVE_OTHER_TAB),
             Err(err) => {
                 error!("Wyrdstone web save could not be checked before replacing it: {err}");
@@ -250,6 +376,22 @@ impl GameContext {
                 Err(NOTICE_SAVE_READ_ONLY)
             }
         }
+    }
+
+    /// Adds to the celebration that the replaced save was copied, once per copy. Says nothing
+    /// when the write failed: that save is then still in place.
+    pub(super) fn announce_kept_web_copy(&mut self) {
+        if !std::mem::take(&mut self.web.copy_kept) || !self.save_file_verified {
+            return;
+        }
+        let told = self.data.i18n.t(NOTICE_REPLACED_COPIED).to_string();
+        self.celebration_message = Some(match self.celebration_message.take() {
+            Some(message) => format!("{message} {told}"),
+            None => told,
+        });
+        self.celebration_timer_secs = self
+            .celebration_timer_secs
+            .max(REPLACED_COPIED_DURATION_SECS);
     }
 
     /// Writes the backup, unless another page changed it: the stored one is then kept.
@@ -326,6 +468,7 @@ mod tests {
     use super::*;
     use crate::state::watch_web_save;
     use wyrdstone_core::save::SAVE_SCHEMA_VERSION;
+    use wyrdstone_core::Language;
 
     const NOTICE_BACKUP_READ_ONLY: &str = "city.panel.backup.read_only";
 
@@ -621,6 +764,334 @@ mod tests {
         assert_eq!(stored_save(&storage), kept);
         ctx.persist();
         assert_ne!(stored_save(&storage), kept);
+    }
+
+    /// True when the raw text is still stored, as a value or inside a list of texts.
+    fn is_kept(storage: &PageStorage, raw: &str) -> bool {
+        storage.store().items.values().any(|value| {
+            value == raw
+                || serde_json::from_str::<Vec<String>>(value)
+                    .is_ok_and(|texts| texts.iter().any(|text| text == raw))
+        })
+    }
+
+    #[test]
+    fn an_unreadable_save_is_copied_before_it_is_replaced() {
+        let storage = PageStorage::default();
+        storage
+            .write(WEB_STORAGE_SAVE_KEY, "not a save")
+            .expect("write");
+        let mut ctx = open_tab(&storage);
+
+        ctx.persist();
+
+        assert_ne!(stored_save(&storage).as_deref(), Some("not a save"));
+        assert!(is_kept(&storage, "not a save"), "unreadable save lost");
+    }
+
+    #[test]
+    fn new_saga_and_import_copy_a_newer_save_before_replacing_it() {
+        let reset: fn(&mut GameContext) -> bool = GameContext::reset_saga;
+        let import: fn(&mut GameContext) -> bool = |ctx| ctx.import_backup().is_ok();
+        let mut lost = Vec::new();
+        for (name, act) in [("new saga", reset), ("import", import)] {
+            let storage = saved_storage();
+            open_tab(&storage).export_backup().expect("export");
+            storage
+                .write(WEB_STORAGE_SAVE_KEY, &newer_save())
+                .expect("write");
+            let mut ctx = open_tab(&storage);
+
+            assert!(act(&mut ctx), "{name} refused");
+
+            assert_ne!(stored_save(&storage), Some(newer_save()), "{name}");
+            if !is_kept(&storage, &newer_save()) {
+                lost.push(name);
+            }
+        }
+        assert!(lost.is_empty(), "newer save lost by {lost:?}");
+    }
+
+    const UNREADABLE: &str = "not a save";
+
+    fn stored_copies(storage: &PageStorage) -> Vec<String> {
+        storage
+            .read(WEB_STORAGE_COPIES_KEY)
+            .expect("storage reads")
+            .map(|json| serde_json::from_str(&json).expect("a list of texts"))
+            .unwrap_or_default()
+    }
+
+    /// A storage whose save cannot be parsed, with an exported backup holding `wood` if any.
+    fn unreadable_storage(exported_wood: Option<u32>) -> PageStorage {
+        let storage = PageStorage::default();
+        if let Some(wood) = exported_wood {
+            let mut ctx = open_tab(&storage);
+            ctx.city.resources.wood = wood;
+            ctx.export_backup().expect("export");
+        }
+        storage
+            .write(WEB_STORAGE_SAVE_KEY, UNREADABLE)
+            .expect("write");
+        storage
+    }
+
+    fn assert_not_copied(ctx: &GameContext) {
+        assert!(ctx.save_read_only);
+        assert_eq!(ctx.save_read_only_cause, Some(ReadOnlyCause::NotCopied));
+        assert_eq!(ctx.status_notice_key.as_deref(), Some(NOTICE_SAVE_NO_COPY));
+    }
+
+    #[test]
+    fn an_unreadable_save_is_copied_as_the_page_opens() {
+        for (exported_wood, notice) in [
+            (None, NOTICE_UNREADABLE_BACKED_UP),
+            (Some(4321), NOTICE_UNREADABLE_EXPORT_RESTORED),
+        ] {
+            let storage = unreadable_storage(exported_wood);
+
+            let ctx = open_tab(&storage);
+
+            assert_eq!(stored_copies(&storage), [UNREADABLE]);
+            assert_eq!(ctx.status_notice_key.as_deref(), Some(notice));
+            assert!(!ctx.save_read_only);
+            if let Some(wood) = exported_wood {
+                assert_eq!(ctx.city.resources.wood, wood);
+            }
+            open_tab(&storage);
+            assert_eq!(stored_copies(&storage), [UNREADABLE], "copied twice");
+        }
+    }
+
+    #[test]
+    fn without_a_copy_nothing_replaces_an_unreadable_save() {
+        for (exported_wood, notice) in [
+            (None, NOTICE_UNREADABLE_BACKED_UP),
+            (Some(4321), NOTICE_UNREADABLE_EXPORT_RESTORED),
+        ] {
+            let storage = unreadable_storage(exported_wood);
+            storage.set_fail_writes(WEB_STORAGE_COPIES_KEY, true);
+            let mut ctx = open_tab(&storage);
+            assert_not_copied(&ctx);
+            let wood = ctx.city.resources.wood;
+
+            ctx.persist();
+            assert!(!ctx.reset_saga());
+            if exported_wood.is_some() {
+                assert_eq!(ctx.import_backup(), Err(NOTICE_SAVE_NO_COPY));
+            } else {
+                assert!(ctx.import_backup().is_err());
+            }
+
+            assert_not_copied(&ctx);
+            assert_eq!(stored_save(&storage).as_deref(), Some(UNREADABLE));
+            assert_eq!(ctx.city.resources.wood, wood);
+
+            storage.set_fail_writes(WEB_STORAGE_COPIES_KEY, false);
+            ctx.persist();
+
+            assert!(!ctx.save_read_only);
+            assert_eq!(ctx.status_notice_key.as_deref(), Some(notice));
+            assert_eq!(stored_copies(&storage), [UNREADABLE]);
+            assert_ne!(stored_save(&storage).as_deref(), Some(UNREADABLE));
+        }
+    }
+
+    #[test]
+    fn a_copy_which_disappeared_is_made_again_before_the_first_save() {
+        let storage = unreadable_storage(None);
+        let mut ctx = open_tab(&storage);
+        storage.write(WEB_STORAGE_COPIES_KEY, "[]").expect("write");
+        storage.set_fail_writes(WEB_STORAGE_COPIES_KEY, true);
+
+        ctx.persist();
+
+        assert_not_copied(&ctx);
+        assert_eq!(stored_save(&storage).as_deref(), Some(UNREADABLE));
+        storage.set_fail_writes(WEB_STORAGE_COPIES_KEY, false);
+        ctx.persist();
+        assert_eq!(stored_copies(&storage), [UNREADABLE]);
+        assert!(!ctx.save_read_only);
+    }
+
+    #[test]
+    fn a_tab_without_a_copy_leaves_the_save_of_another_tab() {
+        let storage = unreadable_storage(None);
+        storage.set_fail_writes(WEB_STORAGE_COPIES_KEY, true);
+        let mut ctx = open_tab(&storage);
+        let good = stored_save(&saved_storage()).expect("a save");
+        storage.write(WEB_STORAGE_SAVE_KEY, &good).expect("write");
+        storage.set_fail_writes(WEB_STORAGE_COPIES_KEY, false);
+
+        ctx.persist();
+
+        assert_stale(&ctx);
+        assert_eq!(stored_save(&storage), Some(good));
+        assert!(stored_copies(&storage).is_empty());
+    }
+
+    #[test]
+    fn a_tab_without_a_copy_saves_after_the_storage_is_cleared() {
+        let storage = unreadable_storage(None);
+        storage.set_fail_writes(WEB_STORAGE_COPIES_KEY, true);
+        let mut ctx = open_tab(&storage);
+        storage.clear();
+
+        ctx.persist();
+
+        assert!(stored_save(&storage).is_some());
+        assert!(stored_copies(&storage).is_empty());
+        assert!(!ctx.save_read_only);
+        assert_eq!(ctx.status_notice_key, None);
+    }
+
+    /// A page opened on a save from a newer game, with an exported backup.
+    fn newer_storage() -> PageStorage {
+        let storage = saved_storage();
+        open_tab(&storage).export_backup().expect("export");
+        storage
+            .write(WEB_STORAGE_SAVE_KEY, &newer_save())
+            .expect("write");
+        storage
+    }
+
+    #[test]
+    fn without_a_copy_a_newer_save_is_not_replaced() {
+        let storage = newer_storage();
+        let mut ctx = open_tab(&storage);
+        storage.set_fail_writes(WEB_STORAGE_COPIES_KEY, true);
+        gain_wood(&mut ctx, 3);
+        let wood = ctx.city.resources.wood;
+
+        assert!(!ctx.reset_saga());
+        assert_eq!(ctx.status_notice_key.as_deref(), Some(NOTICE_SAVE_NO_COPY));
+        assert_eq!(ctx.import_backup(), Err(NOTICE_SAVE_NO_COPY));
+
+        assert_eq!(stored_save(&storage), Some(newer_save()));
+        assert_eq!(ctx.city.resources.wood, wood);
+        assert_eq!(ctx.save_read_only_cause, Some(ReadOnlyCause::NewerVersion));
+    }
+
+    #[test]
+    fn the_player_is_told_once_that_the_replaced_save_was_copied() {
+        let mut ctx = open_tab(&newer_storage());
+        let told = ctx.data.i18n.t(NOTICE_REPLACED_COPIED).to_string();
+
+        assert!(ctx.reset_saga());
+
+        assert_eq!(ctx.celebration_message, Some(told.clone()));
+        assert!(ctx.celebration_timer_secs >= REPLACED_COPIED_DURATION_SECS);
+
+        let mut ctx = open_tab(&newer_storage());
+        ctx.import_backup().expect("import");
+        ctx.celebration_message = Some("imported".to_string());
+        ctx.announce_kept_copy();
+        ctx.announce_kept_copy();
+
+        assert_eq!(ctx.celebration_message, Some(format!("imported {told}")));
+
+        let storage = newer_storage();
+        let mut ctx = open_tab(&storage);
+        storage.set_fail_writes(WEB_STORAGE_SAVE_KEY, true);
+        assert!(ctx.reset_saga());
+
+        assert_eq!(stored_save(&storage), Some(newer_save()));
+        assert_eq!(ctx.celebration_message, None, "nothing was replaced");
+        assert_eq!(
+            ctx.status_notice_key.as_deref(),
+            Some(NOTICE_SAVE_WRITE_FAILED)
+        );
+    }
+
+    #[test]
+    fn a_good_save_is_replaced_without_a_copy() {
+        let storage = saved_storage();
+        let mut ctx = open_tab(&storage);
+        ctx.export_backup().expect("export");
+
+        ctx.persist();
+        ctx.import_backup().expect("import");
+        ctx.announce_kept_copy();
+        assert_eq!(ctx.celebration_message, None);
+        assert!(ctx.reset_saga());
+
+        assert!(stored_copies(&storage).is_empty());
+        assert_eq!(ctx.celebration_message, None);
+    }
+
+    #[test]
+    fn only_the_latest_copies_are_kept() {
+        let storage = PageStorage::default();
+        let texts: Vec<String> = (0..=WEB_SAVE_COPIES_MAX).map(|i| i.to_string()).collect();
+
+        for text in &texts {
+            keep_copy(&storage, text).expect("copy");
+        }
+
+        assert_eq!(stored_copies(&storage), texts[1..]);
+    }
+
+    #[test]
+    fn a_copies_list_which_is_not_a_list_is_kept() {
+        let storage = PageStorage::default();
+        storage
+            .write(WEB_STORAGE_COPIES_KEY, "not a list")
+            .expect("write");
+
+        keep_copy(&storage, UNREADABLE).expect("copy");
+
+        assert_eq!(stored_copies(&storage), ["not a list", UNREADABLE]);
+    }
+
+    #[test]
+    fn a_refused_save_is_told_and_tried_again() {
+        let storage = saved_storage();
+        let mut ctx = open_tab(&storage);
+        let kept = stored_save(&storage);
+        gain_wood(&mut ctx, 8);
+        storage.set_fail_writes(WEB_STORAGE_SAVE_KEY, true);
+
+        ctx.persist();
+
+        assert_eq!(
+            ctx.status_notice_key.as_deref(),
+            Some(NOTICE_SAVE_WRITE_FAILED)
+        );
+        assert!(!ctx.save_read_only);
+        assert_eq!(stored_save(&storage), kept);
+        storage.set_fail_writes(WEB_STORAGE_SAVE_KEY, false);
+        ctx.persist();
+        assert_ne!(stored_save(&storage), kept);
+        assert_eq!(ctx.status_notice_key, None, "the save is no longer refused");
+    }
+
+    #[test]
+    fn a_save_leaves_the_other_notices_pending() {
+        let mut ctx = open_tab(&saved_storage());
+        ctx.status_notice_key = Some(NOTICE_BACKUP_OTHER_TAB.to_string());
+
+        ctx.persist();
+
+        assert_eq!(
+            ctx.status_notice_key.as_deref(),
+            Some(NOTICE_BACKUP_OTHER_TAB)
+        );
+    }
+
+    #[test]
+    fn every_copy_notice_is_translated() {
+        let mut ctx = GameContext::for_tests();
+        for language in [Language::En, Language::Fr] {
+            ctx.data.i18n.set_language(language);
+            for key in [
+                NOTICE_UNREADABLE_EXPORT_RESTORED,
+                NOTICE_REPLACED_COPIED,
+                NOTICE_SAVE_NO_COPY,
+                NOTICE_SAVE_WRITE_FAILED,
+            ] {
+                assert_ne!(ctx.data.i18n.t(key), key, "{language:?}");
+            }
+        }
     }
 
     /// One frame of the watcher over the tab. Returns true when it marked the context changed.
