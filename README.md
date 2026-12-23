@@ -36,7 +36,7 @@ What changed is in the [release notes](docs/release-notes) and the [changelog](C
 
 - **Windows**: `%LOCALAPPDATA%\julienbombled\Wyrdstone\data\wyrdstone_save.json`, with the previous save next to it in `wyrdstone_save.json.bak`.
 - **Android**: in the private storage of the app. Uninstalling the game deletes it.
-- **Browser**: in the `localStorage` of the site. Clearing the site data deletes it. A save that the game cannot read, or one from a newer version that New Saga or Import Backup replaces, is first copied under the key `wyrdstone_save_copies`, a JSON list of the last three texts, oldest first.
+- **Browser**: in the `localStorage` of the site. Clearing the site data deletes it. Play in one tab at a time: once another tab has saved, a tab left open stops saving and asks you to reload the page. A save that the game cannot read, or one from a newer version that New Saga or Import Backup replaces, is first copied under the key `wyrdstone_save_copies`, a JSON list of the last three texts, oldest first.
 
 Export Backup writes `wyrdstone_backup.json` next to the save on Windows, and in the external files folder of the app on Android. Uninstalling the game deletes that folder too: copy the file to a computer first if you want to keep it. In a browser, the backup stays in the same browser, and clearing the site data deletes it too.
 
